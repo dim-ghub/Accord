@@ -51,13 +51,24 @@ fn kr_err(e: keyring_core::Error) -> StoreError {
     StoreError::Secret(e.to_string())
 }
 
+/// Run a keyring call on a fresh OS thread with no async runtime attached.
+///
+/// Platform stores block internally (D-Bus round trips via `zbus`'s blocking API, JNI on
+/// Android). Some of those blocking shims start their own runtime and panic when called from a
+/// thread that already belongs to tokio, including `spawn_blocking` threads. Keyring calls are
+/// rare (startup, token refresh, login), so a short-lived thread per call is cheap and makes
+/// this store safe to call from anywhere.
+fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| s.spawn(f).join().expect("keyring thread panicked"))
+}
+
 impl KeyringSecretStore {
     /// Connect to the platform vault. Fails when none is reachable (e.g. no Secret Service
     /// daemon on a minimal Linux install); callers should then fall back to
     /// [`EncryptedFileSecretStore`].
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
     pub fn platform() -> Result<Self> {
-        let store = zbus_secret_service_keyring_store::Store::new().map_err(kr_err)?;
+        let store = off_runtime(zbus_secret_service_keyring_store::Store::new).map_err(kr_err)?;
         let this = Self { store, kind: SecretStoreKind::SecretService };
         this.probe()?;
         Ok(this)
@@ -67,7 +78,7 @@ impl KeyringSecretStore {
     /// `android-native-keyring-store` docs; GPUI/android-activity do this already).
     #[cfg(target_os = "android")]
     pub fn platform() -> Result<Self> {
-        let store = android_native_keyring_store::Store::new().map_err(kr_err)?;
+        let store = off_runtime(android_native_keyring_store::Store::new).map_err(kr_err)?;
         Ok(Self { store, kind: SecretStoreKind::AndroidKeystore })
     }
 
@@ -84,11 +95,13 @@ impl KeyringSecretStore {
     /// Make sure the vault actually answers (it may be locked or absent).
     #[allow(dead_code)]
     fn probe(&self) -> Result<()> {
-        let entry = keyring_core::Entry::new_in_store(&self.store, SERVICE, "probe").map_err(kr_err)?;
-        match entry.get_secret() {
-            Ok(_) | Err(keyring_core::Error::NoEntry) => Ok(()),
-            Err(e) => Err(kr_err(e)),
-        }
+        off_runtime(|| {
+            let entry = keyring_core::Entry::new_in_store(&self.store, SERVICE, "probe").map_err(kr_err)?;
+            match entry.get_secret() {
+                Ok(_) | Err(keyring_core::Error::NoEntry) => Ok(()),
+                Err(e) => Err(kr_err(e)),
+            }
+        })
     }
 
     fn entry(&self, id: &AccountId) -> Result<keyring_core::Entry> {
@@ -102,22 +115,22 @@ impl SecretStore for KeyringSecretStore {
     }
 
     fn get(&self, id: &AccountId) -> Result<Option<Vec<u8>>> {
-        match self.entry(id)?.get_secret() {
+        off_runtime(|| match self.entry(id)?.get_secret() {
             Ok(s) => Ok(Some(s)),
             Err(keyring_core::Error::NoEntry) => Ok(None),
             Err(e) => Err(kr_err(e)),
-        }
+        })
     }
 
     fn set(&self, id: &AccountId, secret: &[u8]) -> Result<()> {
-        self.entry(id)?.set_secret(secret).map_err(kr_err)
+        off_runtime(|| self.entry(id)?.set_secret(secret).map_err(kr_err))
     }
 
     fn delete(&self, id: &AccountId) -> Result<()> {
-        match self.entry(id)?.delete_credential() {
+        off_runtime(|| match self.entry(id)?.delete_credential() {
             Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
             Err(e) => Err(kr_err(e)),
-        }
+        })
     }
 }
 
@@ -253,6 +266,32 @@ mod tests {
     #[test]
     fn memory() {
         exercise(&MemorySecretStore::default());
+    }
+
+    #[test]
+    fn keyring_calls_work_inside_a_runtime() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let store = keyring_core::mock::Store::new().unwrap();
+            let s = KeyringSecretStore::with_store(store, SecretStoreKind::Memory);
+            exercise(&s);
+            let s = std::sync::Arc::new(s);
+            tokio::task::spawn_blocking(move || exercise(&*s)).await.unwrap();
+        });
+    }
+
+    /// Needs a running Secret Service: `dbus-run-session -- sh -c 'echo -n pw | gnome-keyring-daemon
+    /// --unlock --components=secrets; cargo test -p accord-store -- --ignored'`.
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    #[test]
+    #[ignore]
+    fn real_secret_service_inside_runtime() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let s = std::sync::Arc::new(KeyringSecretStore::platform().expect("secret service"));
+            exercise(&*s);
+            tokio::task::spawn_blocking(move || exercise(&*s)).await.unwrap();
+        });
     }
 
     #[test]

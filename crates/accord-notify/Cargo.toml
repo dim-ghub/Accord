@@ -3,6 +3,8 @@ name = "accord-notify"
 description = "Platform notification sinks for Accord (freedesktop on Linux, channel bridge for Android)"
 version.workspace = true
 edition.workspace = true
+license-file.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 accord-core = { path = "../accord-core" }

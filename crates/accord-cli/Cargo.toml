@@ -3,6 +3,8 @@ name = "accord-cli"
 description = "Headless harness for the Accord backend"
 version.workspace = true
 edition.workspace = true
+license-file.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "accord-cli"

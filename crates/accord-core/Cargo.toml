@@ -3,6 +3,8 @@ name = "accord-core"
 description = "Multi-account Matrix backend for Accord"
 version.workspace = true
 edition.workspace = true
+license-file.workspace = true
+rust-version.workspace = true
 
 [features]
 default = []
