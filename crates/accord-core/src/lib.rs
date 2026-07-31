@@ -1,0 +1,54 @@
+//! # accord-core
+//!
+//! Multi-account Matrix backend. One [`AccountManager`] owns any number of accounts, each with
+//! its own `matrix_sdk::Client`, stores and sync loop, and merges them into:
+//!
+//! * a [`UnifiedInbox`] (all rooms of all accounts, filtered and sorted), and
+//! * a [`NotificationRouter`] (one notification pipeline, de-duplicated across accounts).
+//!
+//! The crate is UI-agnostic and runs on tokio.
+
+#![recursion_limit = "256"]
+
+mod account;
+mod auth;
+pub mod beeper;
+pub mod bridge;
+mod client;
+mod config;
+mod encryption;
+mod error;
+mod inbox;
+mod manager;
+pub mod media;
+mod notifications;
+mod push;
+mod room_ops;
+mod rooms;
+mod runtime;
+mod session;
+mod spaces;
+mod timeline;
+
+pub use account::{Account, AccountState, AccountSummary, SyncMode};
+pub use auth::{loopback_redirect, IdentityProvider, LoginMethods, PendingLogin};
+pub use config::{BackendConfig, OAuthClientConfig, SyncPreference};
+pub use encryption::{EncryptionStatus, RecoveryStatus};
+pub use error::{Error, Result};
+pub use inbox::{AccountUnread, InboxFilter, NetworkSummary, RoomRead, UnifiedInbox, UnreadTotals};
+pub use manager::{AccountManager, BackendEvent};
+pub use notifications::{
+    DisplayNotification, IncomingNotification, NotificationKind, NotificationLine, NotificationResponse,
+    NotificationRouter, NotificationSink,
+};
+pub use push::{PushConfig, PushPayload};
+pub use room_ops::UserSearchResult;
+pub use rooms::{Membership, MessagePreview, RoomKey, RoomNotificationMode, RoomSummary};
+pub use runtime::Backend;
+pub use spaces::SpaceEntry;
+pub use timeline::RoomTimeline;
+
+pub use accord_store::{self as store, AccountId, AccountKind, AccountMeta, NotificationOverride, Paths};
+/// Re-exported so the UI can use SDK types (timeline items, verification flows) directly.
+pub use matrix_sdk;
+pub use matrix_sdk_ui;

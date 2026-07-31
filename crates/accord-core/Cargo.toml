@@ -1,0 +1,38 @@
+[package]
+name = "accord-core"
+description = "Multi-account Matrix backend for Accord"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+# Expose the in-crate test helpers (mock homeserver wiring) to other crates' tests.
+testing = ["matrix-sdk/testing"]
+
+[dependencies]
+accord-store = { path = "../accord-store" }
+matrix-sdk.workspace = true
+matrix-sdk-ui.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+eyeball = "0.8"
+eyeball-im = "0.9"
+futures-util = "0.3"
+url = "2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+rand = "0.9"
+indexmap = "2"
+mime = "0.3"
+
+[dev-dependencies]
+matrix-sdk = { workspace = true, features = ["testing"] }
+matrix-sdk-test = "0.20"
+tempfile = "3"
+wiremock = "0.6"
+serde_json.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio = { workspace = true, features = ["test-util"] }

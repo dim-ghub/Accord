@@ -1,0 +1,124 @@
+//! Per-account end-to-end encryption: recovery (secret storage + key backup), cross-signing
+//! status and interactive verification.
+
+use matrix_sdk::{
+    encryption::{recovery::RecoveryState, verification::VerificationRequest},
+    ruma::UserId,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{account::Account, Error, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecoveryStatus {
+    Unknown,
+    /// Secret storage and backup are set up and this device has the secrets.
+    Enabled,
+    /// No recovery set up on this account.
+    Disabled,
+    /// Set up on the account, but this device is missing secrets: ask for the recovery key.
+    Incomplete,
+}
+
+impl From<RecoveryState> for RecoveryStatus {
+    fn from(s: RecoveryState) -> Self {
+        match s {
+            RecoveryState::Enabled => Self::Enabled,
+            RecoveryState::Disabled => Self::Disabled,
+            RecoveryState::Incomplete => Self::Incomplete,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncryptionStatus {
+    pub recovery: RecoveryStatus,
+    pub cross_signing_complete: bool,
+    /// This device is signed by the account's self-signing key.
+    pub device_verified: bool,
+    pub backup_enabled: bool,
+    /// Other devices exist to verify against (otherwise only the recovery key can help).
+    pub has_devices_to_verify_against: bool,
+}
+
+impl EncryptionStatus {
+    /// Should the UI nag ("Verify this device to read encrypted history")?
+    pub fn needs_attention(&self) -> bool {
+        !self.device_verified || self.recovery == RecoveryStatus::Incomplete
+    }
+}
+
+impl Account {
+    pub async fn encryption_status(&self) -> Result<EncryptionStatus> {
+        let enc = self.client.encryption();
+        enc.wait_for_e2ee_initialization_tasks().await;
+        let cs = enc.cross_signing_status().await;
+        let device_verified = match enc.get_own_device().await.map_err(Error::other)? {
+            Some(d) => d.is_cross_signed_by_owner(),
+            None => false,
+        };
+        Ok(EncryptionStatus {
+            recovery: enc.recovery().state().into(),
+            cross_signing_complete: cs.is_some_and(|s| s.has_master && s.has_self_signing && s.has_user_signing),
+            device_verified,
+            backup_enabled: enc.backups().are_enabled().await,
+            has_devices_to_verify_against: enc.has_devices_to_verify_against().await.unwrap_or(false),
+        })
+    }
+
+    pub fn subscribe_recovery_state(&self) -> impl futures_util::Stream<Item = RecoveryStatus> + use<> {
+        use futures_util::StreamExt;
+        self.client.encryption().recovery().state_stream().map(RecoveryStatus::from)
+    }
+
+    /// Unlock secret storage with a recovery key (or passphrase); this also verifies the device
+    /// and downloads the key backup.
+    pub async fn recover(&self, recovery_key: &str) -> Result<()> {
+        self.client.encryption().recovery().recover(recovery_key.trim()).await?;
+        Ok(())
+    }
+
+    /// Set up recovery for an account that has none. Returns the recovery key to show once.
+    pub async fn enable_recovery(&self, passphrase: Option<&str>) -> Result<String> {
+        let recovery = self.client.encryption().recovery();
+        let enable = recovery.enable().wait_for_backups_to_upload();
+        let key = match passphrase {
+            Some(p) => enable.with_passphrase(p).await?,
+            None => enable.await?,
+        };
+        Ok(key)
+    }
+
+    /// Rotate the recovery key. Returns the new one.
+    pub async fn reset_recovery_key(&self) -> Result<String> {
+        Ok(self.client.encryption().recovery().reset_key().await?)
+    }
+
+    /// Ask the user's other devices to verify this one.
+    pub async fn request_self_verification(&self) -> Result<VerificationRequest> {
+        let enc = self.client.encryption();
+        let me = self.client.user_id().ok_or_else(|| Error::Other("not logged in".into()))?;
+        let identity = enc
+            .get_user_identity(me)
+            .await
+            .map_err(Error::other)?
+            .ok_or_else(|| Error::Other("cross-signing is not set up for this account".into()))?;
+        identity.request_verification().await.map_err(Error::other)
+    }
+
+    /// Resolve a `BackendEvent::VerificationRequested`.
+    pub async fn verification_request(&self, user_id: &str, flow_id: &str) -> Option<VerificationRequest> {
+        let uid = UserId::parse(user_id).ok()?;
+        self.client.encryption().get_verification_request(&uid, flow_id).await
+    }
+
+    pub async fn export_room_keys(&self, path: &std::path::Path, passphrase: &str) -> Result<()> {
+        self.client.encryption().export_room_keys(path.to_owned(), passphrase, |_| true).await.map_err(Error::other)
+    }
+
+    pub async fn import_room_keys(&self, path: &std::path::Path, passphrase: &str) -> Result<()> {
+        self.client.encryption().import_room_keys(path.to_owned(), passphrase).await.map_err(Error::other)?;
+        Ok(())
+    }
+}

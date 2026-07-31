@@ -1,0 +1,157 @@
+//! Room actions, all scoped to one account.
+
+use futures_util::FutureExt;
+use matrix_sdk::{
+    ruma::{
+        api::client::room::create_room::v3::Request as CreateRoomRequest,
+        events::tag::{TagInfo, TagName},
+        OwnedRoomId, OwnedRoomOrAliasId, OwnedUserId, RoomId, UserId,
+    },
+    Room,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{account::Account, rooms::RoomNotificationMode, Error, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserSearchResult {
+    pub user_id: String,
+    pub display_name: Option<String>,
+    pub avatar_url: Option<String>,
+}
+
+impl Account {
+    /// Read receipt on the latest event + clear the manual unread flag.
+    pub fn mark_room_read<'a>(&'a self, room: &'a RoomId) -> futures_util::future::BoxFuture<'a, Result<()>> {
+        async move {
+            let r = self.room(room)?;
+            if r.is_marked_unread() {
+                r.set_unread_flag(false).await?;
+            }
+            let tl = self.timeline(room).await?;
+            tl.mark_read().await?;
+            Ok(())
+        }
+        .boxed()
+    }
+
+    pub async fn set_marked_unread(&self, room: &RoomId, unread: bool) -> Result<()> {
+        self.room(room)?.set_unread_flag(unread).await?;
+        Ok(())
+    }
+
+    pub async fn set_favourite(&self, room: &RoomId, on: bool) -> Result<()> {
+        self.room(room)?.set_is_favourite(on, None).await?;
+        Ok(())
+    }
+
+    pub async fn set_low_priority(&self, room: &RoomId, on: bool) -> Result<()> {
+        self.room(room)?.set_is_low_priority(on, None).await?;
+        Ok(())
+    }
+
+    pub async fn set_tag(&self, room: &RoomId, tag: &str, on: bool) -> Result<()> {
+        let r = self.room(room)?;
+        let tag = TagName::from(tag);
+        if on {
+            r.set_tag(tag, TagInfo::new()).await?;
+        } else {
+            r.remove_tag(tag).await?;
+        }
+        Ok(())
+    }
+
+    /// Push-rule based per-room mode (shared with every other client of this account).
+    pub async fn set_notification_mode(&self, room: &RoomId, mode: Option<RoomNotificationMode>) -> Result<()> {
+        let r = self.room(room)?;
+        let settings = self.client.notification_settings().await;
+        match mode {
+            Some(m) => {
+                settings.set_room_notification_mode(room, m.into()).await?;
+            }
+            None => {
+                settings.delete_user_defined_room_rules(room).await?;
+            }
+        }
+        self.refresh_room(&r).await;
+        Ok(())
+    }
+
+    pub async fn join(&self, room: &str, via: &[&str]) -> Result<Room> {
+        let id = OwnedRoomOrAliasId::try_from(room).map_err(|e| Error::Invalid(e.to_string()))?;
+        let via = via.iter().filter_map(|s| s.parse().ok()).collect::<Vec<_>>();
+        Ok(self.client.join_room_by_id_or_alias(&id, &via).await?)
+    }
+
+    pub async fn accept_invite(&self, room: &RoomId) -> Result<()> {
+        self.room(room)?.join().await?;
+        Ok(())
+    }
+
+    pub async fn decline_invite(&self, room: &RoomId) -> Result<()> {
+        self.room(room)?.leave().await?;
+        Ok(())
+    }
+
+    pub async fn leave(&self, room: &RoomId) -> Result<()> {
+        self.room(room)?.leave().await?;
+        Ok(())
+    }
+
+    pub async fn forget(&self, room: &RoomId) -> Result<()> {
+        self.room(room)?.forget().await?;
+        self.shared.inbox.remove(&self.key(room));
+        Ok(())
+    }
+
+    pub async fn invite(&self, room: &RoomId, user: &str) -> Result<()> {
+        let uid = UserId::parse(user).map_err(|e| Error::Invalid(e.to_string()))?;
+        self.room(room)?.invite_user_by_id(&uid).await?;
+        Ok(())
+    }
+
+    /// Existing DM with `user`, or a new encrypted one.
+    pub async fn open_dm(&self, user: &str) -> Result<OwnedRoomId> {
+        let uid = OwnedUserId::try_from(user).map_err(|e| Error::Invalid(e.to_string()))?;
+        if let Some(room) = self.client.get_dm_room(&uid) {
+            return Ok(room.room_id().to_owned());
+        }
+        Ok(self.client.create_dm(&uid).await?.room_id().to_owned())
+    }
+
+    pub async fn create_room(&self, name: &str, topic: Option<&str>, encrypted: bool) -> Result<OwnedRoomId> {
+        let mut req = CreateRoomRequest::new();
+        req.name = Some(name.to_owned());
+        req.topic = topic.map(ToOwned::to_owned);
+        if encrypted {
+            use matrix_sdk::ruma::events::{room::encryption::RoomEncryptionEventContent, InitialStateEvent};
+            req.initial_state =
+                vec![InitialStateEvent::with_empty_state_key(RoomEncryptionEventContent::with_recommended_defaults())
+                    .to_raw_any()];
+        }
+        Ok(self.client.create_room(req).await?.room_id().to_owned())
+    }
+
+    pub async fn set_typing(&self, room: &RoomId, typing: bool) -> Result<()> {
+        self.room(room)?.typing_notice(typing).await?;
+        Ok(())
+    }
+
+    pub async fn search_users(&self, term: &str, limit: u64) -> Result<Vec<UserSearchResult>> {
+        let resp = self.client.search_users(term, limit).await?;
+        Ok(resp
+            .results
+            .into_iter()
+            .map(|u| UserSearchResult {
+                user_id: u.user_id.to_string(),
+                display_name: u.display_name,
+                avatar_url: u.avatar_url.map(|a| a.to_string()),
+            })
+            .collect())
+    }
+
+    pub async fn set_display_name(&self, name: Option<&str>) -> Result<()> {
+        self.client.account().set_display_name(name).await?;
+        Ok(())
+    }
+}

@@ -1,0 +1,281 @@
+//! Account-qualified room identity and the flat summary the room list / inbox renders.
+
+use std::fmt;
+
+use matrix_sdk::{
+    ruma::{
+        events::{room::message::MessageType, AnySyncMessageLikeEvent, AnySyncTimelineEvent, StateEventType},
+        OwnedRoomId,
+    },
+    Room, RoomState,
+};
+use serde::{Deserialize, Serialize};
+
+use accord_store::AccountId;
+
+use crate::bridge::{self, BridgeInfo};
+
+/// A room *as seen by one account*. The same Matrix room joined from two accounts is two keys.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RoomKey {
+    pub account: AccountId,
+    pub room: OwnedRoomId,
+}
+
+impl RoomKey {
+    pub fn new(account: AccountId, room: OwnedRoomId) -> Self {
+        Self { account, room }
+    }
+}
+
+impl fmt::Display for RoomKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.account, self.room)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Membership {
+    Joined,
+    Invited,
+    Knocked,
+    Left,
+    Banned,
+}
+
+impl From<RoomState> for Membership {
+    fn from(s: RoomState) -> Self {
+        match s {
+            RoomState::Joined => Self::Joined,
+            RoomState::Invited => Self::Invited,
+            RoomState::Knocked => Self::Knocked,
+            RoomState::Left => Self::Left,
+            RoomState::Banned => Self::Banned,
+        }
+    }
+}
+
+/// Short text for the room list ("Alice: see you tomorrow").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessagePreview {
+    pub event_id: Option<String>,
+    pub sender: String,
+    pub sender_name: Option<String>,
+    pub body: String,
+    pub timestamp_ms: u64,
+}
+
+/// Per-room notification mode, as stored in the account's push rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RoomNotificationMode {
+    #[default]
+    AllMessages,
+    MentionsAndKeywordsOnly,
+    Mute,
+}
+
+impl From<matrix_sdk::notification_settings::RoomNotificationMode> for RoomNotificationMode {
+    fn from(m: matrix_sdk::notification_settings::RoomNotificationMode) -> Self {
+        use matrix_sdk::notification_settings::RoomNotificationMode as M;
+        match m {
+            M::AllMessages => Self::AllMessages,
+            M::MentionsAndKeywordsOnly => Self::MentionsAndKeywordsOnly,
+            M::Mute => Self::Mute,
+        }
+    }
+}
+
+impl From<RoomNotificationMode> for matrix_sdk::notification_settings::RoomNotificationMode {
+    fn from(m: RoomNotificationMode) -> Self {
+        match m {
+            RoomNotificationMode::AllMessages => Self::AllMessages,
+            RoomNotificationMode::MentionsAndKeywordsOnly => Self::MentionsAndKeywordsOnly,
+            RoomNotificationMode::Mute => Self::Mute,
+        }
+    }
+}
+
+/// Everything a room-list row needs, computed off the UI thread.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoomSummary {
+    pub key: RoomKey,
+    pub name: String,
+    pub topic: Option<String>,
+    pub avatar_url: Option<String>,
+    pub canonical_alias: Option<String>,
+    pub membership: Membership,
+    pub is_dm: bool,
+    pub is_space: bool,
+    pub is_encrypted: bool,
+    pub is_favourite: bool,
+    pub is_low_priority: bool,
+    pub is_marked_unread: bool,
+    pub notification_mode: Option<RoomNotificationMode>,
+    pub unread_messages: u64,
+    pub unread_notifications: u64,
+    pub unread_mentions: u64,
+    pub joined_members: u64,
+    /// Milliseconds since epoch of the last activity, for sorting.
+    pub last_activity_ms: u64,
+    pub preview: Option<MessagePreview>,
+    pub bridge: Option<BridgeInfo>,
+    /// Bridge bot / login rooms; hidden from the inbox by default.
+    pub is_bridge_management: bool,
+    /// Direct parent spaces (as known by this account).
+    pub parent_spaces: Vec<OwnedRoomId>,
+    /// Other accounts that are also in this exact room.
+    pub shared_with: Vec<AccountId>,
+}
+
+impl RoomSummary {
+    pub fn has_unread(&self) -> bool {
+        self.unread_messages > 0 || self.unread_notifications > 0 || self.is_marked_unread
+    }
+}
+
+/// Extract a one-line preview from a timeline event, if it is something worth previewing.
+pub(crate) fn preview_from_event(ev: &AnySyncTimelineEvent) -> Option<MessagePreview> {
+    let AnySyncTimelineEvent::MessageLike(msg) = ev else { return None };
+    let body = match msg {
+        AnySyncMessageLikeEvent::RoomMessage(m) => {
+            let m = m.as_original()?;
+            if m.content
+                .relates_to
+                .as_ref()
+                .is_some_and(|r| matches!(r, matrix_sdk::ruma::events::room::message::Relation::Replacement(_)))
+            {
+                return None; // edits don't move the preview
+            }
+            message_body(&m.content.msgtype)
+        }
+        AnySyncMessageLikeEvent::RoomEncrypted(_) => "🔒 Encrypted message".to_owned(),
+        AnySyncMessageLikeEvent::Sticker(s) => format!("Sticker: {}", s.as_original()?.content.body),
+        AnySyncMessageLikeEvent::UnstablePollStart(_) => "📊 Poll".to_owned(),
+        _ => return None,
+    };
+    Some(MessagePreview {
+        event_id: Some(ev.event_id().to_string()),
+        sender: ev.sender().to_string(),
+        sender_name: None,
+        body,
+        timestamp_ms: u64::from(ev.origin_server_ts().0),
+    })
+}
+
+pub fn message_body(msgtype: &MessageType) -> String {
+    let s = match msgtype {
+        MessageType::Text(t) => t.body.clone(),
+        MessageType::Notice(n) => n.body.clone(),
+        MessageType::Emote(e) => format!("* {}", e.body),
+        MessageType::Image(_) => "🖼 Image".into(),
+        MessageType::Video(_) => "🎞 Video".into(),
+        MessageType::Audio(_) => "🎵 Audio".into(),
+        MessageType::File(f) => format!("📎 {}", f.body),
+        MessageType::Location(_) => "📍 Location".into(),
+        other => other.body().to_owned(),
+    };
+    let first_line = s.lines().next().unwrap_or_default();
+    let mut out: String = first_line.chars().take(200).collect();
+    if first_line.chars().count() > 200 {
+        out.push('…');
+    }
+    out
+}
+
+/// Read bridge info from local state. Returns `None` when absent locally (sliding sync does not
+/// always deliver custom state; see `Account::probe_bridge`).
+pub(crate) async fn local_bridge_info(room: &Room) -> Option<BridgeInfo> {
+    for ty in bridge::BRIDGE_EVENT_TYPES {
+        let Ok(events) = room.get_state_events(StateEventType::from(ty)).await else { continue };
+        for raw in events {
+            let json = match &raw {
+                matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState::Sync(r) => r.json().get(),
+                matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState::Stripped(r) => r.json().get(),
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { continue };
+            if let Some(info) = v.get("content").and_then(bridge::parse_bridge_content) {
+                return Some(info);
+            }
+        }
+    }
+    None
+}
+
+/// Inputs that come from Accord's own caches rather than the SDK room.
+#[derive(Default, Clone)]
+pub(crate) struct SummaryExtras {
+    pub preview: Option<MessagePreview>,
+    pub bridge: Option<BridgeInfo>,
+    pub parent_spaces: Vec<OwnedRoomId>,
+    pub notification_mode: Option<RoomNotificationMode>,
+    pub beeper: bool,
+}
+
+pub(crate) async fn compute_summary(account: AccountId, room: &Room, extras: SummaryExtras) -> RoomSummary {
+    let name = room.display_name().await.map(|n| n.to_string()).unwrap_or_else(|_| room.room_id().to_string());
+    let counts = room.unread_notification_counts();
+    let heroes: Vec<String> = room.heroes().await.iter().map(|h| h.user_id.to_string()).collect();
+
+    // Preview: our own cache (newest live event) wins, then the SDK's latest event.
+    let mut preview = extras.preview;
+    if preview.is_none() {
+        if let matrix_sdk::latest_events::LatestEventValue::Remote(ev) = room.latest_event() {
+            if let Ok(ev) = ev.raw().deserialize() {
+                preview = preview_from_event(&ev);
+            }
+        }
+    }
+    if let Some(p) = preview.as_mut() {
+        if p.sender_name.is_none() {
+            if let Ok(uid) = matrix_sdk::ruma::UserId::parse(&p.sender) {
+                if let Ok(Some(m)) = room.get_member_no_sync(&uid).await {
+                    p.sender_name = m.display_name().map(ToOwned::to_owned);
+                }
+            }
+        }
+    }
+
+    let bridge = extras.bridge.or_else(|| {
+        if extras.beeper {
+            heroes.iter().find_map(|h| bridge::guess_from_user_id(h))
+        } else {
+            None
+        }
+    });
+    let joined_members = room.joined_members_count();
+    let is_bridge_management = bridge::is_management_room(bridge.as_ref(), joined_members, &heroes);
+
+    let last_activity_ms = preview
+        .as_ref()
+        .map(|p| p.timestamp_ms)
+        .into_iter()
+        .chain(room.latest_event_timestamp().map(|t| u64::from(t.0)))
+        .max()
+        .unwrap_or(0);
+
+    RoomSummary {
+        key: RoomKey::new(account, room.room_id().to_owned()),
+        name,
+        topic: room.topic(),
+        avatar_url: room.avatar_url().map(|u| u.to_string()),
+        canonical_alias: room.canonical_alias().map(|a| a.to_string()),
+        membership: room.state().into(),
+        is_dm: room.is_direct().await.unwrap_or(false),
+        is_space: room.is_space(),
+        is_encrypted: room.encryption_state().is_encrypted(),
+        is_favourite: room.is_favourite(),
+        is_low_priority: room.is_low_priority(),
+        is_marked_unread: room.is_marked_unread(),
+        notification_mode: extras.notification_mode,
+        unread_messages: room.num_unread_messages(),
+        unread_notifications: counts.notification_count.max(room.num_unread_notifications()),
+        unread_mentions: counts.highlight_count.max(room.num_unread_mentions()),
+        joined_members,
+        last_activity_ms,
+        preview,
+        bridge,
+        is_bridge_management,
+        parent_spaces: extras.parent_spaces,
+        shared_with: Vec::new(),
+    }
+}

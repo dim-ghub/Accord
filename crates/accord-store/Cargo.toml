@@ -1,0 +1,24 @@
+[package]
+name = "accord-store"
+description = "Account registry, on-disk layout and secret storage for Accord"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+keyring-core = "1"
+matrix-sdk-store-encryption = "0.20"
+
+[target.'cfg(all(target_os = "linux", not(target_os = "android")))'.dependencies]
+zbus-secret-service-keyring-store = { version = "1", features = ["rt-tokio-crypto-rust"] }
+directories = "6"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-native-keyring-store = "1"
+
+[dev-dependencies]
+tempfile = "3"
