@@ -120,6 +120,41 @@ pub fn guess_from_user_id(user_id: &str) -> Option<BridgeInfo> {
     })
 }
 
+/// Is this user a bridge bot / service account rather than a real participant?
+pub fn is_bot(user_id: &str, bridge: Option<&BridgeInfo>, service_members: &[String]) -> bool {
+    if bridge.and_then(|b| b.bot.as_deref()) == Some(user_id) || service_members.iter().any(|m| m == user_id) {
+        return true;
+    }
+    let local = user_id.strip_prefix('@').and_then(|u| u.split(':').next()).unwrap_or_default();
+    local.ends_with("bot") && !local.contains('_')
+}
+
+/// Name for a bridged room that has no explicit `m.room.name`.
+///
+/// The Matrix naming algorithm counts every member, so a bridged 1:1 chat (you + bridge bot +
+/// the remote contact's ghost) comes out as "Alice and 2 others". Here bots and our own user
+/// are dropped first: one participant gives their name, a few are joined, more are summarised.
+/// `participants` is `(user_id, display_name)`.
+pub fn bridged_room_name(
+    participants: &[(String, Option<String>)],
+    own_user: &str,
+    bridge: Option<&BridgeInfo>,
+    service_members: &[String],
+) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    let names: Vec<String> = participants
+        .iter()
+        .filter(|(id, _)| id != own_user && !is_bot(id, bridge, service_members))
+        .filter(|(id, _)| seen.insert(id.clone()))
+        .map(|(id, name)| name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| id.clone()))
+        .collect();
+    match names.len() {
+        0 => None,
+        1..=3 => Some(names.join(", ")),
+        n => Some(format!("{}, {} and {} others", names[0], names[1], n - 2)),
+    }
+}
+
 /// True for rooms that only exist to talk to a bridge bot (login / management rooms).
 pub fn is_management_room(bridge: Option<&BridgeInfo>, joined_members: u64, heroes: &[String]) -> bool {
     joined_members <= 2
@@ -157,5 +192,29 @@ mod tests {
         assert!(guess_from_user_id("@alice:matrix.org").is_none());
         assert!(guess_from_user_id("@john_smith:matrix.org").is_none());
         assert!(is_management_room(None, 2, &["@whatsappbot:beeper.local".into()]));
+    }
+
+    #[test]
+    fn names_bridged_rooms_without_bots_or_self() {
+        let me = "@me:beeper.com";
+        let p = |id: &str, n: Option<&str>| (id.to_owned(), n.map(ToOwned::to_owned));
+        let dm = [
+            p(me, Some("Me")),
+            p("@gmessagesbot:beeper.local", Some("Google Messages bridge bot")),
+            p("@gmessages_1:beeper.local", Some("(321) 301-1171")),
+        ];
+        assert_eq!(bridged_room_name(&dm, me, None, &[]).as_deref(), Some("(321) 301-1171"));
+        let group = [
+            p(me, None),
+            p("@whatsappbot:beeper.local", None),
+            p("@whatsapp_1:x", Some("Ann")),
+            p("@whatsapp_2:x", Some("Bo")),
+            p("@whatsapp_3:x", Some("Cy")),
+            p("@whatsapp_4:x", None),
+        ];
+        assert_eq!(bridged_room_name(&group, me, None, &[]).as_deref(), Some("Ann, Bo and 2 others"));
+        assert_eq!(bridged_room_name(&[p(me, None)], me, None, &[]), None);
+        // A real user whose name happens to end in "bot" but is a puppet stays.
+        assert!(!is_bot("@whatsapp_robot:x", None, &[]));
     }
 }

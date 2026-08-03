@@ -201,8 +201,11 @@ fn state_str(s: &AccountState) -> String {
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
+        // Quiet by default: the SDK logs a lot of expected noise (undecryptable history before the
+        // device is verified, first-sync races). Use RUST_LOG=info,matrix_sdk=debug to see it.
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn,accord_core=info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "error,accord_core=info,accord_notify=info,matrix_sdk::latest_events=off".into()),
         )
         .with_writer(std::io::stderr)
         .init();
@@ -228,6 +231,15 @@ async fn run(mgr: &Arc<AccountManager>, cmd: Cmd) -> accord_core::Result<()> {
     match cmd {
         Cmd::Login { server } => {
             mgr.restore_all().await?;
+            let host = server.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/');
+            for s in mgr.summaries() {
+                if s.meta.user_id.ends_with(&format!(":{host}")) {
+                    println!(
+                        "Note: {} is already signed in. Use `reauth` if it needs signing in again.",
+                        s.meta.user_id
+                    );
+                }
+            }
             let pending = mgr.begin_login(&server).await?;
             do_login(mgr, pending).await?;
         }
@@ -277,11 +289,11 @@ async fn run(mgr: &Arc<AccountManager>, cmd: Cmd) -> accord_core::Result<()> {
                     .map(|p| format!("{}: {}", p.sender_name.as_deref().unwrap_or(&p.sender), p.body))
                     .unwrap_or_default();
                 println!(
-                    "{:>4} [{:<10}] {:<9} {:<30} {}  {}",
+                    "{:>4} [{:<10}] {:<22} {:<34} {}  {}",
                     badge,
                     labels.get(&r.key.account).map(String::as_str).unwrap_or("?"),
                     net,
-                    r.name.chars().take(30).collect::<String>(),
+                    r.name.chars().take(34).collect::<String>(),
                     r.key.room,
                     preview.chars().take(60).collect::<String>()
                 );

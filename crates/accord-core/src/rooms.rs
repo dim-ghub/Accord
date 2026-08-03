@@ -242,6 +242,24 @@ pub(crate) async fn compute_summary(account: AccountId, room: &Room, extras: Sum
             None
         }
     });
+    // Bridged rooms without an explicit name: name them after the remote participants,
+    // ignoring bridge bots and ourselves (see `bridge::bridged_room_name`).
+    let name = if bridge.is_some() && room.name().is_none() && room.canonical_alias().is_none() {
+        let service: Vec<String> = room.service_members().into_iter().flatten().map(|u| u.to_string()).collect();
+        let mut participants: Vec<(String, Option<String>)> =
+            room.heroes().await.into_iter().map(|h| (h.user_id.to_string(), h.display_name)).collect();
+        // Small rooms only: member lists of big bridged channels are expensive to load each time.
+        let small = room.joined_members_count() <= 20;
+        if let Some(Ok(members)) =
+            if small { Some(room.members_no_sync(matrix_sdk::RoomMemberships::ACTIVE).await) } else { None }
+        {
+            participants
+                .extend(members.iter().map(|m| (m.user_id().to_string(), m.display_name().map(ToOwned::to_owned))));
+        }
+        bridge::bridged_room_name(&participants, room.own_user_id().as_str(), bridge.as_ref(), &service).unwrap_or(name)
+    } else {
+        name
+    };
     let joined_members = room.joined_members_count();
     let is_bridge_management = bridge::is_management_room(bridge.as_ref(), joined_members, &heroes);
 
