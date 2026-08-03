@@ -33,7 +33,7 @@ mod timeline;
 pub use account::{Account, AccountState, AccountSummary, SyncMode};
 pub use auth::{loopback_redirect, IdentityProvider, LoginMethods, PendingLogin};
 pub use config::{BackendConfig, OAuthClientConfig, SyncPreference};
-pub use encryption::{EncryptionStatus, RecoveryStatus};
+pub use encryption::{EncryptionStatus, RecoveryStatus, SasEmoji, VerificationOutcome};
 pub use error::{Error, Result};
 pub use inbox::{AccountUnread, InboxFilter, NetworkSummary, RoomRead, UnifiedInbox, UnreadTotals};
 pub use manager::{AccountManager, BackendEvent};

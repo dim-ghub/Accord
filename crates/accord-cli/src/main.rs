@@ -8,6 +8,7 @@
 //! accord-cli tail --desktop            # live notifications from every account
 //! accord-cli send 1 '!room:matrix.org' 'hello **world**'
 //! accord-cli e2ee 1 --recover 'EsT0 ...'
+//! accord-cli verify 2                  # emoji verification with your phone
 //! ```
 
 use std::{io::Write, sync::Arc, time::Duration};
@@ -72,6 +73,13 @@ enum Cmd {
         room: String,
         #[arg(long, default_value_t = 20)]
         count: u16,
+    },
+    /// Verify this device with emoji, from another signed-in device (e.g. your phone).
+    Verify {
+        account: usize,
+        /// Wait for a request started on the other device instead of sending one.
+        #[arg(long)]
+        wait: bool,
     },
     /// Show / fix end-to-end encryption.
     E2ee {
@@ -377,6 +385,45 @@ async fn run(mgr: &Arc<AccountManager>, cmd: Cmd) -> accord_core::Result<()> {
                         .unwrap_or_else(|| "(non-message event)".into());
                     println!("{:<24} {}", ev.sender().as_str(), body);
                 }
+            }
+        }
+        Cmd::Verify { account, wait } => {
+            let a = account_at(mgr, account);
+            let mut events = mgr.subscribe();
+            wait_synced(mgr, 60).await;
+            let request = if wait {
+                println!("Waiting: start verification of \"Accord on Linux\" on your other device…");
+                loop {
+                    match events.recv().await {
+                        Ok(BackendEvent::VerificationRequested { account: id, user_id, flow_id }) if id == a.id() => {
+                            if let Some(r) = a.verification_request(&user_id, &flow_id).await {
+                                break r;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(_) => return Err(accord_core::Error::Other("event stream closed".into())),
+                    }
+                }
+            } else {
+                let r = a.request_self_verification().await?;
+                println!("Sent a verification request. Accept it on your other device (e.g. your phone).");
+                r
+            };
+            let outcome = a
+                .run_verification(request, |emojis| async move {
+                    println!("\nDo these emojis match the ones on your other device?\n");
+                    println!("  {}", emojis.iter().map(|e| e.symbol.as_str()).collect::<Vec<_>>().join("   "));
+                    println!("  {}\n", emojis.iter().map(|e| e.description.as_str()).collect::<Vec<_>>().join(" · "));
+                    let answer = tokio::task::spawn_blocking(|| prompt("Match? [y/N] ")).await.unwrap_or_default();
+                    matches!(answer.to_lowercase().as_str(), "y" | "yes")
+                })
+                .await?;
+            println!("{outcome:?}");
+            if outcome == accord_core::VerificationOutcome::Verified {
+                println!("Fetching encryption secrets and key backup from your other device…");
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                println!("{:#?}", a.encryption_status().await?);
             }
         }
         Cmd::E2ee { account, recover, enable_recovery } => {

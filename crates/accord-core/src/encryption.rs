@@ -1,8 +1,12 @@
 //! Per-account end-to-end encryption: recovery (secret storage + key backup), cross-signing
 //! status and interactive verification.
 
+use futures_util::StreamExt;
 use matrix_sdk::{
-    encryption::{recovery::RecoveryState, verification::VerificationRequest},
+    encryption::{
+        recovery::RecoveryState,
+        verification::{SasState, SasVerification, Verification, VerificationRequest, VerificationRequestState},
+    },
     ruma::UserId,
 };
 use serde::{Deserialize, Serialize};
@@ -49,7 +53,118 @@ impl EncryptionStatus {
     }
 }
 
+/// One emoji of the short authentication string, as both sides display it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SasEmoji {
+    pub symbol: String,
+    pub description: String,
+}
+
+/// How a verification ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerificationOutcome {
+    Verified,
+    /// The user said the emojis did not match.
+    Mismatch,
+    Cancelled {
+        reason: String,
+    },
+}
+
 impl Account {
+    /// Drive a verification request (ours or another device's) through emoji (SAS)
+    /// verification. `confirm` is called once with the seven emojis and returns whether they
+    /// match what the other device shows. UI-agnostic: the CLI prompts on stdin, the app shows
+    /// a dialog.
+    pub async fn run_verification<F, Fut>(
+        &self,
+        request: VerificationRequest,
+        mut confirm: F,
+    ) -> Result<VerificationOutcome>
+    where
+        F: FnMut(Vec<SasEmoji>) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        if !request.we_started() && !request.is_ready() && !request.is_done() && !request.is_cancelled() {
+            request.accept().await.map_err(Error::other)?;
+        }
+        let mut changes = request.changes();
+        let mut state = request.state();
+        loop {
+            match state {
+                VerificationRequestState::Ready { .. } if request.we_started() => {
+                    if let Some(sas) = request.start_sas().await.map_err(Error::other)? {
+                        return self.run_sas(sas, &mut confirm).await;
+                    }
+                }
+                VerificationRequestState::Transitioned { verification: Verification::SasV1(sas) } => {
+                    return self.run_sas(sas, &mut confirm).await;
+                }
+                VerificationRequestState::Transitioned { .. } => {
+                    request.cancel().await.map_err(Error::other)?;
+                    return Ok(VerificationOutcome::Cancelled {
+                        reason: "only emoji verification is supported".into(),
+                    });
+                }
+                VerificationRequestState::Done => return Ok(VerificationOutcome::Verified),
+                VerificationRequestState::Cancelled(info) => {
+                    return Ok(VerificationOutcome::Cancelled { reason: info.reason().to_owned() });
+                }
+                _ => {}
+            }
+            state = match changes.next().await {
+                Some(s) => s,
+                None => return Ok(VerificationOutcome::Cancelled { reason: "verification stream ended".into() }),
+            };
+        }
+    }
+
+    async fn run_sas<F, Fut>(&self, sas: SasVerification, confirm: &mut F) -> Result<VerificationOutcome>
+    where
+        F: FnMut(Vec<SasEmoji>) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        if !sas.we_started() {
+            sas.accept().await.map_err(Error::other)?;
+        }
+        let mut changes = sas.changes();
+        let mut state = sas.state();
+        let mut asked = false;
+        loop {
+            match state {
+                SasState::KeysExchanged { .. } if !asked => {
+                    asked = true;
+                    let emojis = sas
+                        .emoji()
+                        .map(|e| {
+                            e.iter()
+                                .map(|e| SasEmoji {
+                                    symbol: e.symbol.to_owned(),
+                                    description: e.description.to_owned(),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if confirm(emojis).await {
+                        sas.confirm().await.map_err(Error::other)?;
+                    } else {
+                        sas.mismatch().await.map_err(Error::other)?;
+                        return Ok(VerificationOutcome::Mismatch);
+                    }
+                }
+                SasState::Done { .. } => return Ok(VerificationOutcome::Verified),
+                SasState::Cancelled(info) => {
+                    return Ok(VerificationOutcome::Cancelled { reason: info.reason().to_owned() })
+                }
+                _ => {}
+            }
+            state = match changes.next().await {
+                Some(s) => s,
+                None => return Ok(VerificationOutcome::Cancelled { reason: "verification stream ended".into() }),
+            };
+        }
+    }
+
     pub async fn encryption_status(&self) -> Result<EncryptionStatus> {
         let enc = self.client.encryption();
         enc.wait_for_e2ee_initialization_tasks().await;
@@ -99,11 +214,15 @@ impl Account {
     pub async fn request_self_verification(&self) -> Result<VerificationRequest> {
         let enc = self.client.encryption();
         let me = self.client.user_id().ok_or_else(|| Error::Other("not logged in".into()))?;
-        let identity = enc
-            .get_user_identity(me)
-            .await
-            .map_err(Error::other)?
-            .ok_or_else(|| Error::Other("cross-signing is not set up for this account".into()))?;
+        // Right after startup our own identity may not be in the local store yet: ask the server.
+        let identity = match enc.get_user_identity(me).await.map_err(Error::other)? {
+            Some(i) => i,
+            None => enc
+                .request_user_identity(me)
+                .await
+                .map_err(Error::other)?
+                .ok_or_else(|| Error::Other("cross-signing is not set up for this account".into()))?,
+        };
         identity.request_verification().await.map_err(Error::other)
     }
 
