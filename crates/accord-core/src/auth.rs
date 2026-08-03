@@ -77,6 +77,7 @@ pub(crate) struct LoginContext<'a> {
     pub device_name: &'a str,
     pub oauth: &'a OAuthClientConfig,
     pub beeper_api: &'a str,
+    pub beeper_app_type: &'a str,
     pub beeper_homeserver: &'a str,
 }
 
@@ -161,7 +162,7 @@ impl PendingLogin {
             paths: ctx.paths.clone(),
             device_name: ctx.device_name.to_owned(),
             oauth_cfg: ctx.oauth.clone(),
-            beeper_api: BeeperApi::new(ctx.beeper_api),
+            beeper_api: BeeperApi::new(ctx.beeper_api, ctx.beeper_app_type),
             beeper_request: Mutex::new(None),
             reauth_device,
             done: AtomicBool::new(false),

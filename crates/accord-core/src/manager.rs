@@ -180,6 +180,7 @@ impl AccountManager {
             device_name: &self.shared.config.device_display_name,
             oauth: &self.shared.config.oauth,
             beeper_api: &self.shared.config.beeper_api,
+            beeper_app_type: &self.shared.config.beeper_app_type,
             beeper_homeserver: &self.shared.config.beeper_homeserver,
         }
     }

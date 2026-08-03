@@ -48,6 +48,8 @@ pub struct BackendConfig {
     /// Beeper account API and homeserver (overridable for tests / staging).
     pub beeper_api: String,
     pub beeper_homeserver: String,
+    /// `appType` sent to Beeper's login API (see `beeper.rs`).
+    pub beeper_app_type: String,
 }
 
 impl BackendConfig {
@@ -62,6 +64,7 @@ impl BackendConfig {
             notification_coalesce: std::time::Duration::from_millis(800),
             beeper_api: crate::beeper::BEEPER_API.into(),
             beeper_homeserver: crate::beeper::BEEPER_HOMESERVER.into(),
+            beeper_app_type: crate::beeper::DEFAULT_APP_TYPE.into(),
         }
     }
 }

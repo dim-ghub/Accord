@@ -141,8 +141,16 @@ async fn wait_synced(mgr: &AccountManager, secs: u64) {
     while tokio::time::Instant::now() < deadline {
         let all = mgr.accounts().iter().all(|a| !matches!(a.state(), AccountState::Initialising));
         if all && !mgr.accounts().is_empty() {
-            tokio::time::sleep(Duration::from_millis(500)).await; // let room summaries settle
-            return;
+            // Sliding sync loads the room list in pages; wait until the inbox stops changing.
+            let mut last = mgr.inbox().subscribe().get();
+            loop {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let now = mgr.inbox().subscribe().get();
+                if now == last || tokio::time::Instant::now() >= deadline {
+                    return;
+                }
+                last = now;
+            }
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -243,7 +251,7 @@ async fn run(mgr: &Arc<AccountManager>, cmd: Cmd) -> accord_core::Result<()> {
             }
         }
         Cmd::Rooms { account, network, unread, dms, search, limit } => {
-            wait_synced(mgr, 30).await;
+            wait_synced(mgr, 60).await;
             let filter = InboxFilter {
                 accounts: account.map(|n| vec![account_at(mgr, n).id()]),
                 network,
@@ -285,13 +293,13 @@ async fn run(mgr: &Arc<AccountManager>, cmd: Cmd) -> accord_core::Result<()> {
             );
         }
         Cmd::Networks => {
-            wait_synced(mgr, 30).await;
+            wait_synced(mgr, 60).await;
             for n in mgr.inbox().networks(None) {
                 println!("{:<16} {:>5} rooms  {:>4} unread", n.name, n.rooms, n.unread_rooms);
             }
         }
         Cmd::Spaces => {
-            wait_synced(mgr, 30).await;
+            wait_synced(mgr, 60).await;
             for s in mgr.all_spaces().await {
                 println!("{:<32} {:>4} rooms  {}", s.name, s.children_count, s.key.room);
             }
@@ -330,7 +338,7 @@ async fn run(mgr: &Arc<AccountManager>, cmd: Cmd) -> accord_core::Result<()> {
             let a = account_at(mgr, account);
             let room_id = accord_core::matrix_sdk::ruma::OwnedRoomId::try_from(room.as_str())
                 .map_err(|e| accord_core::Error::Invalid(e.to_string()))?;
-            wait_synced(mgr, 30).await;
+            wait_synced(mgr, 60).await;
             let tl = a.timeline(&room_id).await?;
             tl.send_text(&text).await?;
             // Wait for the send queue to flush.
@@ -341,7 +349,7 @@ async fn run(mgr: &Arc<AccountManager>, cmd: Cmd) -> accord_core::Result<()> {
             let a = account_at(mgr, account);
             let room_id = accord_core::matrix_sdk::ruma::OwnedRoomId::try_from(room.as_str())
                 .map_err(|e| accord_core::Error::Invalid(e.to_string()))?;
-            wait_synced(mgr, 30).await;
+            wait_synced(mgr, 60).await;
             let tl = a.timeline(&room_id).await?;
             tl.paginate_back(count).await?;
             let (items, _) = tl.subscribe().await;

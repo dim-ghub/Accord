@@ -97,7 +97,7 @@ pub struct Account {
     sync_service: tokio::sync::Mutex<Option<Arc<SyncService>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     handlers_registered: AtomicBool,
-    first_sync_done: Arc<AtomicBool>,
+    pub(crate) first_sync_done: Arc<AtomicBool>,
     started_at_ms: Mutex<u64>,
     previews: Mutex<HashMap<OwnedRoomId, MessagePreview>>,
     bridges: Mutex<BridgeCache>,
@@ -285,10 +285,17 @@ impl Account {
         let me = Arc::downgrade(self);
         let first = self.first_sync_done.clone();
         let client = self.client.clone();
+        let me_first = me.clone();
         self.spawn(async move {
-            // The first completed sync beat marks "caught up".
+            // The first completed sync response marks "caught up". Until then the account stays
+            // `Initialising`, even though the sync service already reports `Running`.
             client.wait_for_sync().await;
             first.store(true, Ordering::SeqCst);
+            if let Some(me) = me_first.upgrade() {
+                if me.state() == AccountState::Initialising {
+                    me.set_state(AccountState::Syncing);
+                }
+            }
         });
         self.spawn(async move {
             let mut backoff = Duration::from_secs(2);
@@ -297,7 +304,9 @@ impl Account {
                 match state {
                     SyncState::Running => {
                         backoff = Duration::from_secs(2);
-                        me.set_state(AccountState::Syncing)
+                        if me.first_sync_done.load(Ordering::SeqCst) {
+                            me.set_state(AccountState::Syncing)
+                        }
                     }
                     SyncState::Offline => me.set_state(AccountState::Offline),
                     SyncState::Idle => {}

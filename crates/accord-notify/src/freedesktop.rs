@@ -28,8 +28,15 @@ pub struct FreedesktopSink {
 
 impl FreedesktopSink {
     pub fn new(app_name: impl Into<String>, responses: ResponseSender) -> Self {
-        let inline_reply =
-            notify_rust::get_capabilities().map(|caps| caps.iter().any(|c| c == "inline-reply")).unwrap_or(false);
+        // notify-rust's blocking D-Bus calls start their own runtime internally and panic when
+        // called from a tokio thread, so make this one from a plain thread.
+        let inline_reply = std::thread::scope(|s| {
+            s.spawn(|| {
+                notify_rust::get_capabilities().map(|caps| caps.iter().any(|c| c == "inline-reply")).unwrap_or(false)
+            })
+            .join()
+            .unwrap_or(false)
+        });
         Self { app_name: app_name.into(), responses, handles: Default::default(), inline_reply }
     }
 

@@ -9,8 +9,12 @@
 //! 3. `POST {api}/user/login/response` `{request, response: "<code>"}` → `{ "token": "<jwt>" }`
 //! 4. Matrix `POST /login` `{ "type": "org.matrix.login.jwt", "token": "<jwt>" }`
 //!
-//! The unauthenticated calls carry the static header Beeper's own clients send. Everything is
-//! isolated here so a change on Beeper's side only touches this module.
+//! The unauthenticated calls carry the static header Beeper's own clients send. The email and
+//! code steps also carry an `appType` identifying the client: Beeper rejects requests without one
+//! that it accepts (`old-client-login-disabled`). Beeper's open-source bridge manager (`bbctl`)
+//! sends `"bbctl"`, which is the default here; it is configurable via
+//! `BackendConfig::beeper_app_type`. Everything is isolated here so a change on Beeper's side
+//! only touches this module.
 
 use serde::Deserialize;
 use serde_json::json;
@@ -21,6 +25,8 @@ pub const BEEPER_API: &str = "https://api.beeper.com";
 pub const BEEPER_HOMESERVER: &str = "https://matrix.beeper.com";
 pub const BEEPER_SERVER_NAME: &str = "beeper.com";
 const PUBLIC_BEARER: &str = "Bearer BEEPER-PRIVATE-API-PLEASE-DONT-USE";
+/// `appType` sent with the email and code steps (same value as Beeper's `bbctl`).
+pub const DEFAULT_APP_TYPE: &str = "bbctl";
 
 /// True for input the user would type to mean "my Beeper account".
 pub fn is_beeper_server(input: &str) -> bool {
@@ -42,6 +48,7 @@ pub fn is_beeper_user(user_id: &str) -> bool {
 #[derive(Clone)]
 pub(crate) struct BeeperApi {
     base: String,
+    app_type: String,
     http: reqwest::Client,
 }
 
@@ -56,32 +63,51 @@ struct TokenResponse {
 }
 
 impl BeeperApi {
-    pub(crate) fn new(base: impl Into<String>) -> Self {
-        Self { base: base.into().trim_end_matches('/').to_owned(), http: reqwest::Client::new() }
+    pub(crate) fn new(base: impl Into<String>, app_type: impl Into<String>) -> Self {
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("Accord/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_default();
+        Self { base: base.into().trim_end_matches('/').to_owned(), app_type: app_type.into(), http }
     }
 
-    async fn post(&self, path: &str, body: Option<serde_json::Value>) -> Result<reqwest::Response> {
-        let mut req = self.http.post(format!("{}{path}", self.base)).header("Authorization", PUBLIC_BEARER);
-        if let Some(b) = body {
-            req = req.json(&b);
-        }
-        let resp = req.send().await.map_err(|e| Error::Beeper(e.to_string()))?;
+    async fn post(&self, path: &str, body: serde_json::Value) -> Result<reqwest::Response> {
+        let resp = self
+            .http
+            .post(format!("{}{path}", self.base))
+            .header("Authorization", PUBLIC_BEARER)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| Error::Beeper(e.to_string()))?;
         if resp.status().is_success() {
-            Ok(resp)
-        } else if resp.status() == reqwest::StatusCode::FORBIDDEN && path.ends_with("/response") {
-            Err(Error::Beeper("incorrect or expired code".into()))
-        } else {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            Err(Error::Beeper(format!("{path}: HTTP {status}: {text}")))
+            return Ok(resp);
         }
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let msg = v.get("error").and_then(|e| e.as_str()).unwrap_or(&text).to_owned();
+        let code = v.get("errcode").and_then(|e| e.as_str()).unwrap_or_default();
+        if status == reqwest::StatusCode::FORBIDDEN && path.ends_with("/response") {
+            return Err(Error::Beeper("incorrect or expired code".into()));
+        }
+        Err(Error::Beeper(format!("{path}: HTTP {status} {code}: {msg}")))
     }
 
     /// Steps 1 + 2. Returns the request id to pass to [`Self::submit_code`].
     pub(crate) async fn request_code(&self, email: &str) -> Result<String> {
         let start: StartResponse =
-            self.post("/user/login", None).await?.json().await.map_err(|e| Error::Beeper(e.to_string()))?;
-        self.post("/user/login/email", Some(json!({ "request": start.request, "email": email }))).await?;
+            self.post("/user/login", json!({})).await?.json().await.map_err(|e| Error::Beeper(e.to_string()))?;
+        self.post(
+            "/user/login/email",
+            json!({
+                "request": start.request,
+                "email": email.trim(),
+                "appType": self.app_type,
+                "onlyExistingAccounts": true,
+            }),
+        )
+        .await?;
         Ok(start.request)
     }
 
@@ -89,7 +115,15 @@ impl BeeperApi {
     pub(crate) async fn submit_code(&self, request: &str, code: &str) -> Result<String> {
         let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
         let t: TokenResponse = self
-            .post("/user/login/response", Some(json!({ "request": request, "response": code })))
+            .post(
+                "/user/login/response",
+                json!({
+                    "request": request,
+                    "response": code,
+                    "appType": self.app_type,
+                    "onlyExistingAccounts": true,
+                }),
+            )
             .await?
             .json()
             .await
@@ -126,14 +160,18 @@ mod tests {
             .await;
         Mock::given(method("POST"))
             .and(path("/user/login/email"))
-            .and(body_json(json!({"request": "req1", "email": "me@example.com"})))
+            .and(body_json(
+                json!({"request": "req1", "email": "me@example.com", "appType": "bbctl", "onlyExistingAccounts": true}),
+            ))
             .respond_with(ResponseTemplate::new(200))
             .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("POST"))
             .and(path("/user/login/response"))
-            .and(body_json(json!({"request": "req1", "response": "123456"})))
+            .and(body_json(
+                json!({"request": "req1", "response": "123456", "appType": "bbctl", "onlyExistingAccounts": true}),
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"token": "jwt!"})))
             .mount(&server)
             .await;
@@ -143,7 +181,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let api = BeeperApi::new(server.uri());
+        let api = BeeperApi::new(server.uri(), DEFAULT_APP_TYPE);
         let req = api.request_code("me@example.com").await.unwrap();
         assert_eq!(req, "req1");
         assert_eq!(api.submit_code(&req, "123 456").await.unwrap(), "jwt!");
