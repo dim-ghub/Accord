@@ -192,14 +192,32 @@ impl AccountManager {
     }
 
     /// Re-authenticate an account whose tokens were revoked. Keeps its device and keys.
+    ///
+    /// * After a **soft logout** (session expired, device still exists) the same device id is
+    ///   reused, so the encryption keys in the local store stay valid.
+    /// * After a **hard logout** (the device was removed, e.g. from another client's device
+    ///   list) the device and its keys are gone server-side. The local stores are wiped and the
+    ///   account signs in as a new device; label, colour, order and settings are kept.
     pub async fn begin_reauth(&self, id: &AccountId) -> Result<PendingLogin> {
         let account = self.account(id)?;
         account.stop().await;
         let meta = account.meta();
-        let secrets = AccountSecrets::load(&self.shared.config.secrets, *id)
-            .await?
-            .ok_or_else(|| Error::Other("no stored secrets".into()))?;
-        let device = account.client.device_id().map(|d| d.to_string());
+        let soft = !matches!(account.state(), AccountState::NeedsReauth { soft_logout: false });
+        let (secrets, device) = if soft {
+            let secrets = AccountSecrets::load(&self.shared.config.secrets, *id)
+                .await?
+                .ok_or_else(|| Error::Other("no stored secrets".into()))?;
+            (secrets, account.client.device_id().map(|d| d.to_string()))
+        } else {
+            info!(account = %id, "device was removed on the server; starting over with a new device");
+            self.shared.inbox.remove_account(id);
+            self.shared.config.paths.wipe_account(id)?;
+            // Persist the new store key right away (no session yet), so an abandoned re-login
+            // leaves a consistent "needs sign-in" account rather than a store it can't open.
+            let fresh = AccountSecrets::fresh();
+            fresh.save(&self.shared.config.secrets, *id).await?;
+            (fresh, None)
+        };
         PendingLogin::start_reauth(self.login_ctx(), &meta, secrets, device).await
     }
 

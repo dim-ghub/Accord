@@ -358,3 +358,67 @@ async fn notification_reply_is_sent_from_the_right_account() {
     hs_a.verify().await;
     hs_b.verify().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removed_device_is_reported_and_reauth_signs_in_as_new_device() {
+    use wiremock::matchers::header;
+    let hs = MatrixMockServer::new().await;
+    hs.mock_versions().ok().mount().await;
+    hs.mock_get_login_types().ok().mount().await;
+    // First login → token "old" on device OLD; second login → token "new" on device NEW.
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "user_id": "@me:x.test", "access_token": "old", "device_id": "OLD"
+        })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(hs.server())
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "user_id": "@me:x.test", "access_token": "new", "device_id": "NEW"
+        })))
+        .with_priority(2)
+        .mount(hs.server())
+        .await;
+    // The old device was deleted: its token is rejected with a hard logout.
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/sync"))
+        .and(header("authorization", "Bearer old"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "errcode": "M_UNKNOWN_TOKEN", "error": "Invalid access token", "soft_logout": false
+        })))
+        .mount(hs.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/sync"))
+        .and(header("authorization", "Bearer new"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"next_batch": "s1"})).set_delay(Duration::from_millis(200)),
+        )
+        .mount(hs.server())
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = AccountManager::new(config(dir.path(), Arc::new(MemorySecretStore::default()))).unwrap();
+    let p = mgr.begin_login(&hs.uri()).await.unwrap();
+    p.login_password("me", "pw").await.unwrap();
+    let id = mgr.finish_login(p).await.unwrap();
+    mgr.update_meta(&id, |m| m.label = "Work".into()).await.unwrap();
+
+    let account = mgr.account(&id).unwrap();
+    assert!(matches!(account.wait_ready(Duration::from_secs(10)).await, Err(Error::NeedsReauth(a)) if a == id));
+    assert_eq!(account.state(), AccountState::NeedsReauth { soft_logout: false });
+
+    let p = mgr.begin_reauth(&id).await.unwrap();
+    p.login_password("me", "pw").await.unwrap();
+    assert_eq!(mgr.finish_login(p).await.unwrap(), id, "same account, not a new one");
+    let account = mgr.account(&id).unwrap();
+    account.wait_ready(Duration::from_secs(10)).await.unwrap();
+    assert_eq!(account.state(), AccountState::Syncing);
+    assert_eq!(account.client().device_id().unwrap().as_str(), "NEW");
+    assert_eq!(account.meta().label, "Work", "settings survive re-auth");
+    assert_eq!(mgr.accounts().len(), 1);
+}

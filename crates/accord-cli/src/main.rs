@@ -144,6 +144,23 @@ fn account_at(mgr: &AccountManager, n: usize) -> Arc<accord_core::Account> {
     }
 }
 
+/// The account at rail position `n`, once it has started. Fails with a clear message when the
+/// server has signed it out.
+async fn ready(mgr: &AccountManager, n: usize) -> accord_core::Result<Arc<accord_core::Account>> {
+    let a = account_at(mgr, n);
+    match a.wait_ready(Duration::from_secs(60)).await {
+        Err(accord_core::Error::NeedsReauth(_)) => {
+            let m = a.meta();
+            Err(accord_core::Error::Other(format!(
+                "{} ({}) was signed out on the server. Run `accord-cli reauth {n}` to sign in again.",
+                m.label, m.user_id
+            )))
+        }
+        Err(e) => Err(e),
+        Ok(()) => Ok(a),
+    }
+}
+
 async fn wait_synced(mgr: &AccountManager, secs: u64) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
     while tokio::time::Instant::now() < deadline {
@@ -253,11 +270,22 @@ async fn run(mgr: &Arc<AccountManager>, cmd: Cmd) -> accord_core::Result<()> {
         }
         Cmd::Reauth { account } => {
             let a = account_at(mgr, account);
+            let _ = a.wait_ready(Duration::from_secs(30)).await;
+            match a.state() {
+                AccountState::NeedsReauth { soft_logout: false } => println!(
+                    "This device was removed on the server, so Accord will sign in as a new device. \
+                     Verify it afterwards with `accord-cli verify {account}` to read encrypted history."
+                ),
+                AccountState::NeedsReauth { soft_logout: true } => {}
+                _ => println!("Note: {} still has a valid session; signing in again anyway.", a.meta().user_id),
+            }
             let pending = mgr.begin_reauth(&a.id()).await?;
             do_login(mgr, pending).await?;
         }
         Cmd::Accounts => {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            for a in mgr.accounts() {
+                let _ = a.wait_ready(Duration::from_secs(15)).await;
+            }
             for (i, s) in mgr.summaries().iter().enumerate() {
                 println!(
                     "{:>2}. {:<12} {:<28} {:?}/{:?}  {}",
@@ -355,7 +383,7 @@ async fn run(mgr: &Arc<AccountManager>, cmd: Cmd) -> accord_core::Result<()> {
             }
         }
         Cmd::Send { account, room, text } => {
-            let a = account_at(mgr, account);
+            let a = ready(mgr, account).await?;
             let room_id = accord_core::matrix_sdk::ruma::OwnedRoomId::try_from(room.as_str())
                 .map_err(|e| accord_core::Error::Invalid(e.to_string()))?;
             wait_synced(mgr, 60).await;
@@ -366,7 +394,7 @@ async fn run(mgr: &Arc<AccountManager>, cmd: Cmd) -> accord_core::Result<()> {
             println!("sent to {}", RoomKey::new(a.id(), room_id));
         }
         Cmd::History { account, room, count } => {
-            let a = account_at(mgr, account);
+            let a = ready(mgr, account).await?;
             let room_id = accord_core::matrix_sdk::ruma::OwnedRoomId::try_from(room.as_str())
                 .map_err(|e| accord_core::Error::Invalid(e.to_string()))?;
             wait_synced(mgr, 60).await;
@@ -388,7 +416,7 @@ async fn run(mgr: &Arc<AccountManager>, cmd: Cmd) -> accord_core::Result<()> {
             }
         }
         Cmd::Verify { account, wait } => {
-            let a = account_at(mgr, account);
+            let a = ready(mgr, account).await?;
             let mut events = mgr.subscribe();
             wait_synced(mgr, 60).await;
             let request = if wait {
@@ -427,7 +455,7 @@ async fn run(mgr: &Arc<AccountManager>, cmd: Cmd) -> accord_core::Result<()> {
             }
         }
         Cmd::E2ee { account, recover, enable_recovery } => {
-            let a = account_at(mgr, account);
+            let a = ready(mgr, account).await?;
             if let Some(key) = recover {
                 a.recover(&key).await?;
                 println!("recovered");

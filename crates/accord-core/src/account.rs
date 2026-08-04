@@ -171,6 +171,31 @@ impl Account {
         self.state.subscribe()
     }
 
+    /// Wait (up to `timeout`) until the account has finished starting, then fail with
+    /// [`Error::NeedsReauth`] if the server rejected its session. Use before user actions so they
+    /// get a clear "sign in again" instead of a raw HTTP 401.
+    pub async fn wait_ready(&self, timeout: Duration) -> Result<()> {
+        let mut sub = self.state.subscribe();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match self.state() {
+                AccountState::NeedsReauth { .. } => return Err(Error::NeedsReauth(self.id)),
+                AccountState::Disabled => {
+                    return Err(Error::Invalid(format!("account {} is disabled", self.meta().label)))
+                }
+                AccountState::Initialising => {}
+                _ => return Ok(()),
+            }
+            if tokio::time::timeout_at(deadline, sub.next()).await.ok().flatten().is_none() {
+                // Timed out (or stream ended): report the latest state.
+                return match self.state() {
+                    AccountState::NeedsReauth { .. } => Err(Error::NeedsReauth(self.id)),
+                    _ => Ok(()),
+                };
+            }
+        }
+    }
+
     pub fn sync_mode(&self) -> Option<SyncMode> {
         *self.sync_mode.read().unwrap()
     }
