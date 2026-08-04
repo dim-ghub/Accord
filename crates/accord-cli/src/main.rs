@@ -144,6 +144,15 @@ fn account_at(mgr: &AccountManager, n: usize) -> Arc<accord_core::Account> {
     }
 }
 
+/// Show the SAS emojis and ask whether they match the other device.
+async fn confirm_emojis(emojis: Vec<accord_core::SasEmoji>) -> bool {
+    println!("\nDo these emojis match the ones on your other device?\n");
+    println!("  {}", emojis.iter().map(|e| e.symbol.as_str()).collect::<Vec<_>>().join("   "));
+    println!("  {}\n", emojis.iter().map(|e| e.description.as_str()).collect::<Vec<_>>().join(" · "));
+    let answer = tokio::task::spawn_blocking(|| prompt("Match? [y/N] ")).await.unwrap_or_default();
+    matches!(answer.to_lowercase().as_str(), "y" | "yes")
+}
+
 /// The account at rail position `n`, once it has started. Fails with a clear message when the
 /// server has signed it out.
 async fn ready(mgr: &AccountManager, n: usize) -> accord_core::Result<Arc<accord_core::Account>> {
@@ -361,6 +370,7 @@ async fn run(mgr: &Arc<AccountManager>, cmd: Cmd) -> accord_core::Result<()> {
             tokio::spawn(accord_notify::pump_responses(mgr.clone(), resp_rx));
             let mut notes = mgr.notifications().subscribe();
             let mut events = mgr.subscribe();
+            let mut seen_flows = std::collections::HashSet::new();
             println!("Listening on {} account(s). Ctrl-C to stop.", mgr.accounts().len());
             loop {
                 tokio::select! {
@@ -373,7 +383,24 @@ async fn run(mgr: &Arc<AccountManager>, cmd: Cmd) -> accord_core::Result<()> {
                             let label = mgr.account(&account).map(|a| a.meta().label).unwrap_or_default();
                             println!("• {label}: {}", state_str(&state));
                         }
-                        BackendEvent::VerificationRequested { user_id, .. } => println!("• verification requested by {user_id}"),
+                        BackendEvent::VerificationRequested { account, user_id, flow_id } => {
+                            // Clients often send the same request more than once; answer each flow once.
+                            if !seen_flows.insert(flow_id.clone()) {
+                                continue;
+                            }
+                            let Ok(a) = mgr.account(&account) else { continue };
+                            println!("• verification requested by {user_id} on {}", a.meta().label);
+                            tokio::spawn(async move {
+                                let Some(request) = a.verification_request(&user_id, &flow_id).await else {
+                                    println!("• that verification request is no longer available");
+                                    return;
+                                };
+                                match a.run_verification(request, confirm_emojis).await {
+                                    Ok(outcome) => println!("• verification on {}: {outcome:?}", a.meta().label),
+                                    Err(e) => println!("• verification failed: {e}"),
+                                }
+                            });
+                        }
                         BackendEvent::Error { message, .. } => println!("• error: {message}"),
                         BackendEvent::OpenRoom(k) => println!("• open {k}"),
                         BackendEvent::AccountsChanged => {}
@@ -438,15 +465,7 @@ async fn run(mgr: &Arc<AccountManager>, cmd: Cmd) -> accord_core::Result<()> {
                 println!("Sent a verification request. Accept it on your other device (e.g. your phone).");
                 r
             };
-            let outcome = a
-                .run_verification(request, |emojis| async move {
-                    println!("\nDo these emojis match the ones on your other device?\n");
-                    println!("  {}", emojis.iter().map(|e| e.symbol.as_str()).collect::<Vec<_>>().join("   "));
-                    println!("  {}\n", emojis.iter().map(|e| e.description.as_str()).collect::<Vec<_>>().join(" · "));
-                    let answer = tokio::task::spawn_blocking(|| prompt("Match? [y/N] ")).await.unwrap_or_default();
-                    matches!(answer.to_lowercase().as_str(), "y" | "yes")
-                })
-                .await?;
+            let outcome = a.run_verification(request, confirm_emojis).await?;
             println!("{outcome:?}");
             if outcome == accord_core::VerificationOutcome::Verified {
                 println!("Fetching encryption secrets and key backup from your other device…");
