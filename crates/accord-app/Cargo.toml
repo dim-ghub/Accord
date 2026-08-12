@@ -1,0 +1,29 @@
+[package]
+name = "accord-app"
+description = "Accord desktop app (GPUI)"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "accord"
+path = "src/main.rs"
+
+[dependencies]
+accord-core = { path = "../accord-core" }
+accord-store = { path = "../accord-store" }
+accord-notify = { path = "../accord-notify" }
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui-component = "0.11"
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["wayland", "x11", "font-kit"] }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+gpui-kit-assets = "0.11"
+eyeball = "0.8"
+eyeball-im = "0.9"
+futures = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+open = "5"

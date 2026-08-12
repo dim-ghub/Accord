@@ -1,0 +1,78 @@
+//! Sample data for screenshots and UI work without a homeserver (`ACCORD_DEMO=1`).
+
+use accord_core::{
+    bridge::BridgeInfo, matrix_sdk::ruma::OwnedRoomId, AccountId, AccountManager, Membership, MessagePreview, RoomKey,
+    RoomSummary,
+};
+
+fn room(
+    account: AccountId,
+    id: &str,
+    name: &str,
+    dm: bool,
+    unread: u64,
+    net: Option<(&str, &str)>,
+    ts: u64,
+) -> RoomSummary {
+    RoomSummary {
+        key: RoomKey::new(account, OwnedRoomId::try_from(id).unwrap()),
+        name: name.into(),
+        topic: None,
+        avatar_url: None,
+        canonical_alias: None,
+        membership: Membership::Joined,
+        is_dm: dm,
+        is_space: false,
+        is_encrypted: true,
+        is_favourite: false,
+        is_low_priority: false,
+        is_marked_unread: false,
+        notification_mode: None,
+        unread_messages: unread,
+        unread_notifications: unread,
+        unread_mentions: 0,
+        joined_members: if dm { 2 } else { 6 },
+        last_activity_ms: ts,
+        preview: Some(MessagePreview {
+            event_id: None,
+            sender: "@x:y".into(),
+            sender_name: None,
+            body: "…".into(),
+            timestamp_ms: ts,
+        }),
+        bridge: net.map(|(p, n)| BridgeInfo {
+            protocol: p.into(),
+            network_name: n.into(),
+            network_avatar: None,
+            channel_id: None,
+            channel_name: None,
+            bot: None,
+            heuristic: false,
+        }),
+        is_bridge_management: false,
+        parent_spaces: vec![],
+        shared_with: vec![],
+    }
+}
+
+pub fn fill(mgr: &AccountManager) {
+    let (b, m) = (AccountId::new(), AccountId::new());
+    let inbox = mgr.inbox();
+    let wa = Some(("whatsapp", "WhatsApp"));
+    let tg = Some(("telegram", "Telegram"));
+    let gm = Some(("gmessages", "Google Messages"));
+    for r in [
+        room(b, "!wc:beeper.local", "Weekend climbing crew", false, 0, wa, 9),
+        room(b, "!fam:beeper.local", "Family", false, 1, wa, 8),
+        room(b, "!tom:beeper.local", "Tom Okafor", true, 0, wa, 3),
+        room(b, "!lena:beeper.local", "Lena Koch", true, 0, tg, 7),
+        room(b, "!ds:beeper.local", "Design study group", false, 5, tg, 6),
+        room(b, "!mum:beeper.local", "Mum", true, 3, gm, 10),
+        room(m, "!dana:matrix.org", "Dana Ellis", true, 0, None, 5),
+        room(m, "!jonas:matrix.org", "Jonas S.", true, 1, None, 4),
+        room(m, "!book:matrix.org", "book-club", false, 2, None, 2),
+        room(m, "!flat:matrix.org", "flatmates", false, 0, None, 1),
+    ] {
+        inbox.insert_for_demo(r);
+    }
+}

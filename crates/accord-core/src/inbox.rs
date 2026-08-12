@@ -29,6 +29,8 @@ pub struct InboxFilter {
     pub network: Option<String>,
     /// Only direct children of this space (as seen by the space's account).
     pub space: Option<RoomKey>,
+    /// "Home": Matrix DMs and rooms that are neither bridged nor inside any space.
+    pub home: bool,
     /// Case-insensitive substring over name / alias / preview.
     pub query: Option<String>,
     pub include_spaces: bool,
@@ -76,6 +78,9 @@ impl InboxFilter {
                 (Some(b), n) if b.protocol == n => {}
                 _ => return false,
             }
+        }
+        if self.home && (r.bridge.is_some() || !r.parent_spaces.is_empty()) {
+            return false;
         }
         if let Some(space) = &self.space {
             if r.key.account != space.account || !r.parent_spaces.contains(&space.room) {
@@ -166,6 +171,12 @@ impl UnifiedInbox {
         self.bump();
     }
 
+    /// Insert a summary directly (UI demos and screenshots without a homeserver).
+    #[doc(hidden)]
+    pub fn insert_for_demo(&self, summary: RoomSummary) {
+        self.upsert(summary);
+    }
+
     pub(crate) fn remove(&self, key: &RoomKey) {
         if self.rooms.write().unwrap().remove(key).is_some() {
             self.bump();
@@ -246,6 +257,14 @@ impl UnifiedInbox {
             t.mentions += r.unread_mentions;
         }
         t
+    }
+
+    /// Bridged networks of the given accounts (the rail's pinned bridge tray), most rooms
+    /// first. Excludes plain Matrix.
+    pub fn bridges(&self, accounts: &[AccountId]) -> Vec<NetworkSummary> {
+        let mut v = self.networks(Some(accounts));
+        v.retain(|n| n.protocol != "matrix");
+        v
     }
 
     /// Distinct networks present, for the filter bar. `"matrix"` = not bridged.
@@ -362,6 +381,9 @@ mod tests {
         assert_eq!((t.rooms, t.notifications, t.invites), (1, 2, 1));
         assert_eq!(t.per_account[&beeper].notifications, 2);
 
+        let home = inbox.snapshot(&InboxFilter { home: true, ..Default::default() });
+        assert!(home.iter().all(|r| r.bridge.is_none()));
+        assert_eq!(inbox.bridges(&[beeper]).iter().map(|n| n.protocol.as_str()).collect::<Vec<_>>(), vec!["whatsapp"]);
         let nets = inbox.networks(None);
         assert_eq!(nets.iter().map(|n| n.protocol.as_str()).collect::<Vec<_>>(), vec!["matrix", "whatsapp"]);
     }
