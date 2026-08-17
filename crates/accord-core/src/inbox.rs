@@ -36,7 +36,7 @@ pub struct InboxFilter {
     pub include_spaces: bool,
     pub include_bridge_management: bool,
     pub include_left: bool,
-    /// Only Beeper's own rooms (Note to self, Reminders, …).
+    /// Only Beeper's own rooms (Note to self, Reminders, …). They are excluded otherwise.
     pub beeper_system: bool,
     /// Also list chats that are folded into a Beeper merged chat.
     pub include_merged_members: bool,
@@ -93,7 +93,8 @@ impl InboxFilter {
         {
             return false;
         }
-        if self.beeper_system != r.is_beeper_system && (self.beeper_system || self.home) {
+        // Beeper's own rooms are not chats; Beeper's clients never list them.
+        if self.beeper_system != r.is_beeper_system {
             return false;
         }
         if let Some(space) = &self.space {
@@ -259,7 +260,11 @@ impl UnifiedInbox {
         let rooms = self.rooms.read().unwrap();
         let mut t = UnreadTotals::default();
         for r in rooms.values() {
-            if r.is_space || r.is_bridge_management || matches!(r.membership, Membership::Left | Membership::Banned) {
+            if r.is_space
+                || r.is_bridge_management
+                || r.is_beeper_system
+                || matches!(r.membership, Membership::Left | Membership::Banned)
+            {
                 continue;
             }
             let muted = r.notification_mode == Some(crate::rooms::RoomNotificationMode::Mute);
@@ -297,7 +302,11 @@ impl UnifiedInbox {
         let mut map: BTreeMap<String, NetworkSummary> = BTreeMap::new();
         let mut seen = HashSet::new();
         for r in rooms.values() {
-            if r.is_space || r.is_bridge_management || accounts.is_some_and(|a| !a.contains(&r.key.account)) {
+            if r.is_space
+                || r.is_bridge_management
+                || r.is_beeper_system
+                || accounts.is_some_and(|a| !a.contains(&r.key.account))
+            {
                 continue;
             }
             if !seen.insert(&r.key) {
@@ -440,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn merged_chats_replace_members_and_system_rooms_leave_home() {
+    fn merged_chats_replace_members_and_system_rooms_are_hidden() {
         let inbox = UnifiedInbox::default();
         let acc = AccountId::new();
         let bridge = |p: &str| BridgeInfo {
@@ -468,6 +477,7 @@ mod tests {
 
         let all = inbox.snapshot(&InboxFilter::default());
         assert!(!all.iter().any(|r| r.key.room == "!wa:x" || r.key.room == "!sg:x"), "members folded away");
+        assert!(!all.iter().any(|r| r.is_beeper_system), "Beeper's own rooms are not listed");
         let t = all.iter().find(|r| r.key.room == "!tabby:x").unwrap();
         assert_eq!(t.unread_notifications, 3);
         assert_eq!(t.last_activity_ms, 30);

@@ -43,7 +43,9 @@ pub use notifications::{
 };
 pub use push::{PushConfig, PushPayload};
 pub use room_ops::UserSearchResult;
-pub use rooms::{Membership, MessagePreview, RoomKey, RoomNotificationMode, RoomSummary};
+pub use rooms::{
+    message_body as rooms_message_body, Membership, MessagePreview, RoomKey, RoomNotificationMode, RoomSummary,
+};
 pub use runtime::Backend;
 pub use spaces::SpaceEntry;
 pub use timeline::RoomTimeline;

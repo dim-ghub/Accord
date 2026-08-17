@@ -122,7 +122,7 @@ pub struct RoomSummary {
     /// Bridge bot / login rooms; hidden from the inbox by default.
     pub is_bridge_management: bool,
     /// Rooms Beeper creates for itself (Note to self, Reminders, Bookmarks, Updates, Blasts,
-    /// Removed messages, Help, …). Shown under the "Beeper" entry, not in Home.
+    /// Removed messages, Help, …). Not chats: excluded from lists, counts and notifications.
     pub is_beeper_system: bool,
     /// Beeper merged chat (`com.beeper.union`): the member chats it combines, oldest first.
     /// Non-empty means this row stands for one person across several networks.

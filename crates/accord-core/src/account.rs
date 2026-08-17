@@ -527,6 +527,9 @@ impl Account {
         if Some(&incoming.sender) == own.as_ref() {
             return;
         }
+        if self.is_beeper() && rooms::is_beeper_system_room(&room).await {
+            return;
+        }
         // Don't replay history: before the first sync completes only accept events newer than
         // start; afterwards ignore anything older than 15 minutes (catch-up after sleep is ok).
         let now = now_ms();

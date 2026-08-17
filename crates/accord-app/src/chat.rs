@@ -52,8 +52,9 @@ enum ImageSlot {
 
 /// What to draw for one message's body.
 enum Body {
-    Text(String),
+    Text(String, bool),
     Undecryptable,
+    Deleted,
     Image { key: String, source: MediaSource, thumb: Option<MediaSource>, w: f32, h: f32, caption: Option<String> },
     File { name: String, detail: String, source: MediaSource, icon: &'static str },
 }
@@ -71,6 +72,13 @@ pub struct ChatView {
     /// Which source the composer sends to (merged chats: newest by default).
     target: Option<usize>,
     images: HashMap<String, ImageSlot>,
+    /// Composer mode: replying to / editing a message (source index, item).
+    reply_to: Option<(usize, EventTimelineItem)>,
+    editing: Option<(usize, EventTimelineItem)>,
+    /// Delete needs a second click; holds the item key that is armed.
+    armed_delete: Option<String>,
+    /// Reply quotes already requested from the server.
+    fetched_replies: std::collections::HashSet<String>,
     error: Option<String>,
     _subs: Vec<Subscription>,
 }
@@ -195,6 +203,10 @@ impl ChatView {
             input,
             target: None,
             images: HashMap::new(),
+            reply_to: None,
+            editing: None,
+            armed_delete: None,
+            fetched_replies: Default::default(),
             error: None,
             _subs: vec![sub],
         }
@@ -207,7 +219,7 @@ impl ChatView {
     fn rebuild_rows(&mut self) {
         let shown = |e: &EventTimelineItem| {
             let c = e.content();
-            c.as_message().is_some() || c.is_unable_to_decrypt()
+            c.as_message().is_some() || c.is_unable_to_decrypt() || c.is_redacted()
         };
         let mut rows = Vec::new();
         if self.sources.len() == 1 {
@@ -265,19 +277,135 @@ impl ChatView {
         if text.trim().is_empty() {
             return;
         }
-        let src = &self.sources[self.send_target()];
+        enum Action {
+            Send,
+            Reply(accord_core::matrix_sdk::ruma::OwnedEventId),
+            Edit(accord_core::matrix_sdk_ui::timeline::TimelineEventItemId),
+        }
+        // Replies and edits go to the room the original message is in (matters for merged chats).
+        let (src_ix, action) = if let Some((ix, item)) = self.editing.take() {
+            (ix, Action::Edit(item.identifier()))
+        } else if let Some((ix, item)) = self.reply_to.take() {
+            match item.event_id() {
+                Some(id) => (ix, Action::Reply(id.to_owned())),
+                None => (ix, Action::Send),
+            }
+        } else {
+            (self.send_target(), Action::Send)
+        };
+        let src = &self.sources[src_ix];
         let Some(tl) = src.timeline.clone() else { return };
         let key = src.key.clone();
         self.input.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
         let mgr = self.mgr.clone();
         self.rt.spawn(async move {
-            if let Err(e) = tl.send_text(&text).await {
+            let res = match action {
+                Action::Send => tl.send_text(&text).await,
+                Action::Reply(id) => tl.reply_text(&text, id).await,
+                Action::Edit(id) => tl.edit_text(&id, &text).await,
+            };
+            if let Err(e) = res {
                 tracing::warn!("send failed: {e}");
             }
             if let Ok(a) = mgr.account(&key.account) {
                 let _ = a.mark_room_read(&key.room).await;
             }
         });
+    }
+
+    fn start_reply(&mut self, src: usize, item: &EventTimelineItem, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing = None;
+        self.reply_to = Some((src, item.clone()));
+        self.input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn start_edit(&mut self, src: usize, item: &EventTimelineItem, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(m) = item.content().as_message() else { return };
+        let text = m.body().to_owned();
+        self.reply_to = None;
+        self.editing = Some((src, item.clone()));
+        self.input.update(cx, |s, cx| {
+            s.set_value(text, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn cancel_compose_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.take().is_some() {
+            self.input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.reply_to = None;
+        cx.notify();
+    }
+
+    fn delete(&mut self, src: usize, item: &EventTimelineItem, cx: &mut Context<Self>) {
+        let key = item_key(item);
+        if self.armed_delete.as_ref() != Some(&key) {
+            self.armed_delete = Some(key);
+            cx.notify();
+            return;
+        }
+        self.armed_delete = None;
+        let Some(tl) = self.sources.get(src).and_then(|s| s.timeline.clone()) else { return };
+        let id = item.identifier();
+        self.rt.spawn(async move {
+            if let Err(e) = tl.redact(&id, None).await {
+                tracing::warn!("delete failed: {e}");
+            }
+        });
+        cx.notify();
+    }
+
+    /// Quote shown above a reply. Fetches the replied-to event once if it isn't loaded.
+    fn render_reply_quote(&mut self, src: usize, ev: &EventTimelineItem) -> Option<AnyElement> {
+        let details = ev.content().in_reply_to()?;
+        let (who, text) = match &details.event {
+            TimelineDetails::Ready(e) => {
+                let who = match &e.sender_profile {
+                    TimelineDetails::Ready(p) => p.display_name.clone().unwrap_or_else(|| e.sender.to_string()),
+                    _ => e.sender.to_string(),
+                };
+                let text = if e.content.is_redacted() {
+                    "Message deleted".to_owned()
+                } else if let Some(m) = e.content.as_message() {
+                    accord_core::rooms_message_body(m.msgtype())
+                } else {
+                    "Message".to_owned()
+                };
+                (who, text)
+            }
+            TimelineDetails::Unavailable => {
+                let id = details.event_id.to_string();
+                if self.fetched_replies.insert(id) {
+                    if let Some(tl) = self.sources.get(src).and_then(|s| s.timeline.clone()) {
+                        let item_id = ev.identifier();
+                        self.rt.spawn(async move {
+                            if let accord_core::matrix_sdk_ui::timeline::TimelineEventItemId::EventId(own) = item_id {
+                                let _ = tl.inner().fetch_details_for_event(&own).await;
+                            }
+                        });
+                    }
+                }
+                ("…".to_owned(), "Loading reply".to_owned())
+            }
+            _ => ("…".to_owned(), "Loading reply".to_owned()),
+        };
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .mb(px(2.))
+                .text_size(px(13.))
+                .text_color(c(ON_VAR))
+                .child(icon("corner-up-left", 14., ON_MUTED))
+                .child(div().font_weight(FontWeight::BOLD).text_color(c(avatar_colors(&who).1)).child(who))
+                .child(div().truncate().max_w(px(520.)).child(text))
+                .into_any_element(),
+        )
     }
 
     fn toggle_reaction(&mut self, src: usize, item: &EventTimelineItem, reaction: &str) {
@@ -354,6 +482,9 @@ impl ChatView {
 
     fn body_of(ev: &EventTimelineItem) -> Option<Body> {
         let content = ev.content();
+        if content.is_redacted() {
+            return Some(Body::Deleted);
+        }
         if content.is_unable_to_decrypt() {
             return Some(Body::Undecryptable);
         }
@@ -413,21 +544,39 @@ impl ChatView {
                 source: a.source.clone(),
                 icon: "audio-lines",
             },
-            other => Body::Text(match other {
-                MessageType::Emote(e) => format!("* {}", e.body),
-                _ => m.body().to_owned(),
-            }),
+            other => Body::Text(
+                match other {
+                    MessageType::Emote(e) => format!("* {}", e.body),
+                    _ => m.body().to_owned(),
+                },
+                m.is_edited(),
+            ),
         })
     }
 
     fn render_body(&mut self, body: Body, room: &RoomKey, local: bool, cx: &mut Context<Self>) -> AnyElement {
         match body {
-            Body::Text(t) => div()
+            Body::Text(t, edited) => div()
+                .flex()
+                .flex_wrap()
+                .items_end()
+                .gap(px(6.))
                 .text_size(px(15.))
                 .line_height(px(22.))
                 .text_color(c(ON))
                 .when(local, |d| d.opacity(0.6))
                 .child(t)
+                .when(edited, |d| d.child(div().text_size(px(11.)).text_color(c(ON_MUTED)).child("(edited)")))
+                .into_any_element(),
+            Body::Deleted => div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_size(px(14.))
+                .italic()
+                .text_color(c(ON_MUTED))
+                .child(icon("trash", 14., ON_MUTED))
+                .child("Message deleted")
                 .into_any_element(),
             Body::Undecryptable => div()
                 .text_size(px(15.))
@@ -576,6 +725,8 @@ impl ChatView {
         let (_, name_color) = avatar_colors(&sender);
         let room = self.sources[src].key.clone();
         let network = self.sources[src].network.clone().filter(|_| self.sources.len() > 1);
+        let quote = self.render_reply_quote(src, ev);
+        let deleted = matches!(body, Body::Deleted);
         let body = self.render_body(body, &room, ev.is_local_echo(), cx);
         let reactions = self.render_reactions(src, ix, ev, cx);
 
@@ -611,7 +762,46 @@ impl ChatView {
             );
         }
 
-        let content = div().flex().flex_col().min_w(px(0.)).flex_1().child(body).children(reactions);
+        // Reply / edit / delete.
+        if !deleted {
+            bar = bar.child(div().w(px(1.)).h(px(20.)).mx(px(2.)).bg(c(OUTLINE)));
+            let action = |id: String, ic: &'static str, color: u32| {
+                div()
+                    .id(SharedString::from(id))
+                    .size(px(30.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(SELECTED)))
+                    .child(icon(ic, 16., color))
+            };
+            if ev.can_be_replied_to() {
+                let evc = ev.clone();
+                bar = bar.child(
+                    action(format!("reply-{ix}"), "reply", ON_VAR)
+                        .on_click(cx.listener(move |this, _, window, cx| this.start_reply(src, &evc, window, cx))),
+                );
+            }
+            if ev.is_own() && ev.is_editable() {
+                let evc = ev.clone();
+                bar = bar.child(
+                    action(format!("edit-{ix}"), "pencil", ON_VAR)
+                        .on_click(cx.listener(move |this, _, window, cx| this.start_edit(src, &evc, window, cx))),
+                );
+            }
+            if ev.is_own() {
+                let armed = self.armed_delete.as_ref() == Some(&item_key(ev));
+                let evc = ev.clone();
+                bar = bar.child(
+                    action(format!("delete-{ix}"), "trash", if armed { DANGER } else { ON_VAR })
+                        .when(armed, |d| d.bg(c(0x3A1A17)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.delete(src, &evc, cx))),
+                );
+            }
+        }
+        let content = div().flex().flex_col().min_w(px(0.)).flex_1().children(quote).child(body).children(reactions);
         let row = div()
             .id(group.clone())
             .group(group)
@@ -661,6 +851,10 @@ impl ChatView {
         };
         row.child(bar).into_any_element()
     }
+}
+
+fn item_key(item: &EventTimelineItem) -> String {
+    item.event_id().map(|e| e.to_string()).unwrap_or_else(|| format!("{:?}", item.identifier()))
 }
 
 fn fmt_date(ts: u64) -> String {
@@ -801,6 +995,45 @@ impl Render for ChatView {
                 .child(icon("chevrons-up-down", 14., ON_PRIMARY_CONT))
         });
 
+        let mode = match (&self.editing, &self.reply_to) {
+            (Some(_), _) => Some(("pencil", "Editing message".to_owned())),
+            (None, Some((_, item))) => {
+                let who = match item.sender_profile() {
+                    TimelineDetails::Ready(p) => p.display_name.clone().unwrap_or_else(|| item.sender().to_string()),
+                    _ => item.sender().to_string(),
+                };
+                Some(("reply", format!("Replying to {who}")))
+            }
+            _ => None,
+        };
+        let banner = mode.map(|(ic, text)| {
+            div()
+                .mx(px(16.))
+                .px(px(16.))
+                .py(px(8.))
+                .rounded_t(px(20.))
+                .bg(c(SURFACE_HIER))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(px(13.))
+                .text_color(c(ON_VAR))
+                .child(icon(ic, 14., PRIMARY))
+                .child(div().flex_1().child(text))
+                .child(
+                    div()
+                        .id("cancel-mode")
+                        .size(px(24.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c(SELECTED)))
+                        .on_click(cx.listener(|this, _, window, cx| this.cancel_compose_mode(window, cx)))
+                        .child(icon("x", 14., ON_VAR)),
+                )
+        });
         let composer = div()
             .mx(px(16.))
             .mb(px(16.))
@@ -828,6 +1061,6 @@ impl Render for ChatView {
                     .child(icon("send", 20., ON_PRIMARY)),
             );
 
-        div().size_full().flex().flex_col().bg(c(BG)).child(header).child(body).child(composer)
+        div().size_full().flex().flex_col().bg(c(BG)).child(header).child(body).children(banner).child(composer)
     }
 }
