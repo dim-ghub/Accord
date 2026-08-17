@@ -36,6 +36,10 @@ pub struct InboxFilter {
     pub include_spaces: bool,
     pub include_bridge_management: bool,
     pub include_left: bool,
+    /// Only Beeper's own rooms (Note to self, Reminders, …).
+    pub beeper_system: bool,
+    /// Also list chats that are folded into a Beeper merged chat.
+    pub include_merged_members: bool,
 }
 
 impl InboxFilter {
@@ -73,13 +77,23 @@ impl InboxFilter {
             return false;
         }
         if let Some(net) = &self.network {
+            let merged_match = r.merged_networks.iter().any(|b| &b.protocol == net);
             match (&r.bridge, net.as_str()) {
-                (None, "matrix") => {}
+                _ if merged_match => {}
+                (None, "matrix") if r.merged_networks.is_empty() => {}
                 (Some(b), n) if b.protocol == n => {}
                 _ => return false,
             }
         }
-        if self.home && (r.bridge.is_some() || !r.parent_spaces.is_empty()) {
+        if self.home
+            && (r.bridge.is_some()
+                || !r.parent_spaces.is_empty()
+                || r.is_beeper_system
+                || !r.merged_networks.is_empty())
+        {
+            return false;
+        }
+        if self.beeper_system != r.is_beeper_system && (self.beeper_system || self.home) {
             return false;
         }
         if let Some(space) = &self.space {
@@ -196,7 +210,8 @@ impl UnifiedInbox {
 
     pub fn get(&self, key: &RoomKey) -> Option<RoomSummary> {
         let rooms = self.rooms.read().unwrap();
-        let mut s = rooms.get(key)?.clone();
+        let s = rooms.get(key)?;
+        let mut s = if s.merged_members.is_empty() { s.clone() } else { fold_merged(s, &rooms) };
         s.shared_with =
             rooms.keys().filter(|k| k.room == key.room && k.account != key.account).map(|k| k.account).collect();
         Some(s)
@@ -210,11 +225,20 @@ impl UnifiedInbox {
         for k in rooms.keys() {
             by_room.entry(&k.room).or_default().push(k.account);
         }
+        // Beeper merged chats stand in for their member chats.
+        let mut merged_into: HashMap<RoomKey, RoomKey> = HashMap::new();
+        for r in rooms.values().filter(|r| !r.merged_members.is_empty()) {
+            for m in &r.merged_members {
+                merged_into.insert(RoomKey::new(r.key.account, m.clone()), r.key.clone());
+            }
+        }
         let mut out: Vec<RoomSummary> = rooms
             .values()
+            .filter(|r| filter.include_merged_members || !merged_into.contains_key(&r.key))
+            .map(|r| if r.merged_members.is_empty() { r.clone() } else { fold_merged(r, &rooms) })
             .filter(|r| filter.matches(r))
             .map(|r| {
-                let mut r = r.clone();
+                let mut r = r;
                 r.shared_with = by_room[&r.key.room].iter().copied().filter(|a| *a != r.key.account).collect();
                 r.shared_with.sort();
                 r
@@ -296,6 +320,30 @@ impl UnifiedInbox {
     }
 }
 
+/// A merged chat's row: unread summed over its members, newest member message as preview,
+/// newest member activity for sorting, and the members' networks.
+fn fold_merged(union: &RoomSummary, rooms: &HashMap<RoomKey, RoomSummary>) -> RoomSummary {
+    let mut out = union.clone();
+    for m in &union.merged_members {
+        let Some(r) = rooms.get(&RoomKey::new(union.key.account, m.clone())) else { continue };
+        out.unread_messages += r.unread_messages;
+        out.unread_notifications += r.unread_notifications;
+        out.unread_mentions += r.unread_mentions;
+        out.is_marked_unread |= r.is_marked_unread;
+        if r.last_activity_ms > out.last_activity_ms {
+            out.last_activity_ms = r.last_activity_ms;
+            out.preview = r.preview.clone().or(out.preview.take());
+        }
+        if let Some(b) = &r.bridge {
+            if !out.merged_networks.iter().any(|n| n.protocol == b.protocol) {
+                out.merged_networks.push(b.clone());
+            }
+        }
+    }
+    out.is_dm = true;
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use matrix_sdk::ruma::owned_room_id;
@@ -326,6 +374,9 @@ mod tests {
             preview: None,
             bridge: None,
             is_bridge_management: false,
+            is_beeper_system: false,
+            merged_members: vec![],
+            merged_networks: vec![],
             parent_spaces: vec![],
             shared_with: vec![],
         }
@@ -386,6 +437,50 @@ mod tests {
         assert_eq!(inbox.bridges(&[beeper]).iter().map(|n| n.protocol.as_str()).collect::<Vec<_>>(), vec!["whatsapp"]);
         let nets = inbox.networks(None);
         assert_eq!(nets.iter().map(|n| n.protocol.as_str()).collect::<Vec<_>>(), vec!["matrix", "whatsapp"]);
+    }
+
+    #[test]
+    fn merged_chats_replace_members_and_system_rooms_leave_home() {
+        let inbox = UnifiedInbox::default();
+        let acc = AccountId::new();
+        let bridge = |p: &str| BridgeInfo {
+            protocol: p.into(),
+            network_name: p.into(),
+            network_avatar: None,
+            channel_id: None,
+            channel_name: None,
+            bot: None,
+            heuristic: false,
+        };
+        let mut wa = summary(acc, "!wa:x", 10);
+        wa.bridge = Some(bridge("whatsapp"));
+        wa.unread_notifications = 2;
+        let mut sg = summary(acc, "!sg:x", 30);
+        sg.bridge = Some(bridge("signal"));
+        sg.unread_notifications = 1;
+        let mut tabby = summary(acc, "!tabby:x", 1);
+        tabby.merged_members = vec![owned_room_id!("!wa:x"), owned_room_id!("!sg:x")];
+        let mut notes = summary(acc, "!notes:beeper.local", 5);
+        notes.is_beeper_system = true;
+        for r in [wa, sg, tabby, notes, summary(acc, "!plain:x", 2)] {
+            inbox.upsert(r);
+        }
+
+        let all = inbox.snapshot(&InboxFilter::default());
+        assert!(!all.iter().any(|r| r.key.room == "!wa:x" || r.key.room == "!sg:x"), "members folded away");
+        let t = all.iter().find(|r| r.key.room == "!tabby:x").unwrap();
+        assert_eq!(t.unread_notifications, 3);
+        assert_eq!(t.last_activity_ms, 30);
+        assert_eq!(t.merged_networks.len(), 2);
+
+        let whatsapp = inbox.snapshot(&InboxFilter { network: Some("whatsapp".into()), ..Default::default() });
+        assert_eq!(whatsapp.iter().map(|r| r.key.room.as_str()).collect::<Vec<_>>(), vec!["!tabby:x"]);
+
+        let home = inbox.snapshot(&InboxFilter { home: true, ..Default::default() });
+        assert_eq!(home.iter().map(|r| r.key.room.as_str()).collect::<Vec<_>>(), vec!["!plain:x"]);
+        let system = inbox.snapshot(&InboxFilter { beeper_system: true, ..Default::default() });
+        assert_eq!(system.iter().map(|r| r.key.room.as_str()).collect::<Vec<_>>(), vec!["!notes:beeper.local"]);
+        assert_eq!(inbox.get(&RoomKey::new(acc, owned_room_id!("!tabby:x"))).unwrap().unread_notifications, 3);
     }
 
     #[test]

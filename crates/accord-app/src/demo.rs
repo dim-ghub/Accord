@@ -50,6 +50,9 @@ fn room(
             heuristic: false,
         }),
         is_bridge_management: false,
+        is_beeper_system: false,
+        merged_members: vec![],
+        merged_networks: vec![],
         parent_spaces: vec![],
         shared_with: vec![],
     }
@@ -72,7 +75,27 @@ pub fn fill(mgr: &AccountManager) {
         room(m, "!jonas:matrix.org", "Jonas S.", true, 1, None, 4),
         room(m, "!book:matrix.org", "book-club", false, 2, None, 2),
         room(m, "!flat:matrix.org", "flatmates", false, 0, None, 1),
+        room(b, "!tabby-wa:beeper.local", "Tabby", true, 2, wa, 11),
+        room(b, "!tabby-tg:beeper.local", "Tabby", true, 1, tg, 12),
     ] {
         inbox.insert_for_demo(r);
     }
+    // Beeper's own rooms.
+    for (id, name) in [
+        ("!notes:beeper.local", "Note to self"),
+        ("!reminders:beeper.local", "Reminders"),
+        ("!bookmarks:beeper.local", "Bookmarks"),
+        ("!updates:beeper.local", "Beeper Updates"),
+    ] {
+        let mut r = room(b, id, name, false, 0, None, 1);
+        r.is_beeper_system = true;
+        inbox.insert_for_demo(r);
+    }
+    // A merged contact (WhatsApp + Telegram).
+    let mut tabby = room(b, "!tabby:beeper.local", "Tabby", true, 0, None, 1);
+    tabby.merged_members = vec![
+        OwnedRoomId::try_from("!tabby-wa:beeper.local").unwrap(),
+        OwnedRoomId::try_from("!tabby-tg:beeper.local").unwrap(),
+    ];
+    inbox.insert_for_demo(tabby);
 }

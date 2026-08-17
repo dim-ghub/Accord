@@ -103,6 +103,7 @@ dependencies = [
  "accord-store",
  "anyhow",
  "chrono",
+ "directories",
  "eyeball",
  "eyeball-im",
  "futures",

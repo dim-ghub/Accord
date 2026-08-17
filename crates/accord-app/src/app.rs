@@ -24,6 +24,8 @@ use crate::{
 #[derive(Clone, PartialEq)]
 enum Server {
     Home,
+    /// Beeper's own rooms (Note to self, Reminders, Bookmarks, …).
+    Beeper,
     Bridge(String),
     Space(RoomKey),
 }
@@ -186,6 +188,7 @@ impl AppView {
         let filter = match &self.server {
             Server::Home => InboxFilter { home: true, accounts: self.filter_accounts(), ..Default::default() },
             Server::Bridge(p) => InboxFilter { network: Some(p.clone()), ..Default::default() },
+            Server::Beeper => InboxFilter { beeper_system: true, ..Default::default() },
             Server::Space(k) => InboxFilter { space: Some(k.clone()), ..Default::default() },
         };
         self.rooms = inbox.snapshot(&filter);
@@ -326,7 +329,9 @@ impl AppView {
     fn panel_account(&self) -> Option<&AccountSummary> {
         let id = self.room.as_ref().map(|k| k.account).or(self.rail_filter).or_else(|| match &self.server {
             Server::Space(k) => Some(k.account),
-            Server::Bridge(_) => self.accounts.iter().find(|a| a.meta.kind == AccountKind::Beeper).map(|a| a.meta.id),
+            Server::Bridge(_) | Server::Beeper => {
+                self.accounts.iter().find(|a| a.meta.kind == AccountKind::Beeper).map(|a| a.meta.id)
+            }
             Server::Home => None,
         });
         id.and_then(|id| self.accounts.iter().find(|a| a.meta.id == id)).or(self.accounts.first())
@@ -429,8 +434,9 @@ impl AppView {
             )
             .child(div().w(px(32.)).h(px(2.)).rounded_full().bg(c(SELECTED)));
 
-        // Pinned Beeper bridges.
-        if !self.bridges.is_empty() {
+        // Pinned Beeper tray: Beeper's own rooms, then every bridge.
+        let has_beeper = self.demo || self.accounts.iter().any(|a| a.meta.kind == AccountKind::Beeper);
+        if has_beeper || !self.bridges.is_empty() {
             let beeper_color = self
                 .accounts
                 .iter()
@@ -451,6 +457,23 @@ impl AppView {
                 .border_1()
                 .border_color(c(0x2A2350))
                 .child(icon("pin", 14., beeper_color));
+            let system_unread = self
+                .mgr
+                .inbox()
+                .snapshot(&InboxFilter { beeper_system: true, unread_only: true, ..Default::default() })
+                .len();
+            let selected = self.server == Server::Beeper;
+            tray = tray.child(self.rail_button(
+                "rail-beeper".into(),
+                "Beeper".into(),
+                if selected { (beeper_color, 0x1A1240) } else { (0x2A2350, 0xCFC6FF) },
+                selected,
+                None,
+                (system_unread > 0).then(|| (system_unread.to_string(), false)),
+                div().child("B").into_any_element(),
+                |this, _, cx| this.select_server(Server::Beeper, cx),
+                cx,
+            ));
             for n in &self.bridges {
                 let selected = self.server == Server::Bridge(n.protocol.clone());
                 let colors = if selected { network_accent(&n.protocol) } else { network_colors(&n.protocol) };
@@ -511,7 +534,35 @@ impl AppView {
             .find(|a| a.meta.id == r.key.account)
             .map(|a| a.meta.color & 0xFFFFFF)
             .unwrap_or(OUTLINE);
-        let leading = if r.is_dm || r.bridge.is_some() {
+        let leading = if !r.merged_networks.is_empty() {
+            // One person across several networks: avatar with a badge per network.
+            let mut badges = div().absolute().right(px(-6.)).bottom(px(-4.)).flex();
+            for b in r.merged_networks.iter().take(3) {
+                let (bg, fg) = network_accent(&b.protocol);
+                badges = badges.child(
+                    div()
+                        .size(px(14.))
+                        .ml(px(-4.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(c(SURFACE))
+                        .bg(c(bg))
+                        .text_color(c(fg))
+                        .text_size(px(7.))
+                        .font_weight(FontWeight::EXTRA_BOLD)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(network_letter(&b.protocol, &b.network_name)),
+                );
+            }
+            div()
+                .relative()
+                .flex_none()
+                .child(avatar(r.key.room.as_str(), &r.name, 32.))
+                .child(badges)
+                .into_any_element()
+        } else if r.is_dm || r.bridge.is_some() || r.is_beeper_system {
             avatar(r.key.room.as_str(), &r.name, 32.).into_any_element()
         } else {
             div()
@@ -559,6 +610,7 @@ impl AppView {
         let _ = window;
         let (title, banner): (String, Option<(u32, u32, String)>) = match &self.server {
             Server::Home => ("Home".into(), None),
+            Server::Beeper => ("Beeper".into(), None),
             Server::Bridge(p) => {
                 let name =
                     self.bridges.iter().find(|n| &n.protocol == p).map(|n| n.name.clone()).unwrap_or_else(|| p.clone());
@@ -593,6 +645,15 @@ impl AppView {
                 }
                 list = list.child(section_label("Rooms not in a space"));
                 for r in &rooms {
+                    list = list.child(self.room_row(r, cx));
+                }
+            }
+            Server::Beeper => {
+                let mut rooms: Vec<&RoomSummary> = self.rooms.iter().collect();
+                // Note to self first, like Beeper.
+                rooms.sort_by_key(|r| !r.name.to_lowercase().contains("note to self"));
+                list = list.child(section_label("From Beeper"));
+                for r in rooms {
                     list = list.child(self.room_row(r, cx));
                 }
             }

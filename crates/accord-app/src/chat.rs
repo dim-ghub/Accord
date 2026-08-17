@@ -1,40 +1,76 @@
-//! The conversation pane: header, live timeline, composer.
+//! The conversation pane: header, live timeline (one room, or the member rooms of a Beeper
+//! merged chat interleaved by time), images, file attachments, reactions and the composer.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use accord_core::{
-    matrix_sdk_ui::timeline::{TimelineDetails, TimelineItem, VirtualTimelineItem},
+    matrix_sdk::ruma::events::room::{message::MessageType, MediaSource},
+    matrix_sdk_ui::timeline::{EventTimelineItem, TimelineDetails, TimelineItem, VirtualTimelineItem},
     AccountManager, RoomKey, RoomSummary, RoomTimeline,
 };
 use eyeball_im::{Vector, VectorDiff};
 use futures::{channel::mpsc, StreamExt};
 use gpui::{
-    div, list, prelude::*, px, AnyElement, Context, Entity, FontWeight, ListAlignment, ListState, SharedString,
-    Subscription, Window,
+    div, img, list, prelude::*, px, AnyElement, Context, Entity, FontWeight, Image, ImageFormat, ListAlignment,
+    ListState, SharedString, Subscription, Window,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use tokio::runtime::Handle;
 
-use crate::theme::*;
+use crate::{bridge::on_backend, theme::*};
+
+const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🎉"];
 
 enum TimelineMsg {
-    Ready(RoomTimeline),
-    Reset(Vector<Arc<TimelineItem>>),
-    Diffs(Vec<VectorDiff<Arc<TimelineItem>>>),
+    Ready(usize, RoomTimeline),
+    Reset(usize, Vector<Arc<TimelineItem>>),
+    Diffs(usize, Vec<VectorDiff<Arc<TimelineItem>>>),
     Error(String),
+}
+
+/// One underlying room. A normal chat has one; a merged chat has one per member.
+struct Source {
+    key: RoomKey,
+    network: Option<String>,
+    own_user: String,
+    items: Vector<Arc<TimelineItem>>,
+    timeline: Option<RoomTimeline>,
+}
+
+#[derive(Clone)]
+enum Row {
+    Date(String),
+    NewMarker,
+    Event { src: usize, item: Arc<TimelineItem> },
+}
+
+enum ImageSlot {
+    Loading,
+    Ready(Arc<Image>),
+    Failed,
+}
+
+/// What to draw for one message's body.
+enum Body {
+    Text(String),
+    Undecryptable,
+    Image { key: String, source: MediaSource, thumb: Option<MediaSource>, w: f32, h: f32, caption: Option<String> },
+    File { name: String, detail: String, source: MediaSource, icon: &'static str },
 }
 
 pub struct ChatView {
     mgr: Arc<AccountManager>,
     rt: Handle,
-    pub key: RoomKey,
     summary: RoomSummary,
     account_label: SharedString,
     account_color: u32,
-    items: Vector<Arc<TimelineItem>>,
+    sources: Vec<Source>,
+    rows: Vec<Row>,
     list: ListState,
     input: Entity<InputState>,
-    timeline: Option<RoomTimeline>,
+    /// Which source the composer sends to (merged chats: newest by default).
+    target: Option<usize>,
+    images: HashMap<String, ImageSlot>,
     error: Option<String>,
     _subs: Vec<Subscription>,
 }
@@ -48,17 +84,46 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Self {
         let key = summary.key.clone();
-        let (account_label, account_color) = mgr
-            .account(&key.account)
+        let account = mgr.account(&key.account).ok();
+        let (account_label, account_color) = account
+            .as_ref()
             .map(|a| {
                 let m = a.meta();
                 (SharedString::from(m.label), m.color & 0xFFFFFF)
             })
             .unwrap_or_default();
-        let placeholder = match &summary.bridge {
-            Some(b) => format!("Message {} ({} via {})", summary.name, b.network_name, account_label),
-            None if summary.is_dm => format!("Message @{}", summary.name),
-            None => format!("Message #{}", summary.name),
+        let own_user = account.as_ref().and_then(|a| a.client().user_id().map(|u| u.to_string())).unwrap_or_default();
+
+        // A merged chat reads from its member rooms; anything else from itself.
+        let inbox = mgr.inbox();
+        let sources: Vec<Source> = if summary.merged_members.is_empty() {
+            vec![Source {
+                key: key.clone(),
+                network: None,
+                own_user: own_user.clone(),
+                items: Vector::new(),
+                timeline: None,
+            }]
+        } else {
+            summary
+                .merged_members
+                .iter()
+                .map(|m| {
+                    let k = RoomKey::new(key.account, m.clone());
+                    let network = inbox.get(&k).and_then(|s| s.bridge.map(|b| b.network_name));
+                    Source { key: k, network, own_user: own_user.clone(), items: Vector::new(), timeline: None }
+                })
+                .collect()
+        };
+
+        let placeholder = if !summary.merged_networks.is_empty() {
+            format!("Message {}", summary.name)
+        } else {
+            match &summary.bridge {
+                Some(b) => format!("Message {} ({} via {})", summary.name, b.network_name, account_label),
+                None if summary.is_dm => format!("Message @{}", summary.name),
+                None => format!("Message #{}", summary.name),
+            }
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
@@ -68,16 +133,15 @@ impl ChatView {
         });
 
         let (tx, mut rx) = mpsc::unbounded::<TimelineMsg>();
-        {
-            let mgr = mgr.clone();
-            let key = key.clone();
+        for (ix, src) in sources.iter().enumerate() {
+            let (mgr, key, tx) = (mgr.clone(), src.key.clone(), tx.clone());
             rt.spawn(async move {
                 let run = async {
                     let account = mgr.account(&key.account)?;
                     let tl = account.timeline(&key.room).await?;
-                    let _ = tx.unbounded_send(TimelineMsg::Ready(tl.clone()));
+                    let _ = tx.unbounded_send(TimelineMsg::Ready(ix, tl.clone()));
                     let (items, stream) = tl.subscribe().await;
-                    let _ = tx.unbounded_send(TimelineMsg::Reset(items));
+                    let _ = tx.unbounded_send(TimelineMsg::Reset(ix, items));
                     let _ = account.mark_room_read(&key.room).await;
                     let tl2 = tl.clone();
                     tokio::spawn(async move {
@@ -85,7 +149,7 @@ impl ChatView {
                     });
                     futures::pin_mut!(stream);
                     while let Some(diffs) = stream.next().await {
-                        if tx.unbounded_send(TimelineMsg::Diffs(diffs)).is_err() {
+                        if tx.unbounded_send(TimelineMsg::Diffs(ix, diffs)).is_err() {
                             break;
                         }
                     }
@@ -100,16 +164,16 @@ impl ChatView {
             while let Some(msg) = rx.next().await {
                 let alive = this.update(cx, |this, cx| {
                     match msg {
-                        TimelineMsg::Ready(tl) => this.timeline = Some(tl),
-                        TimelineMsg::Reset(items) => this.items = items,
-                        TimelineMsg::Diffs(diffs) => {
+                        TimelineMsg::Ready(ix, tl) => this.sources[ix].timeline = Some(tl),
+                        TimelineMsg::Reset(ix, items) => this.sources[ix].items = items,
+                        TimelineMsg::Diffs(ix, diffs) => {
                             for d in diffs {
-                                d.apply(&mut this.items);
+                                d.apply(&mut this.sources[ix].items);
                             }
                         }
                         TimelineMsg::Error(e) => this.error = Some(e),
                     }
-                    this.list.reset(this.items.len());
+                    this.rebuild_rows();
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -122,14 +186,15 @@ impl ChatView {
         Self {
             mgr,
             rt,
-            key,
             summary,
             account_label,
             account_color,
-            items: Vector::new(),
+            sources,
+            rows: Vec::new(),
             list: ListState::new(0, ListAlignment::Bottom, px(600.)),
             input,
-            timeline: None,
+            target: None,
+            images: HashMap::new(),
             error: None,
             _subs: vec![sub],
         }
@@ -139,15 +204,72 @@ impl ChatView {
         self.summary = summary;
     }
 
+    fn rebuild_rows(&mut self) {
+        let shown = |e: &EventTimelineItem| {
+            let c = e.content();
+            c.as_message().is_some() || c.is_unable_to_decrypt()
+        };
+        let mut rows = Vec::new();
+        if self.sources.len() == 1 {
+            for item in self.sources[0].items.iter() {
+                if let Some(v) = item.as_virtual() {
+                    match v {
+                        VirtualTimelineItem::DateDivider(ts) => rows.push(Row::Date(fmt_date(u64::from(ts.0)))),
+                        VirtualTimelineItem::ReadMarker => rows.push(Row::NewMarker),
+                        _ => {}
+                    }
+                } else if item.as_event().is_some_and(shown) {
+                    rows.push(Row::Event { src: 0, item: item.clone() });
+                }
+            }
+        } else {
+            let mut events: Vec<(u64, usize, Arc<TimelineItem>)> = Vec::new();
+            for (ix, s) in self.sources.iter().enumerate() {
+                for item in s.items.iter() {
+                    if let Some(e) = item.as_event().filter(|e| shown(e)) {
+                        events.push((u64::from(e.timestamp().0), ix, item.clone()));
+                    }
+                }
+            }
+            events.sort_by_key(|(ts, ix, _)| (*ts, *ix));
+            let mut last_day = String::new();
+            for (ts, src, item) in events {
+                let day = fmt_date(ts);
+                if day != last_day {
+                    rows.push(Row::Date(day.clone()));
+                    last_day = day;
+                }
+                rows.push(Row::Event { src, item });
+            }
+        }
+        self.rows = rows;
+        self.list.reset(self.rows.len());
+    }
+
+    /// The source the composer sends to: chosen, else the most recently active.
+    fn send_target(&self) -> usize {
+        self.target.unwrap_or_else(|| {
+            self.sources
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, s)| {
+                    s.items.iter().rev().find_map(|i| i.as_event().map(|e| u64::from(e.timestamp().0))).unwrap_or(0)
+                })
+                .map(|(ix, _)| ix)
+                .unwrap_or(0)
+        })
+    }
+
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().to_string();
         if text.trim().is_empty() {
             return;
         }
-        let Some(tl) = self.timeline.clone() else { return };
+        let src = &self.sources[self.send_target()];
+        let Some(tl) = src.timeline.clone() else { return };
+        let key = src.key.clone();
         self.input.update(cx, |s, cx| s.set_value("", window, cx));
         let mgr = self.mgr.clone();
-        let key = self.key.clone();
         self.rt.spawn(async move {
             if let Err(e) = tl.send_text(&text).await {
                 tracing::warn!("send failed: {e}");
@@ -158,30 +280,284 @@ impl ChatView {
         });
     }
 
-    fn render_item(&mut self, ix: usize, _window: &mut Window, _cx: &mut Context<Self>) -> AnyElement {
-        let Some(item) = self.items.get(ix).cloned() else { return div().into_any_element() };
-        if let Some(v) = item.as_virtual() {
-            return match v {
-                VirtualTimelineItem::DateDivider(ts) => {
-                    let date = chrono::DateTime::from_timestamp_millis(i64::from(ts.0))
-                        .map(|d| d.with_timezone(&chrono::Local).format("%A, %e %B").to_string())
-                        .unwrap_or_default();
-                    divider(date, ON_MUTED).into_any_element()
-                }
-                VirtualTimelineItem::ReadMarker => divider("New".into(), DANGER).into_any_element(),
-                _ => div().into_any_element(),
-            };
+    fn toggle_reaction(&mut self, src: usize, item: &EventTimelineItem, reaction: &str) {
+        let Some(tl) = self.sources.get(src).and_then(|s| s.timeline.clone()) else { return };
+        let id = item.identifier();
+        let reaction = reaction.to_owned();
+        self.rt.spawn(async move {
+            if let Err(e) = tl.toggle_reaction(&id, &reaction).await {
+                tracing::warn!("reaction failed: {e}");
+            }
+        });
+    }
+
+    fn load_image(
+        &mut self,
+        key: String,
+        source: MediaSource,
+        thumb: Option<MediaSource>,
+        account: RoomKey,
+        cx: &mut Context<Self>,
+    ) {
+        if self.images.contains_key(&key) {
+            return;
         }
-        let Some(ev) = item.as_event() else { return div().into_any_element() };
+        self.images.insert(key.clone(), ImageSlot::Loading);
+        let mgr = self.mgr.clone();
+        let fetch = on_backend(&self.rt, async move {
+            let a = mgr.account(&account.account)?;
+            match (thumb, &source) {
+                // Encrypted media: the sender's thumbnail if any, else the file itself.
+                (Some(t), _) => a.media_source(t, None).await,
+                (None, MediaSource::Plain(_)) => match a.media_source(source.clone(), Some((800, 600))).await {
+                    Ok(b) => Ok(b),
+                    Err(_) => a.media_source(source, None).await,
+                },
+                (None, _) => a.media_source(source, None).await,
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let slot = match fetch.await {
+                Some(Ok(bytes)) => match sniff_format(&bytes) {
+                    Some(f) => ImageSlot::Ready(Arc::new(Image::from_bytes(f, bytes))),
+                    None => ImageSlot::Failed,
+                },
+                _ => ImageSlot::Failed,
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.images.insert(key, slot);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_file(&self, name: String, source: MediaSource, account: RoomKey) {
+        let mgr = self.mgr.clone();
+        self.rt.spawn(async move {
+            let Ok(a) = mgr.account(&account.account) else { return };
+            match a.media_source(source, None).await {
+                Ok(bytes) => {
+                    let dir = directories::UserDirs::new()
+                        .and_then(|d| d.download_dir().map(ToOwned::to_owned))
+                        .unwrap_or_else(std::env::temp_dir);
+                    let safe: String = name.chars().map(|c| if c == '/' || c == '\\' { '_' } else { c }).collect();
+                    let path = dir.join(if safe.is_empty() { "attachment".into() } else { safe });
+                    if std::fs::write(&path, bytes).is_ok() {
+                        let _ = open::that_detached(&path);
+                    }
+                }
+                Err(e) => tracing::warn!("download failed: {e}"),
+            }
+        });
+    }
+
+    fn body_of(ev: &EventTimelineItem) -> Option<Body> {
         let content = ev.content();
-        let (body, italic) = if let Some(m) = content.as_message() {
-            (m.body().to_owned(), false)
-        } else if content.is_unable_to_decrypt() {
-            ("🔒 Waiting for the key to decrypt this message".to_owned(), true)
-        } else {
-            // State events, membership changes, etc.: hide in this first version.
-            return div().h(px(0.)).into_any_element();
+        if content.is_unable_to_decrypt() {
+            return Some(Body::Undecryptable);
+        }
+        let m = content.as_message()?;
+        let key = ev.event_id().map(|e| e.to_string()).unwrap_or_else(|| format!("{:?}", ev.identifier()));
+        Some(match m.msgtype() {
+            MessageType::Image(i) => {
+                let (w, h) = i
+                    .info
+                    .as_ref()
+                    .and_then(|info| Some((u64::from(info.width?) as f32, u64::from(info.height?) as f32)))
+                    .unwrap_or((320., 240.));
+                let caption = i.filename.as_ref().filter(|f| **f != i.body).map(|_| i.body.clone());
+                Body::Image {
+                    key,
+                    source: i.source.clone(),
+                    thumb: i.info.as_ref().and_then(|info| info.thumbnail_source.clone()),
+                    w,
+                    h,
+                    caption,
+                }
+            }
+            MessageType::Video(v) => match v.info.as_ref().and_then(|i| i.thumbnail_source.clone()) {
+                Some(t) => {
+                    let (w, h) = v
+                        .info
+                        .as_ref()
+                        .and_then(|info| Some((u64::from(info.width?) as f32, u64::from(info.height?) as f32)))
+                        .unwrap_or((320., 180.));
+                    Body::Image {
+                        key, source: t.clone(), thumb: Some(t), w, h, caption: Some(format!("🎞 {}", v.body))
+                    }
+                }
+                None => {
+                    Body::File { name: v.body.clone(), detail: "Video".into(), source: v.source.clone(), icon: "film" }
+                }
+            },
+            MessageType::File(f) => Body::File {
+                name: f.filename.clone().unwrap_or_else(|| f.body.clone()),
+                detail: f
+                    .info
+                    .as_ref()
+                    .and_then(|i| i.size)
+                    .map(|s| fmt_size(u64::from(s)))
+                    .unwrap_or_else(|| "File".into()),
+                source: f.source.clone(),
+                icon: "file",
+            },
+            MessageType::Audio(a) => Body::File {
+                name: a.filename.clone().unwrap_or_else(|| a.body.clone()),
+                detail: a
+                    .info
+                    .as_ref()
+                    .and_then(|i| i.duration)
+                    .map(|d| format!("Audio · {}:{:02}", d.as_secs() / 60, d.as_secs() % 60))
+                    .unwrap_or_else(|| "Audio".into()),
+                source: a.source.clone(),
+                icon: "audio-lines",
+            },
+            other => Body::Text(match other {
+                MessageType::Emote(e) => format!("* {}", e.body),
+                _ => m.body().to_owned(),
+            }),
+        })
+    }
+
+    fn render_body(&mut self, body: Body, room: &RoomKey, local: bool, cx: &mut Context<Self>) -> AnyElement {
+        match body {
+            Body::Text(t) => div()
+                .text_size(px(15.))
+                .line_height(px(22.))
+                .text_color(c(ON))
+                .when(local, |d| d.opacity(0.6))
+                .child(t)
+                .into_any_element(),
+            Body::Undecryptable => div()
+                .text_size(px(15.))
+                .italic()
+                .text_color(c(ON_VAR))
+                .child("🔒 Waiting for the key to decrypt this message")
+                .into_any_element(),
+            Body::Image { key, source, thumb, w, h, caption } => {
+                let scale = (420. / w).min(320. / h).min(1.);
+                let (dw, dh) = ((w * scale).max(80.), (h * scale).max(60.));
+                self.load_image(key.clone(), source, thumb, room.clone(), cx);
+                let frame = div().w(px(dw)).h(px(dh)).rounded(px(18.)).overflow_hidden().bg(c(SURFACE_HI));
+                let frame = match self.images.get(&key) {
+                    Some(ImageSlot::Ready(image)) => frame.child(img(image.clone()).w(px(dw)).h(px(dh))),
+                    Some(ImageSlot::Failed) => frame
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.))
+                        .text_color(c(ON_VAR))
+                        .child("Image unavailable"),
+                    _ => frame,
+                };
+                div()
+                    .mt(px(4.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(frame)
+                    .when_some(caption, |d, cap| d.child(div().text_size(px(15.)).text_color(c(ON)).child(cap)))
+                    .into_any_element()
+            }
+            Body::File { name, detail, source, icon: ic } => {
+                let room = room.clone();
+                let label = name.clone();
+                div()
+                    .id(SharedString::from(format!("file-{name}-{detail}")))
+                    .mt(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .w(px(320.))
+                    .px(px(14.))
+                    .py(px(12.))
+                    .rounded(px(20.))
+                    .bg(c(SURFACE_HI))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(SURFACE_HIER)))
+                    .on_click(
+                        cx.listener(move |this, _, _, _| this.save_file(name.clone(), source.clone(), room.clone())),
+                    )
+                    .child(
+                        div()
+                            .size(px(40.))
+                            .rounded(px(12.))
+                            .bg(c(ON_PRIMARY))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(ic, 20., PRIMARY)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w(px(0.))
+                            .flex_1()
+                            .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).truncate().child(label))
+                            .child(div().text_size(px(12.)).text_color(c(ON_VAR)).child(detail)),
+                    )
+                    .child(icon("download", 18., ON_VAR))
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_reactions(
+        &mut self,
+        src: usize,
+        ix: usize,
+        ev: &EventTimelineItem,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let reactions = ev.reactions();
+        if reactions.is_empty() {
+            return None;
+        }
+        let own = self.sources[src].own_user.clone();
+        let mut row = div().flex().flex_wrap().gap(px(6.)).mt(px(6.));
+        for (key, senders) in reactions.iter() {
+            let mine = senders.keys().any(|u| u.as_str() == own);
+            let k = key.clone();
+            let item = ev.clone();
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("react-{ix}-{key}")))
+                    .h(px(28.))
+                    .px(px(10.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(13.))
+                    .border_1()
+                    .cursor_pointer()
+                    .when(mine, |d| d.bg(c(PRIMARY_CONT)).border_color(c(0x6C5DD3)))
+                    .when(!mine, |d| {
+                        d.bg(c(SURFACE_HIER)).border_color(c(0x343A46)).hover(|s| s.border_color(c(OUTLINE)))
+                    })
+                    .on_click(cx.listener(move |this, _, _, _| this.toggle_reaction(src, &item, &k)))
+                    .child(key.clone())
+                    .child(
+                        div()
+                            .text_color(c(if mine { ON_PRIMARY_CONT } else { ON_VAR }))
+                            .child(senders.len().to_string()),
+                    ),
+            );
+        }
+        Some(row.into_any_element())
+    }
+
+    fn render_item(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(row) = self.rows.get(ix).cloned() else { return div().into_any_element() };
+        let (src, item) = match row {
+            Row::Date(d) => return divider(d, ON_MUTED).into_any_element(),
+            Row::NewMarker => return divider("New".into(), DANGER).into_any_element(),
+            Row::Event { src, item } => (src, item),
         };
+        let Some(ev) = item.as_event() else { return div().into_any_element() };
+        let Some(body) = Self::body_of(ev) else { return div().into_any_element() };
         let sender = ev.sender().to_string();
         let name = match ev.sender_profile() {
             TimelineDetails::Ready(p) => p.display_name.clone().unwrap_or_else(|| sender.clone()),
@@ -192,63 +568,124 @@ impl ChatView {
             .map(|d| d.with_timezone(&chrono::Local).format("%H:%M").to_string())
             .unwrap_or_default();
 
-        // Group consecutive messages from the same sender within 5 minutes (Discord style).
+        // Group consecutive messages from the same sender (and network) within 5 minutes.
         let grouped = ix > 0
-            && self
-                .items
-                .get(ix - 1)
-                .and_then(|p| p.as_event().map(|p| (p.sender().to_string(), u64::from(p.timestamp().0))))
-                .is_some_and(|(s, t)| s == sender && ts.saturating_sub(t) < 5 * 60_000);
+            && matches!(self.rows.get(ix - 1), Some(Row::Event { src: psrc, item: p })
+                if *psrc == src && p.as_event().is_some_and(|p| p.sender().as_str() == sender
+                    && ts.saturating_sub(u64::from(p.timestamp().0)) < 5 * 60_000));
         let (_, name_color) = avatar_colors(&sender);
-        let text = div()
-            .text_size(px(15.))
-            .line_height(px(22.))
-            .text_color(c(if italic { ON_VAR } else { ON }))
-            .when(italic, |d| d.italic())
-            .when(ev.is_local_echo(), |d| d.opacity(0.6))
-            .child(body);
+        let room = self.sources[src].key.clone();
+        let network = self.sources[src].network.clone().filter(|_| self.sources.len() > 1);
+        let body = self.render_body(body, &room, ev.is_local_echo(), cx);
+        let reactions = self.render_reactions(src, ix, ev, cx);
 
-        if grouped {
-            div()
-                .flex()
-                .gap(px(14.))
-                .px(px(24.))
-                .py(px(1.))
-                .child(div().w(px(40.)).flex_none())
-                .child(text)
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .gap(px(14.))
-                .px(px(24.))
-                .pt(px(12.))
-                .pb(px(1.))
-                .child(avatar(&sender, &name, 40.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_w(px(0.))
-                        .flex_1()
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(8.))
-                                .items_end()
-                                .child(
-                                    div()
-                                        .text_size(px(15.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(c(name_color))
-                                        .child(name),
-                                )
-                                .child(div().text_size(px(12.)).text_color(c(ON_MUTED)).child(time)),
-                        )
-                        .child(text),
-                )
-                .into_any_element()
+        // Quick reactions, shown on hover.
+        let group = SharedString::from(format!("msg-{ix}"));
+        let mut bar = div()
+            .absolute()
+            .top(px(-14.))
+            .right(px(24.))
+            .flex()
+            .gap(px(2.))
+            .p(px(4.))
+            .rounded_full()
+            .bg(c(SURFACE_HIER))
+            .border_1()
+            .border_color(c(0x343A46))
+            .opacity(0.)
+            .group_hover(group.clone(), |s| s.opacity(1.));
+        for r in QUICK_REACTIONS {
+            let evc = ev.clone();
+            bar = bar.child(
+                div()
+                    .id(SharedString::from(format!("quick-{ix}-{r}")))
+                    .size(px(30.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(SELECTED)))
+                    .on_click(cx.listener(move |this, _, _, _| this.toggle_reaction(src, &evc, r)))
+                    .child(r),
+            );
         }
+
+        let content = div().flex().flex_col().min_w(px(0.)).flex_1().child(body).children(reactions);
+        let row = div()
+            .id(group.clone())
+            .group(group)
+            .relative()
+            .flex()
+            .gap(px(14.))
+            .px(px(24.))
+            .hover(|s| s.bg(c(0x171A20)));
+        let row = if grouped {
+            row.py(px(2.)).child(div().w(px(40.)).flex_none()).child(content)
+        } else {
+            row.pt(px(12.)).pb(px(2.)).child(avatar(&sender, &name, 40.)).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w(px(0.))
+                    .flex_1()
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .items_end()
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(c(name_color))
+                                    .child(name),
+                            )
+                            .when_some(network, |d, n| {
+                                d.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .px(px(7.))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(c(SURFACE_HIER))
+                                        .text_color(c(ON_VAR))
+                                        .child(n),
+                                )
+                            })
+                            .child(div().text_size(px(12.)).text_color(c(ON_MUTED)).child(time)),
+                    )
+                    .child(content),
+            )
+        };
+        row.child(bar).into_any_element()
+    }
+}
+
+fn fmt_date(ts: u64) -> String {
+    chrono::DateTime::from_timestamp_millis(ts as i64)
+        .map(|d| d.with_timezone(&chrono::Local).format("%A, %e %B").to_string())
+        .unwrap_or_default()
+}
+
+fn fmt_size(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1 << 20) as f64),
+        b if b >= 1 << 10 => format!("{:.0} KB", b as f64 / (1 << 10) as f64),
+        b => format!("{b} B"),
+    }
+}
+
+/// Image format from magic bytes (servers do not always send a reliable MIME type).
+fn sniff_format(b: &[u8]) -> Option<ImageFormat> {
+    match b {
+        [0x89, b'P', b'N', b'G', ..] => Some(ImageFormat::Png),
+        [0xFF, 0xD8, ..] => Some(ImageFormat::Jpeg),
+        [b'G', b'I', b'F', b'8', ..] => Some(ImageFormat::Gif),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some(ImageFormat::Webp),
+        [b'B', b'M', ..] => Some(ImageFormat::Bmp),
+        _ => None,
     }
 }
 
@@ -270,12 +707,15 @@ fn divider(label: String, color: u32) -> gpui::Div {
 impl Render for ChatView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = &self.summary;
+        let merged = !s.merged_networks.is_empty();
         let mut subtitle: Vec<String> = Vec::new();
-        if let Some(b) = &s.bridge {
+        if merged {
+            subtitle.push(s.merged_networks.iter().map(|b| b.network_name.clone()).collect::<Vec<_>>().join(" + "));
+        } else if let Some(b) = &s.bridge {
             subtitle.push(b.network_name.clone());
         }
         subtitle.push(format!("via {}", self.account_label));
-        if s.joined_members > 2 {
+        if s.joined_members > 2 && !merged {
             subtitle.push(format!("{} members", s.joined_members));
         }
         if s.is_encrypted {
@@ -290,7 +730,7 @@ impl Render for ChatView {
             .px(px(24.))
             .border_b_1()
             .border_color(c(SURFACE_HIER))
-            .child(if s.is_dm || s.bridge.is_some() {
+            .child(if s.is_dm || s.bridge.is_some() || merged {
                 avatar(s.key.room.as_str(), &s.name, 36.)
             } else {
                 div().text_size(px(22.)).text_color(c(ON_MUTED)).child("#")
@@ -315,7 +755,7 @@ impl Render for ChatView {
                             .child(subtitle.join(" · ")),
                     ),
             )
-            .when_some(s.topic.clone(), |d, t| {
+            .when_some(s.topic.clone().filter(|_| !merged), |d, t| {
                 d.child(div().max_w(px(360.)).text_size(px(13.)).text_color(c(ON_VAR)).truncate().child(t))
             });
 
@@ -335,6 +775,32 @@ impl Render for ChatView {
                 .into_any_element()
         };
 
+        // Merged chats: show (and let the user change) which network the reply goes to.
+        let target_chip = (self.sources.len() > 1).then(|| {
+            let t = self.send_target();
+            let label = self.sources[t].network.clone().unwrap_or_else(|| "Matrix".into());
+            div()
+                .id("send-target")
+                .flex_none()
+                .h(px(32.))
+                .px(px(12.))
+                .rounded_full()
+                .bg(c(PRIMARY_CONT))
+                .text_color(c(ON_PRIMARY_CONT))
+                .text_size(px(12.))
+                .font_weight(FontWeight::BOLD)
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.target = Some((this.send_target() + 1) % this.sources.len());
+                    cx.notify();
+                }))
+                .child(format!("via {label}"))
+                .child(icon("chevrons-up-down", 14., ON_PRIMARY_CONT))
+        });
+
         let composer = div()
             .mx(px(16.))
             .mb(px(16.))
@@ -346,15 +812,19 @@ impl Render for ChatView {
             .rounded(px(28.))
             .bg(c(SURFACE_HI))
             .child(icon("plus", 22., ON_VAR))
+            .children(target_chip)
             .child(div().flex_1().child(Input::new(&self.input).appearance(false)))
             .child(
                 div()
+                    .id("send")
                     .size(px(44.))
                     .rounded(px(16.))
                     .bg(c(PRIMARY))
                     .flex()
                     .items_center()
                     .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
                     .child(icon("send", 20., ON_PRIMARY)),
             );
 

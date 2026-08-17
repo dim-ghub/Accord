@@ -27,3 +27,4 @@ eyeball-im = "0.9"
 futures = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 open = "5"
+directories = "6"

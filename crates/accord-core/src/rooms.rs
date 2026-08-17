@@ -121,6 +121,14 @@ pub struct RoomSummary {
     pub bridge: Option<BridgeInfo>,
     /// Bridge bot / login rooms; hidden from the inbox by default.
     pub is_bridge_management: bool,
+    /// Rooms Beeper creates for itself (Note to self, Reminders, Bookmarks, Updates, Blasts,
+    /// Removed messages, Help, …). Shown under the "Beeper" entry, not in Home.
+    pub is_beeper_system: bool,
+    /// Beeper merged chat (`com.beeper.union`): the member chats it combines, oldest first.
+    /// Non-empty means this row stands for one person across several networks.
+    pub merged_members: Vec<OwnedRoomId>,
+    /// Networks of the merged chat's members (filled in by the inbox).
+    pub merged_networks: Vec<BridgeInfo>,
     /// Direct parent spaces (as known by this account).
     pub parent_spaces: Vec<OwnedRoomId>,
     /// Other accounts that are also in this exact room.
@@ -199,6 +207,65 @@ pub(crate) async fn local_bridge_info(room: &Room) -> Option<BridgeInfo> {
         }
     }
     None
+}
+
+/// Room type (in `m.room.create`) of a Beeper merged chat.
+pub const BEEPER_UNION_TYPE: &str = "com.beeper.union";
+
+/// Well-known local parts of Beeper's own rooms on `beeper.local`.
+const BEEPER_SYSTEM_ROOMS: &[&str] = &[
+    "reminders",
+    "removed-messages",
+    "updates",
+    "bookmarks",
+    "blasts",
+    "transcriptions",
+    "help",
+    "transactions",
+    "note-to-self",
+    "notes",
+];
+
+fn raw_state_json(raw: &matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState) -> Option<serde_json::Value> {
+    let json = match raw {
+        matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState::Sync(r) => r.json().get(),
+        matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState::Stripped(r) => r.json().get(),
+    };
+    serde_json::from_str(json).ok()
+}
+
+async fn has_state(room: &Room, ty: &str) -> bool {
+    room.get_state_events(StateEventType::from(ty)).await.is_ok_and(|v| !v.is_empty())
+}
+
+/// Beeper marks the rooms it manages with `com.beeper.managed` and the note-to-self room with
+/// `com.beeper.rooms.note_to_self`; several also have fixed IDs on `beeper.local`.
+pub(crate) async fn is_beeper_system_room(room: &Room) -> bool {
+    let id = room.room_id().as_str();
+    let fixed = id
+        .strip_prefix('!')
+        .and_then(|r| r.strip_suffix(":beeper.local"))
+        .is_some_and(|local| BEEPER_SYSTEM_ROOMS.contains(&local));
+    fixed || has_state(room, "com.beeper.managed").await || has_state(room, "com.beeper.rooms.note_to_self").await
+}
+
+/// Member chats of a merged chat: its `m.space.child` entries with a non-empty `via`,
+/// in the order they were added.
+async fn merged_member_ids(room: &Room) -> Vec<OwnedRoomId> {
+    let Ok(events) = room.get_state_events(StateEventType::SpaceChild).await else { return Vec::new() };
+    let mut members: Vec<(u64, OwnedRoomId)> = events
+        .iter()
+        .filter_map(raw_state_json)
+        .filter(|v| {
+            v.get("content").and_then(|c| c.get("via")).and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty())
+        })
+        .filter_map(|v| {
+            let id = OwnedRoomId::try_from(v.get("state_key")?.as_str()?).ok()?;
+            Some((v.get("origin_server_ts").and_then(|t| t.as_u64()).unwrap_or(0), id))
+        })
+        .collect();
+    members.sort();
+    members.into_iter().map(|(_, id)| id).collect()
 }
 
 /// Inputs that come from Accord's own caches rather than the SDK room.
@@ -293,6 +360,13 @@ pub(crate) async fn compute_summary(account: AccountId, room: &Room, extras: Sum
         preview,
         bridge,
         is_bridge_management,
+        is_beeper_system: extras.beeper && is_beeper_system_room(room).await,
+        merged_members: if room.room_type().is_some_and(|t| t.to_string() == BEEPER_UNION_TYPE) {
+            merged_member_ids(room).await
+        } else {
+            Vec::new()
+        },
+        merged_networks: Vec::new(),
         parent_spaces: extras.parent_spaces,
         shared_with: Vec::new(),
     }
