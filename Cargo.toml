@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2021"
 license-file = "LICENSE"
-rust-version = "1.85"
+rust-version = "1.98"
 
 [workspace.dependencies]
 matrix-sdk = { version = "0.20", features = ["sqlite", "bundled-sqlite", "sso-login", "markdown", "local-server", "qrcode"] }

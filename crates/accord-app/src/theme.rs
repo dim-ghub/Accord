@@ -1,27 +1,62 @@
-//! Accord's colour tokens (Material 3 Expressive, dark) and small view helpers.
+//! Accord's look on top of gpui-kit-material: a dark Material 3 scheme generated from Accord's
+//! violet seed, colour *roles* for everything (never stored colours), Material Symbols icons,
+//! and a few small builders shared by the views.
 
 use gpui::{div, prelude::*, px, rgb, svg, Div, Rgba, SharedString, Svg};
+pub use gpui_kit_material::prelude::ColorRole;
+use gpui_kit_material::{
+    color::dynamic::{SeedScheme, Variant},
+    icons::{Style as SymbolStyle, Symbol},
+    tokens::typography::TypeRole,
+};
 
-pub const RAIL: u32 = 0x0E1014;
-pub const BG: u32 = 0x13161B;
-pub const SURFACE: u32 = 0x181C22;
-pub const SURFACE_HI: u32 = 0x1F242C;
-pub const SURFACE_HIER: u32 = 0x232832;
-pub const SELECTED: u32 = 0x272D37;
-pub const OUTLINE: u32 = 0x39404D;
-pub const ON: u32 = 0xE7E9EE;
-pub const ON_VAR: u32 = 0xA7AEBB;
-pub const ON_MUTED: u32 = 0x8A92A0;
-pub const PRIMARY: u32 = 0xC4B7FF;
-pub const ON_PRIMARY: u32 = 0x24185E;
-pub const PRIMARY_CONT: u32 = 0x3A2F78;
-pub const ON_PRIMARY_CONT: u32 = 0xE6DEFF;
-pub const DANGER: u32 = 0xFF8A7A;
-pub const ON_DANGER: u32 = 0x2B0B06;
-pub const OK: u32 = 0x3DD6A3;
-pub const WARN: u32 = 0xFFC266;
+/// Accord's brand seed (violet). Material derives every role from it.
+pub const SEED: u32 = 0x7B61FF;
 
-/// Network badge colours: (background, foreground).
+pub fn scheme(dark: bool) -> gpui_kit_material::color::Scheme {
+    // TonalSpot keeps the seed's hue (Expressive rotates it away from violet).
+    SeedScheme::new(SEED).variant(Variant::TonalSpot).dark(dark).scheme()
+}
+
+// Surfaces, from the darkest (rail) to the most raised.
+pub const RAIL: ColorRole = ColorRole::SURFACE_CONTAINER_LOWEST;
+pub const BG: ColorRole = ColorRole::SURFACE;
+pub const SURFACE: ColorRole = ColorRole::SURFACE_CONTAINER_LOW;
+pub const SURFACE_HI: ColorRole = ColorRole::SURFACE_CONTAINER_HIGH;
+pub const SURFACE_HIER: ColorRole = ColorRole::SURFACE_CONTAINER_HIGHEST;
+pub const SELECTED: ColorRole = ColorRole::SURFACE_CONTAINER_HIGHEST;
+pub const OUTLINE: ColorRole = ColorRole::OUTLINE_VARIANT;
+pub const ON: ColorRole = ColorRole::ON_SURFACE;
+pub const ON_VAR: ColorRole = ColorRole::ON_SURFACE_VARIANT;
+pub const ON_MUTED: ColorRole = ColorRole::OUTLINE;
+pub const PRIMARY: ColorRole = ColorRole::PRIMARY;
+pub const ON_PRIMARY: ColorRole = ColorRole::ON_PRIMARY;
+pub const PRIMARY_CONT: ColorRole = ColorRole::PRIMARY_CONTAINER;
+pub const ON_PRIMARY_CONT: ColorRole = ColorRole::ON_PRIMARY_CONTAINER;
+pub const DANGER: ColorRole = ColorRole::ERROR;
+pub const ON_DANGER: ColorRole = ColorRole::ON_ERROR;
+pub const DANGER_CONT: ColorRole = ColorRole::ERROR_CONTAINER;
+pub const ON_DANGER_CONT: ColorRole = ColorRole::ON_ERROR_CONTAINER;
+pub const OK: ColorRole = ColorRole::SUCCESS;
+pub const WARN: ColorRole = ColorRole::WARNING;
+
+/// The current paint of a role.
+pub fn c(role: ColorRole) -> Rgba {
+    gpui_kit_material::theme::color(role)
+}
+
+/// A fixed colour (brand colours of networks and accounts, which are not theme roles).
+pub fn hex(rgb_hex: u32) -> Rgba {
+    rgb(rgb_hex)
+}
+
+/// Apply a Material type role (size, line height, weight).
+pub fn typo<E: Styled>(el: E, role: TypeRole) -> E {
+    let s = role.scale();
+    el.text_size(s.font_size).line_height(s.line_height).font_weight(gpui::FontWeight(s.font_weight as f32))
+}
+
+/// Network brand colours: (container, on-container).
 pub fn network_colors(protocol: &str) -> (u32, u32) {
     match protocol {
         "whatsapp" => (0x1B3A27, 0x7EE2A4),
@@ -33,18 +68,19 @@ pub fn network_colors(protocol: &str) -> (u32, u32) {
         "discord" => (0x22264A, 0xB9BFFF),
         "slack" => (0x2E1A33, 0xE9B8F0),
         "imessage" => (0x173A2A, 0x92F0B8),
-        _ => (0x232832, 0xC9CED8),
+        _ => (0x2A2D35, 0xC9CED8),
     }
 }
 
-/// Strong colour of a network (selected rail icon).
+/// Strong brand colour of a network (selected rail icon, badges).
 pub fn network_accent(protocol: &str) -> (u32, u32) {
     match protocol {
         "whatsapp" => (0x25D366, 0x06351A),
         "telegram" => (0x2AABEE, 0x04263A),
         "gmessages" => (0x5B8DEF, 0x0B1D3F),
         "signal" => (0x3A76F0, 0xFFFFFF),
-        _ => (PRIMARY, ON_PRIMARY),
+        "instagram" => (0xE1306C, 0xFFFFFF),
+        _ => (0xC4B7FF, 0x24185E),
     }
 }
 
@@ -55,20 +91,27 @@ pub fn network_letter(protocol: &str, name: &str) -> SharedString {
     }
 }
 
-/// Deterministic avatar colours from a string (user or room id).
-pub fn avatar_colors(seed: &str) -> (u32, u32) {
-    const PALETTE: [(u32, u32); 8] = [
-        (0x33203A, 0xF0C2FF),
-        (0x1E2A3B, 0xB8D4FF),
-        (0x3B2A1E, 0xFFD3B0),
-        (0x2B3A1E, 0xD2F0A8),
-        (0x1A2E44, 0xA8D4FF),
-        (0x2D2140, 0xE0C8FF),
-        (0x1E3B2B, 0x9BE8B8),
-        (0x3A2A12, 0xFFD99A),
+/// Deterministic tonal avatar colours from a string (user or room id): one of the Material
+/// container roles, so avatars follow the theme.
+pub fn avatar_roles(seed: &str) -> (ColorRole, ColorRole) {
+    const ROLES: [(ColorRole, ColorRole); 3] = [
+        (ColorRole::PRIMARY_CONTAINER, ColorRole::ON_PRIMARY_CONTAINER),
+        (ColorRole::SECONDARY_CONTAINER, ColorRole::ON_SECONDARY_CONTAINER),
+        (ColorRole::TERTIARY_CONTAINER, ColorRole::ON_TERTIARY_CONTAINER),
     ];
     let h = seed.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
-    PALETTE[(h as usize) % PALETTE.len()]
+    ROLES[(h as usize) % ROLES.len()]
+}
+
+/// Name colour for a sender in the timeline (readable on the surface, varied per person).
+pub fn sender_color(seed: &str) -> Rgba {
+    const NAMES: [u32; 8] = [0xF0C2FF, 0xB8D4FF, 0xFFD3B0, 0xD2F0A8, 0xA8D4FF, 0xE0C8FF, 0x9BE8B8, 0xFFD99A];
+    let h = seed.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+    if gpui_kit_material::theme::is_dark() {
+        hex(NAMES[(h as usize) % NAMES.len()])
+    } else {
+        c(ColorRole::PRIMARY)
+    }
 }
 
 pub fn initials(name: &str) -> SharedString {
@@ -84,13 +127,9 @@ pub fn initials(name: &str) -> SharedString {
     s.to_uppercase().into()
 }
 
-pub fn c(hex: u32) -> Rgba {
-    rgb(hex)
-}
-
-/// A round avatar with initials.
+/// A Material-style monogram avatar (round, tonal container).
 pub fn avatar(seed: &str, label: &str, size: f32) -> Div {
-    let (bg, fg) = avatar_colors(seed);
+    let (bg, fg) = avatar_roles(seed);
     div()
         .flex_none()
         .size(px(size))
@@ -100,41 +139,49 @@ pub fn avatar(seed: &str, label: &str, size: f32) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px((size * 0.36).max(10.)))
-        .font_weight(gpui::FontWeight::BOLD)
+        .text_size(px((size * 0.38).max(10.)))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
         .child(initials(label))
 }
 
-/// A Lucide icon from the full catalog (`icons/<name>.svg`).
-pub fn icon(name: &str, size: f32, color: u32) -> Svg {
-    svg().path(SharedString::from(format!("icons/{name}.svg"))).size(px(size)).flex_none().text_color(c(color))
+/// A Material Symbol (Rounded) by its Google name, e.g. `"reply"`, `"edit"`, `"delete"`.
+pub fn icon(name: &str, size: f32, role: ColorRole) -> Svg {
+    let path = Symbol::named(name)
+        .or_else(|| Symbol::named("help"))
+        .map(|s| s.icon().style(SymbolStyle::Rounded).asset_path())
+        .unwrap_or_default();
+    svg().path(SharedString::from(path)).size(px(size)).flex_none().text_color(c(role))
 }
 
-/// Unread pill.
+/// A Material Symbol as a Material component icon (for IconButton, ListItem, …).
+pub fn sym(name: &str) -> gpui_kit_material::icons::Icon {
+    let path = Symbol::named(name)
+        .or_else(|| Symbol::named("help"))
+        .map(|s| s.icon().style(SymbolStyle::Rounded).asset_path())
+        .unwrap_or_default();
+    gpui_kit_material::icons::Icon::new(path)
+}
+
+/// Material large badge (unread count). Mentions use the error colours, like M3 badges.
 pub fn count_pill(text: impl Into<SharedString>, mention: bool) -> Div {
     div()
         .flex_none()
-        .h(px(20.))
-        .min_w(px(20.))
-        .px(px(6.))
+        .h(px(16.))
+        .min_w(px(16.))
+        .px(px(4.))
         .rounded_full()
         .bg(c(if mention { DANGER } else { PRIMARY }))
         .text_color(c(if mention { ON_DANGER } else { ON_PRIMARY }))
-        .text_size(px(12.))
-        .font_weight(gpui::FontWeight::EXTRA_BOLD)
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .font_weight(gpui::FontWeight::MEDIUM)
         .flex()
         .items_center()
         .justify_center()
         .child(text.into())
 }
 
+/// Material list subheader.
 pub fn section_label(text: impl Into<SharedString>) -> Div {
-    div()
-        .px(px(10.))
-        .pt(px(16.))
-        .pb(px(6.))
-        .text_size(px(12.))
-        .font_weight(gpui::FontWeight::BOLD)
-        .text_color(c(ON_MUTED))
-        .child(text.into().to_uppercase())
+    typo(div().px(px(16.)).pt(px(16.)).pb(px(4.)).text_color(c(PRIMARY)), TypeRole::TitleSmall).child(text.into())
 }

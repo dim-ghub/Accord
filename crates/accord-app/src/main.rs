@@ -2,6 +2,9 @@
 
 #![recursion_limit = "256"]
 
+// gpui-kit re-exports the one GPUI everything here shares.
+extern crate gpui_kit as gpui;
+
 mod app;
 mod bridge;
 mod chat;
@@ -14,7 +17,6 @@ use std::sync::Arc;
 use accord_core::{Backend, BackendConfig, Paths};
 use accord_store::{EncryptedFileSecretStore, KeyringSecretStore, SecretStore};
 use gpui::{px, size, App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
-use gpui_component::{Root, Theme, ThemeMode};
 
 fn secret_store(paths: &Paths) -> anyhow::Result<Arc<dyn SecretStore>> {
     match KeyringSecretStore::platform() {
@@ -63,21 +65,22 @@ fn main() -> anyhow::Result<()> {
         demo::fill(&mgr);
     }
 
-    gpui_platform::application().with_assets(gpui_kit_assets::AllAssets).run(move |cx: &mut App| {
-        gpui_component::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
+    gpui_platform::application().with_assets(gpui_kit_material::icons::Assets::new()).run(move |cx: &mut App| {
+        gpui_kit::init(cx);
+        gpui_kit_material::init(cx);
+        // Material 3 Expressive, dark, generated from Accord's seed colour.
+        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+        gpui_kit_material::theme::init_component_theme(theme::scheme(true), 1.0, cx);
         let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
-        cx.open_window(
+        gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions { title: Some("Accord".into()), ..Default::default() }),
                 app_id: Some("dev.accord.Accord".into()),
                 ..Default::default()
             },
-            |window, cx| {
-                let view = cx.new(|cx| app::AppView::new(mgr.clone(), rt.clone(), demo, window, cx));
-                cx.new(|cx| Root::new(view, window, cx))
-            },
+            cx,
+            |window, cx| cx.new(|cx| app::AppView::new(mgr.clone(), rt.clone(), demo, window, cx)),
         )
         .expect("open window");
         cx.activate(true);

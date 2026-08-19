@@ -6,8 +6,9 @@ use std::sync::Arc;
 use accord_core::{AccountId, AccountManager, PendingLogin};
 use futures::channel::mpsc;
 use futures::StreamExt;
-use gpui::{div, prelude::*, px, Context, Entity, EventEmitter, FontWeight, SharedString, Window};
-use gpui_component::input::{Input, InputState};
+use gpui::{div, prelude::*, px, AnyElement, Context, Entity, EventEmitter, SharedString, Window};
+use gpui_kit::component::input::InputState;
+use gpui_kit_material::{prelude::*, tokens::typography::TypeRole};
 use tokio::{runtime::Handle, sync::Mutex};
 
 use crate::theme::*;
@@ -93,11 +94,11 @@ impl LoginView {
             error: None,
             reauth,
             pending: Arc::new(Mutex::new(None)),
-            server: cx.new(|cx| InputState::new(window, cx).placeholder("Homeserver, e.g. example.org")),
-            email: cx.new(|cx| InputState::new(window, cx).placeholder("you@example.com")),
-            code: cx.new(|cx| InputState::new(window, cx).placeholder("6-digit code")),
-            user: cx.new(|cx| InputState::new(window, cx).placeholder("Username")),
-            pass: cx.new(|cx| InputState::new(window, cx).placeholder("Password").masked(true)),
+            server: cx.new(|cx| InputState::new(window, cx)),
+            email: cx.new(|cx| InputState::new(window, cx)),
+            code: cx.new(|cx| InputState::new(window, cx)),
+            user: cx.new(|cx| InputState::new(window, cx)),
+            pass: cx.new(|cx| InputState::new(window, cx).masked(true)),
             tx,
         };
         if let Some(id) = reauth {
@@ -253,189 +254,153 @@ impl LoginView {
         cx.notify();
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn choice(
         &self,
         id: &'static str,
         letter: &str,
-        bg: u32,
-        fg: u32,
         title: &str,
         sub: &str,
         server: &'static str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .gap(px(16.))
-            .p(px(16.))
-            .rounded(px(24.))
-            .bg(c(SURFACE_HI))
-            .cursor_pointer()
-            .hover(|s| s.bg(c(PRIMARY_CONT)))
+        ListItem::new(id, SharedString::from(title.to_owned()))
+            .supporting(SharedString::from(sub.to_owned()))
+            .leading(ListLeading::Monogram(SharedString::from(letter.to_owned())))
+            .trailing(ListTrailing::Icon(sym("chevron_right")))
+            .container(ColorRole::SURFACE_CONTAINER_HIGH)
+            .expressive(true)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.begin(Some(server.into()), None);
                 cx.notify();
             }))
-            .child(
-                div()
-                    .size(px(48.))
-                    .rounded(px(16.))
-                    .bg(c(bg))
-                    .text_color(c(fg))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .font_weight(FontWeight::EXTRA_BOLD)
-                    .text_size(px(18.))
-                    .child(SharedString::from(letter.to_owned())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::EXTRA_BOLD)
-                            .text_size(px(16.))
-                            .child(SharedString::from(title.to_owned())),
-                    )
-                    .child(div().text_size(px(13.)).text_color(c(ON_VAR)).child(SharedString::from(sub.to_owned()))),
-            )
     }
 }
 
-fn field(label: &str, input: &Entity<InputState>) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(
-            div()
-                .text_size(px(13.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(c(ON_VAR))
-                .child(SharedString::from(label.to_owned())),
-        )
-        .child(Input::new(input))
+fn field(id: &'static str, label: &str, input: &Entity<InputState>) -> impl IntoElement {
+    div().px(px(24.)).child(TextField::new(id, input).outlined().label(SharedString::from(label.to_owned())).w_full())
 }
 
-fn primary_button(id: &'static str, label: &str) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .h(px(52.))
-        .px(px(28.))
-        .rounded(px(18.))
-        .bg(c(PRIMARY))
-        .text_color(c(ON_PRIMARY))
-        .font_weight(FontWeight::EXTRA_BOLD)
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .child(SharedString::from(label.to_owned()))
+fn primary_button(id: &'static str, label: &str) -> MaterialButton {
+    MaterialButton::new(id).variant(ButtonVariant::Filled).child(SharedString::from(label.to_owned()))
 }
 
 impl Render for LoginView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = if self.reauth.is_some() { "Sign in again" } else { "Add an account" };
-        let mut body = div().flex().flex_col().gap(px(14.));
+        let mut body = div().flex().flex_col().gap(px(16.)).w_full();
+        let mut actions: Vec<AnyElement> = Vec::new();
         match &self.step {
             Step::Server => {
                 body = body
-                    .child(self.choice(
-                        "beeper",
-                        "B",
-                        0x2A2350,
-                        0xCFC6FF,
-                        "Beeper",
-                        "WhatsApp, Telegram, Messages and more",
-                        "beeper.com",
-                        cx,
-                    ))
-                    .child(self.choice(
-                        "mxorg",
-                        "M",
-                        0x123A30,
-                        0x9FF0D3,
-                        "matrix.org",
-                        "Sign in with your browser",
-                        "matrix.org",
-                        cx,
-                    ))
-                    .child(field("Other homeserver", &self.server))
                     .child(
-                        primary_button("next", "Continue").on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
-                    );
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .rounded(px(24.))
+                            .overflow_hidden()
+                            .child(self.choice(
+                                "beeper",
+                                "B",
+                                "Beeper",
+                                "WhatsApp, Telegram, Messages and more",
+                                "beeper.com",
+                                cx,
+                            ))
+                            .child(self.choice(
+                                "mxorg",
+                                "M",
+                                "matrix.org",
+                                "Sign in with your browser",
+                                "matrix.org",
+                                cx,
+                            )),
+                    )
+                    .child(field("server", "Other homeserver", &self.server));
+                actions.push(
+                    primary_button("next", "Continue")
+                        .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx)))
+                        .into_any_element(),
+                );
             }
             Step::Working(msg) => {
-                body = body.child(div().py(px(40.)).text_color(c(ON_VAR)).child(msg.clone()));
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(16.))
+                        .py(px(24.))
+                        .child(LoadingIndicator::new("login-loading", "Working"))
+                        .child(typo(div().text_color(c(ON_VAR)), TypeRole::BodyLarge).child(msg.clone())),
+                );
             }
             Step::BeeperEmail => {
-                body = body.child(field("Beeper email", &self.email)).child(
-                    primary_button("send-code", "Send code").on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
+                body = body.child(field("email", "Beeper email", &self.email));
+                actions.push(
+                    primary_button("send-code", "Send code")
+                        .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx)))
+                        .into_any_element(),
                 );
             }
             Step::BeeperCode => {
                 body = body
-                    .child(div().text_size(px(14.)).text_color(c(ON_VAR)).child("Beeper emailed you a sign-in code."))
-                    .child(field("Code", &self.code))
                     .child(
-                        primary_button("sign-in", "Sign in").on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
-                    );
+                        typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium)
+                            .child("Beeper emailed you a sign-in code."),
+                    )
+                    .child(field("code", "Code", &self.code));
+                actions.push(
+                    primary_button("sign-in", "Sign in")
+                        .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx)))
+                        .into_any_element(),
+                );
             }
             Step::Password => {
-                body = body.child(field("Username", &self.user)).child(field("Password", &self.pass)).child(
-                    primary_button("sign-in", "Sign in").on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
+                body = body.child(field("user", "Username", &self.user)).child(field("pass", "Password", &self.pass));
+                actions.push(
+                    primary_button("sign-in", "Sign in")
+                        .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx)))
+                        .into_any_element(),
                 );
             }
             Step::Browser(url) => {
                 body = body
-                    .child(div().text_size(px(15.)).child("Finish signing in in your browser, then come back here."))
-                    .child(div().text_size(px(12.)).text_color(c(ON_MUTED)).child(url.clone()));
+                    .child(
+                        typo(div(), TypeRole::BodyLarge)
+                            .child("Finish signing in in your browser, then come back here."),
+                    )
+                    .child(typo(div().text_color(c(ON_MUTED)), TypeRole::BodySmall).child(url.clone()));
             }
         }
         if let Some(e) = &self.error {
             body = body.child(
-                div()
-                    .p(px(12.))
-                    .rounded(px(16.))
-                    .bg(c(0x3A1A17))
-                    .text_color(c(0xFFB4A9))
-                    .text_size(px(14.))
-                    .child(e.clone()),
+                typo(
+                    div().p(px(12.)).rounded(px(16.)).bg(c(DANGER_CONT)).text_color(c(ON_DANGER_CONT)),
+                    TypeRole::BodyMedium,
+                )
+                .child(e.clone()),
             );
         }
-
-        div()
-            .w(px(520.))
-            .p(px(32.))
-            .rounded(px(36.))
-            .bg(c(SURFACE))
-            .flex()
-            .flex_col()
-            .gap(px(20.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(div().flex_1().text_size(px(28.)).font_weight(FontWeight::EXTRA_BOLD).child(title))
-                    .child(
-                        div()
-                            .id("close-login")
-                            .size(px(40.))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(c(SURFACE_HIER)))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(LoginEvent::Close)))
-                            .child(icon("x", 20., ON_VAR)),
-                    ),
-            )
-            .child(body)
+        let mut dialog = MaterialDialog::new("login-dialog")
+            .width(520.)
+            .headline(title)
+            .content(body)
+            .modal(true)
+            .on_dismiss({
+                let this = cx.entity().downgrade();
+                move |_, cx| {
+                    let _ = this.update(cx, |_, cx| cx.emit(LoginEvent::Close));
+                }
+            })
+            .action(
+                MaterialButton::new("login-cancel")
+                    .variant(ButtonVariant::Text)
+                    .child("Cancel")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(LoginEvent::Close))),
+            );
+        for a in actions {
+            dialog = dialog.action(a);
+        }
+        dialog
     }
 }

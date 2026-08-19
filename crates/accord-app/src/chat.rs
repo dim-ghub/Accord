@@ -14,10 +14,14 @@ use gpui::{
     div, img, list, prelude::*, px, AnyElement, Context, Entity, FontWeight, Image, ImageFormat, ListAlignment,
     ListState, SharedString, Subscription, Window,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use tokio::runtime::Handle;
 
 use crate::{bridge::on_backend, theme::*};
+use gpui_kit_material::{
+    prelude::{IconButton, IconButtonVariant},
+    tokens::typography::TypeRole,
+};
 
 const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🎉"];
 
@@ -401,8 +405,8 @@ impl ChatView {
                 .mb(px(2.))
                 .text_size(px(13.))
                 .text_color(c(ON_VAR))
-                .child(icon("corner-up-left", 14., ON_MUTED))
-                .child(div().font_weight(FontWeight::BOLD).text_color(c(avatar_colors(&who).1)).child(who))
+                .child(icon("reply", 14., ON_MUTED))
+                .child(div().font_weight(FontWeight::BOLD).text_color(sender_color(&who)).child(who))
                 .child(div().truncate().max_w(px(520.)).child(text))
                 .into_any_element(),
         )
@@ -575,7 +579,7 @@ impl ChatView {
                 .text_size(px(14.))
                 .italic()
                 .text_color(c(ON_MUTED))
-                .child(icon("trash", 14., ON_MUTED))
+                .child(icon("delete", 14., ON_MUTED))
                 .child("Message deleted")
                 .into_any_element(),
             Body::Undecryptable => div()
@@ -682,9 +686,9 @@ impl ChatView {
                     .text_size(px(13.))
                     .border_1()
                     .cursor_pointer()
-                    .when(mine, |d| d.bg(c(PRIMARY_CONT)).border_color(c(0x6C5DD3)))
+                    .when(mine, |d| d.bg(c(PRIMARY_CONT)).border_color(hex(0x6C5DD3)))
                     .when(!mine, |d| {
-                        d.bg(c(SURFACE_HIER)).border_color(c(0x343A46)).hover(|s| s.border_color(c(OUTLINE)))
+                        d.bg(c(SURFACE_HIER)).border_color(hex(0x343A46)).hover(|s| s.border_color(c(OUTLINE)))
                     })
                     .on_click(cx.listener(move |this, _, _, _| this.toggle_reaction(src, &item, &k)))
                     .child(key.clone())
@@ -701,8 +705,8 @@ impl ChatView {
     fn render_item(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(ix).cloned() else { return div().into_any_element() };
         let (src, item) = match row {
-            Row::Date(d) => return divider(d, ON_MUTED).into_any_element(),
-            Row::NewMarker => return divider("New".into(), DANGER).into_any_element(),
+            Row::Date(d) => return divider(d, false).into_any_element(),
+            Row::NewMarker => return divider("New".into(), true).into_any_element(),
             Row::Event { src, item } => (src, item),
         };
         let Some(ev) = item.as_event() else { return div().into_any_element() };
@@ -722,7 +726,7 @@ impl ChatView {
             && matches!(self.rows.get(ix - 1), Some(Row::Event { src: psrc, item: p })
                 if *psrc == src && p.as_event().is_some_and(|p| p.sender().as_str() == sender
                     && ts.saturating_sub(u64::from(p.timestamp().0)) < 5 * 60_000));
-        let (_, name_color) = avatar_colors(&sender);
+        let name_color = sender_color(&sender);
         let room = self.sources[src].key.clone();
         let network = self.sources[src].network.clone().filter(|_| self.sources.len() > 1);
         let quote = self.render_reply_quote(src, ev);
@@ -742,7 +746,7 @@ impl ChatView {
             .rounded_full()
             .bg(c(SURFACE_HIER))
             .border_1()
-            .border_color(c(0x343A46))
+            .border_color(hex(0x343A46))
             .opacity(0.)
             .group_hover(group.clone(), |s| s.opacity(1.));
         for r in QUICK_REACTIONS {
@@ -765,7 +769,7 @@ impl ChatView {
         // Reply / edit / delete.
         if !deleted {
             bar = bar.child(div().w(px(1.)).h(px(20.)).mx(px(2.)).bg(c(OUTLINE)));
-            let action = |id: String, ic: &'static str, color: u32| {
+            let action = |id: String, ic: &'static str, color: ColorRole| {
                 div()
                     .id(SharedString::from(id))
                     .size(px(30.))
@@ -796,7 +800,7 @@ impl ChatView {
                 let evc = ev.clone();
                 bar = bar.child(
                     action(format!("delete-{ix}"), "trash", if armed { DANGER } else { ON_VAR })
-                        .when(armed, |d| d.bg(c(0x3A1A17)))
+                        .when(armed, |d| d.bg(hex(0x3A1A17)))
                         .on_click(cx.listener(move |this, _, _, cx| this.delete(src, &evc, cx))),
                 );
             }
@@ -809,7 +813,7 @@ impl ChatView {
             .flex()
             .gap(px(14.))
             .px(px(24.))
-            .hover(|s| s.bg(c(0x171A20)));
+            .hover(|s| s.bg(hex(0x171A20)));
         let row = if grouped {
             row.py(px(2.)).child(div().w(px(40.)).flex_none()).child(content)
         } else {
@@ -828,7 +832,7 @@ impl ChatView {
                                 div()
                                     .text_size(px(15.))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(c(name_color))
+                                    .text_color(name_color)
                                     .child(name),
                             )
                             .when_some(network, |d, n| {
@@ -883,19 +887,18 @@ fn sniff_format(b: &[u8]) -> Option<ImageFormat> {
     }
 }
 
-fn divider(label: String, color: u32) -> gpui::Div {
-    div()
+fn divider(label: String, accent: bool) -> gpui::Div {
+    let line = if accent { DANGER } else { OUTLINE };
+    typo(div(), TypeRole::LabelMedium)
         .flex()
         .items_center()
         .gap(px(12.))
         .px(px(24.))
         .py(px(10.))
-        .text_size(px(12.))
-        .font_weight(FontWeight::BOLD)
-        .text_color(c(color))
-        .child(div().flex_1().h(px(1.)).bg(c(if color == DANGER { DANGER } else { SELECTED })))
+        .text_color(c(if accent { DANGER } else { ON_MUTED }))
+        .child(div().flex_1().h(px(1.)).bg(c(line)))
         .child(label)
-        .child(div().flex_1().h(px(1.)).bg(c(if color == DANGER { DANGER } else { SELECTED })))
+        .child(div().flex_1().h(px(1.)).bg(c(line)))
 }
 
 impl Render for ChatView {
@@ -945,7 +948,7 @@ impl Render for ChatView {
                             .gap(px(6.))
                             .text_size(px(12.))
                             .text_color(c(ON_VAR))
-                            .child(div().size(px(8.)).rounded_full().bg(c(self.account_color)))
+                            .child(div().size(px(8.)).rounded_full().bg(hex(self.account_color)))
                             .child(subtitle.join(" · ")),
                     ),
             )
@@ -992,7 +995,7 @@ impl Render for ChatView {
                     cx.notify();
                 }))
                 .child(format!("via {label}"))
-                .child(icon("chevrons-up-down", 14., ON_PRIMARY_CONT))
+                .child(icon("unfold_more", 14., ON_PRIMARY_CONT))
         });
 
         let mode = match (&self.editing, &self.reply_to) {
@@ -1031,7 +1034,7 @@ impl Render for ChatView {
                         .cursor_pointer()
                         .hover(|s| s.bg(c(SELECTED)))
                         .on_click(cx.listener(|this, _, window, cx| this.cancel_compose_mode(window, cx)))
-                        .child(icon("x", 14., ON_VAR)),
+                        .child(icon("close", 14., ON_VAR)),
                 )
         });
         let composer = div()
@@ -1044,21 +1047,13 @@ impl Render for ChatView {
             .px(px(12.))
             .rounded(px(28.))
             .bg(c(SURFACE_HI))
-            .child(icon("plus", 22., ON_VAR))
+            .child(IconButton::new("attach", sym("add_circle"), "Attach"))
             .children(target_chip)
             .child(div().flex_1().child(Input::new(&self.input).appearance(false)))
             .child(
-                div()
-                    .id("send")
-                    .size(px(44.))
-                    .rounded(px(16.))
-                    .bg(c(PRIMARY))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
-                    .child(icon("send", 20., ON_PRIMARY)),
+                IconButton::new("send", sym("send"), "Send")
+                    .variant(IconButtonVariant::Filled)
+                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
             );
 
         div().size_full().flex().flex_col().bg(c(BG)).child(header).child(body).children(banner).child(composer)

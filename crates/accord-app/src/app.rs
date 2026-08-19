@@ -14,6 +14,14 @@ use futures::{
 use gpui::{div, prelude::*, px, AnyElement, Context, Entity, FontWeight, SharedString, Subscription, Window};
 use tokio::runtime::Handle;
 
+use gpui_kit_material::{
+    prelude::{
+        ButtonVariant, ExtendedFab, IconButton, ListDensity, ListItem, ListLeading, LoadingIndicator, MaterialButton,
+        MaterialDialog, MaterialDivider, Snackbar, SnackbarPosition,
+    },
+    tokens::typography::TypeRole,
+};
+
 use crate::{
     bridge::on_backend,
     chat::ChatView,
@@ -339,7 +347,7 @@ impl AppView {
         &self,
         id: SharedString,
         label: SharedString,
-        colors: (u32, u32),
+        colors: (gpui::Rgba, gpui::Rgba),
         selected: bool,
         owner: Option<u32>,
         badge: Option<(String, bool)>,
@@ -357,8 +365,8 @@ impl AppView {
                     .id(id)
                     .size_full()
                     .rounded(px(if selected { 16. } else { 24. }))
-                    .bg(c(colors.0))
-                    .text_color(c(colors.1))
+                    .bg(colors.0)
+                    .text_color(colors.1)
                     .font_weight(FontWeight::EXTRA_BOLD)
                     .text_size(px(15.))
                     .flex()
@@ -382,7 +390,7 @@ impl AppView {
                         .rounded_full()
                         .border_2()
                         .border_color(c(SURFACE))
-                        .bg(c(col)),
+                        .bg(hex(col)),
                 )
             })
             .when_some(badge, |d, (text, mention)| {
@@ -413,20 +421,17 @@ impl AppView {
             .gap(px(10.))
             .py(px(14.))
             .bg(c(RAIL))
-            .child(
-                self.rail_button(
-                    "rail-home".into(),
-                    "Home".into(),
-                    if self.server == Server::Home { (PRIMARY, ON_PRIMARY) } else { (SURFACE_HIER, ON) },
-                    self.server == Server::Home,
-                    None,
-                    (home_unread > 0).then(|| (home_unread.to_string(), false)),
-                    icon("message-circle", 24., if self.server == Server::Home { ON_PRIMARY } else { ON })
-                        .into_any_element(),
-                    |this, _, cx| this.select_server(Server::Home, cx),
-                    cx,
-                ),
-            )
+            .child(self.rail_button(
+                "rail-home".into(),
+                "Home".into(),
+                if self.server == Server::Home { (c(PRIMARY), c(ON_PRIMARY)) } else { (c(SURFACE_HIER), c(ON)) },
+                self.server == Server::Home,
+                None,
+                (home_unread > 0).then(|| (home_unread.to_string(), false)),
+                icon("chat_bubble", 24., if self.server == Server::Home { ON_PRIMARY } else { ON }).into_any_element(),
+                |this, _, cx| this.select_server(Server::Home, cx),
+                cx,
+            ))
             .child(div().w(px(32.)).h(px(2.)).rounded_full().bg(c(SELECTED)));
 
         // Pinned tray of every Beeper bridge.
@@ -449,11 +454,12 @@ impl AppView {
                 .rounded(px(31.))
                 .bg(c(SURFACE))
                 .border_1()
-                .border_color(c(0x2A2350))
-                .child(icon("pin", 14., beeper_color));
+                .border_color(hex(0x2A2350))
+                .child(icon("keep", 14., PRIMARY));
             for n in &self.bridges {
                 let selected = self.server == Server::Bridge(n.protocol.clone());
-                let colors = if selected { network_accent(&n.protocol) } else { network_colors(&n.protocol) };
+                let (bg, fg) = if selected { network_accent(&n.protocol) } else { network_colors(&n.protocol) };
+                let colors = (hex(bg), hex(fg));
                 let proto = n.protocol.clone();
                 tray = tray.child(self.rail_button(
                     format!("rail-bridge-{}", n.protocol).into(),
@@ -473,7 +479,8 @@ impl AppView {
         // Matrix spaces (narrowed by the switcher).
         for s in self.spaces.iter().filter(|s| self.rail_filter.is_none_or(|f| f == s.key.account)) {
             let selected = self.server == Server::Space(s.key.clone());
-            let (bg, fg) = avatar_colors(s.key.room.as_str());
+            let (bg, fg) = avatar_roles(s.key.room.as_str());
+            let (bg, fg) = (c(bg), c(fg));
             let key = s.key.clone();
             rail = rail.child(self.rail_button(
                 format!("rail-space-{}", s.key).into(),
@@ -491,11 +498,11 @@ impl AppView {
         rail.child(div().flex_1()).child(self.rail_button(
             "rail-add".into(),
             "Add".into(),
-            (SURFACE, OK),
+            (c(SURFACE), c(OK)),
             false,
             None,
             None,
-            icon("plus", 22., OK).into_any_element(),
+            icon("add", 22., OK).into_any_element(),
             |this, window, cx| this.open_login(None, window, cx),
             cx,
         ))
@@ -509,78 +516,48 @@ impl AppView {
             .accounts
             .iter()
             .find(|a| a.meta.id == r.key.account)
-            .map(|a| a.meta.color & 0xFFFFFF)
-            .unwrap_or(OUTLINE);
-        let leading = if !r.merged_networks.is_empty() {
-            // One person across several networks: avatar with a badge per network.
-            let mut badges = div().absolute().right(px(-6.)).bottom(px(-4.)).flex();
-            for b in r.merged_networks.iter().take(3) {
-                let (bg, fg) = network_accent(&b.protocol);
-                badges = badges.child(
-                    div()
-                        .size(px(14.))
-                        .ml(px(-4.))
-                        .rounded_full()
-                        .border_2()
-                        .border_color(c(SURFACE))
-                        .bg(c(bg))
-                        .text_color(c(fg))
-                        .text_size(px(7.))
-                        .font_weight(FontWeight::EXTRA_BOLD)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(network_letter(&b.protocol, &b.network_name)),
-                );
-            }
-            div()
-                .relative()
-                .flex_none()
-                .child(avatar(r.key.room.as_str(), &r.name, 32.))
-                .child(badges)
-                .into_any_element()
-        } else if r.is_dm || r.bridge.is_some() {
-            avatar(r.key.room.as_str(), &r.name, 32.).into_any_element()
+            .map(|a| hex(a.meta.color & 0xFFFFFF))
+            .unwrap_or_else(|| c(OUTLINE));
+        let _ = &account_color;
+        let leading = if r.is_dm || r.bridge.is_some() || !r.merged_networks.is_empty() {
+            ListLeading::Monogram(initials(&r.name))
         } else {
-            div()
-                .w(px(32.))
-                .flex_none()
-                .text_center()
-                .text_size(px(20.))
-                .text_color(c(ON_MUTED))
-                .child("#")
-                .into_any_element()
+            ListLeading::Icon(sym("tag"))
         };
-        div()
-            .id(SharedString::from(format!("room-{}", r.key)))
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .h(px(44.))
-            .px(px(10.))
-            .rounded(px(22.))
-            .cursor_pointer()
-            .text_size(px(15.))
-            .text_color(c(if selected {
-                ON_PRIMARY_CONT
-            } else if unread {
-                ON
-            } else {
-                ON_VAR
-            }))
-            .when(selected, |d| d.bg(c(PRIMARY_CONT)))
-            .when(!selected, |d| d.hover(|s| s.bg(c(SELECTED))))
-            .when(unread || selected, |d| d.font_weight(FontWeight::BOLD))
-            .on_click(cx.listener(move |this, _, window, cx| this.open_room(key.clone(), window, cx)))
-            .child(leading)
-            .child(div().flex_1().min_w(px(0.)).truncate().child(r.name.clone()))
-            .when(self.rail_filter.is_none() && self.accounts.len() > 1, |d| {
-                d.child(div().size(px(8.)).rounded_full().bg(c(account_color)))
-            })
-            .when(r.unread_mentions > 0, |d| d.child(count_pill(format!("@{}", r.unread_mentions), true)))
-            .when(r.unread_mentions == 0 && r.unread_notifications > 0, |d| {
-                d.child(count_pill(r.unread_notifications.to_string(), false))
-            })
+        let mut preview = r.preview.as_ref().map(|p| match (&p.sender_name, r.is_dm) {
+            (Some(n), false) => format!("{n}: {}", p.body),
+            _ => p.body.clone(),
+        });
+        // Merged contacts: say which networks they span.
+        if !r.merged_networks.is_empty() {
+            let nets = r.merged_networks.iter().map(|b| b.network_name.as_str()).collect::<Vec<_>>().join(" + ");
+            preview = Some(match preview {
+                Some(p) => format!("{nets} · {p}"),
+                None => nets,
+            });
+        }
+        let trailing = if r.unread_mentions > 0 {
+            Some(format!("@{}", r.unread_mentions))
+        } else if r.unread_notifications > 0 {
+            Some(r.unread_notifications.to_string())
+        } else {
+            None
+        };
+        let _ = (unread, account_color);
+        let mut item = ListItem::new(SharedString::from(format!("room-{}", r.key)), r.name.clone())
+            .leading(leading)
+            .density(ListDensity::Compact)
+            .selected(selected)
+            .pill(true)
+            .container(SURFACE)
+            .on_click(cx.listener(move |this, _, window, cx| this.open_room(key.clone(), window, cx)));
+        if let Some(p) = preview {
+            item = item.supporting(p);
+        }
+        if let Some(t) = trailing {
+            item = item.trailing_text(t);
+        }
+        item
     }
 
     fn render_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -662,14 +639,14 @@ impl AppView {
                 .m(px(8.))
                 .h(px(104.))
                 .rounded(px(22.))
-                .bg(c(a).opacity(0.32))
+                .bg(hex(a).opacity(0.32))
                 .px(px(16.))
                 .py(px(14.))
                 .flex()
                 .flex_col()
                 .justify_end()
                 .child(div().text_size(px(20.)).font_weight(FontWeight::EXTRA_BOLD).child(title))
-                .child(div().text_size(px(12.)).text_color(c(0xE8E4F0)).child(sub))
+                .child(div().text_size(px(12.)).text_color(hex(0xE8E4F0)).child(sub))
                 .into_any_element(),
         };
 
@@ -757,7 +734,7 @@ impl AppView {
                     .child(
                         div()
                             .relative()
-                            .child(avatar(&acc.meta.user_id, &name, 36.).border_2().border_color(c(color)))
+                            .child(avatar(&acc.meta.user_id, &name, 36.).border_2().border_color(hex(color)))
                             .child(
                                 div()
                                     .absolute()
@@ -802,20 +779,14 @@ impl AppView {
                             .text_size(px(11.))
                             .font_weight(FontWeight::EXTRA_BOLD)
                             .bg(c(if mention { DANGER } else { SURFACE_HIER }))
-                            .text_color(c(if mention { ON_DANGER } else { col }))
+                            .text_color(if mention { c(ON_DANGER) } else { hex(col) })
                             .child(text)
                     })),
             )
             .child(
-                div()
-                    .id("dnd")
-                    .size(px(36.))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c(SURFACE_HIER)))
+                IconButton::new("dnd", sym(if dnd { "notifications_off" } else { "notifications" }), "Do not disturb")
+                    .toggle(true)
+                    .selected(dnd)
                     .on_click(cx.listener(|this, _, _, cx| {
                         let n = this.mgr.notifications();
                         n.set_do_not_disturb(!n.do_not_disturb());
@@ -825,119 +796,32 @@ impl AppView {
                             "Notifications are on".into()
                         });
                         cx.notify();
-                    }))
-                    .child(icon(if dnd { "bell-off" } else { "bell" }, 20., if dnd { WARN } else { ON_VAR })),
+                    })),
             )
             .into_any_element()
     }
 
     fn render_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let row = |id: SharedString,
-                   selected: bool,
-                   lead: AnyElement,
-                   title: String,
-                   sub: String,
-                   trailing: Option<AnyElement>| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .p(px(10.))
-                .rounded(px(18.))
-                .cursor_pointer()
-                .when(selected, |d| d.bg(c(0x2A2546)))
-                .hover(|s| s.bg(c(SELECTED)))
-                .child(
-                    div()
-                        .size(px(20.))
-                        .rounded_full()
-                        .border_2()
-                        .border_color(c(if selected { PRIMARY } else { ON_MUTED }))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(selected, |d| d.child(div().size(px(10.)).rounded_full().bg(c(PRIMARY)))),
-                )
-                .child(lead)
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .child(div().font_weight(FontWeight::BOLD).child(title))
-                        .child(div().text_size(px(12.)).text_color(c(ON_VAR)).child(sub)),
-                )
-                .children(trailing)
-        };
-
-        let mut pop = div()
-            .absolute()
-            .left(px(84.))
-            .bottom(px(90.))
-            .w(px(330.))
-            .p(px(10.))
-            .rounded(px(28.))
-            .bg(c(SURFACE_HI))
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(
-                div()
-                    .px(px(12.))
-                    .pt(px(8.))
-                    .pb(px(4.))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(c(ON_MUTED))
-                    .child("RAIL SHOWS"),
-            )
-            .child(
-                row(
-                    "sw-all".into(),
-                    self.rail_filter.is_none(),
-                    div().into_any_element(),
-                    "All accounts".into(),
-                    "Spaces from every account".into(),
-                    None,
-                )
+        let mut items = div().flex().flex_col().gap(px(2.)).rounded(px(20.)).overflow_hidden();
+        items = items.child(
+            ListItem::new("sw-all", "All accounts")
+                .supporting("Spaces from every account")
+                .leading(ListLeading::Radio(self.rail_filter.is_none()))
+                .container(SURFACE_HI)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.rail_filter = None;
                     this.switcher_open = false;
                     this.refresh(cx);
                 })),
-            );
+        );
         for a in &self.accounts {
             let id = a.meta.id;
-            let color = a.meta.color & 0xFFFFFF;
-            let u = self.totals.per_account.get(&id).copied().unwrap_or_default();
-            let trailing = if matches!(a.state, AccountState::NeedsReauth { .. }) {
-                Some(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(c(DANGER))
-                        .font_weight(FontWeight::BOLD)
-                        .child("Sign in")
-                        .into_any_element(),
-                )
-            } else if u.mentions > 0 {
-                Some(count_pill(format!("@{}", u.mentions), true).into_any_element())
-            } else if u.rooms > 0 {
-                Some(count_pill(u.rooms.to_string(), false).into_any_element())
-            } else {
-                None
-            };
             let needs = matches!(a.state, AccountState::NeedsReauth { .. });
-            pop = pop.child(
-                row(
-                    format!("sw-{id}").into(),
-                    self.rail_filter == Some(id),
-                    avatar(&a.meta.user_id, &a.meta.label, 36.).border_2().border_color(c(color)).into_any_element(),
-                    a.meta.label.clone(),
-                    a.meta.user_id.clone(),
-                    trailing,
-                )
+            let u = self.totals.per_account.get(&id).copied().unwrap_or_default();
+            let mut item = ListItem::new(SharedString::from(format!("sw-{id}")), a.meta.label.clone())
+                .supporting(a.meta.user_id.clone())
+                .leading(ListLeading::Radio(self.rail_filter == Some(id)))
+                .container(SURFACE_HI)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if needs {
                         this.open_login(Some(id), window, cx);
@@ -951,159 +835,116 @@ impl AppView {
                         }
                     }
                     this.refresh(cx);
-                })),
-            );
+                }));
+            if needs {
+                item = item.trailing_text("Sign in");
+            } else if u.mentions > 0 {
+                item = item.trailing_text(format!("@{}", u.mentions));
+            } else if u.rooms > 0 {
+                item = item.trailing_text(u.rooms.to_string());
+            }
+            items = items.child(item);
         }
-        if self.accounts.iter().any(|a| a.meta.kind == AccountKind::Beeper) {
-            pop = pop.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(12.))
-                    .py(px(4.))
-                    .text_size(px(12.))
-                    .text_color(c(ON_VAR))
-                    .child(icon("pin", 14., 0x9C8CFF))
-                    .child("Beeper bridges stay pinned in every view"),
-            );
-        }
+
         let verify_target = self.panel_account().map(|a| a.meta.id);
-        pop.child(div().h(px(1.)).mx(px(8.)).my(px(6.)).bg(c(OUTLINE)))
-            .child(
-                div()
-                    .id("sw-add")
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .p(px(10.))
-                    .rounded(px(18.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c(SELECTED)))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_login(None, window, cx)))
-                    .child(icon("plus", 20., OK))
-                    .child("Add account"),
-            )
-            .when_some(verify_target, |d, id| {
+        let mut actions = div().flex().flex_col().gap(px(2.)).rounded(px(20.)).overflow_hidden().child(
+            ListItem::new("sw-add", "Add account")
+                .leading(ListLeading::Icon(sym("person_add")))
+                .container(SURFACE_HI)
+                .on_click(cx.listener(|this, _, window, cx| this.open_login(None, window, cx))),
+        );
+        if let Some(id) = verify_target {
+            actions = actions.child(
+                ListItem::new("sw-verify", "Verify this device")
+                    .leading(ListLeading::Icon(sym("verified_user")))
+                    .container(SURFACE_HI)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.switcher_open = false;
+                        this.start_verification(id, None);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        div()
+            .absolute()
+            .left(px(84.))
+            .bottom(px(90.))
+            .w(px(340.))
+            .p(px(8.))
+            .rounded(px(28.))
+            .bg(c(ColorRole::SURFACE_CONTAINER))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(section_label("Rail shows"))
+            .child(items)
+            .when(self.accounts.iter().any(|a| a.meta.kind == AccountKind::Beeper), |d| {
                 d.child(
-                    div()
-                        .id("sw-verify")
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .p(px(10.))
-                        .rounded(px(18.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(c(SELECTED)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.switcher_open = false;
-                            this.start_verification(id, None);
-                            cx.notify();
-                        }))
-                        .child(icon("shield-check", 20., ON_VAR))
-                        .child("Verify this device"),
+                    typo(
+                        div().flex().items_center().gap(px(8.)).px(px(16.)).text_color(c(ON_VAR)),
+                        TypeRole::BodySmall,
+                    )
+                    .child(icon("keep", 14., PRIMARY))
+                    .child("Beeper bridges stay pinned in every view"),
                 )
             })
+            .child(MaterialDivider::new("sw-div"))
+            .child(actions)
     }
 
     fn render_verify(&self, v: &VerifyPrompt, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut card =
-            div().w(px(860.)).p(px(40.)).rounded(px(36.)).bg(c(SURFACE)).flex().flex_col().items_center().gap(px(22.));
-        match &v.stage {
-            VerifyStage::Waiting => {
-                card = card
-                    .child(
-                        div()
-                            .text_size(px(28.))
-                            .font_weight(FontWeight::EXTRA_BOLD)
-                            .child(format!("Verify this device · {}", v.label)),
-                    )
-                    .child(
-                        div()
-                            .text_color(c(ON_VAR))
-                            .child("Accept the request on another signed-in device (e.g. your phone)…"),
-                    );
-            }
-            VerifyStage::Compare(emojis) => {
-                card = card
-                    .child(div().text_size(px(30.)).font_weight(FontWeight::EXTRA_BOLD).child("Compare emojis"))
-                    .child(
-                        div()
-                            .text_color(c(ON_VAR))
-                            .child("Your other device should show the same seven, in the same order."),
-                    )
-                    .child(div().flex().gap(px(10.)).children(emojis.iter().map(|e| {
-                        div()
-                            .w(px(96.))
-                            .py(px(16.))
-                            .rounded(px(24.))
-                            .bg(c(SURFACE_HI))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(div().text_size(px(40.)).child(e.symbol.clone()))
-                            .child(div().text_size(px(13.)).text_color(c(0xC9CED8)).child(e.description.clone()))
-                    })))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(12.))
-                            .child(
-                                div()
-                                    .id("v-no")
-                                    .h(px(56.))
-                                    .px(px(26.))
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(c(0x6B2E2A))
-                                    .text_color(c(0xFFB4A9))
-                                    .font_weight(FontWeight::BOLD)
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| this.answer_verify(false, cx)))
-                                    .child("They don't match"),
-                            )
-                            .child(
-                                div()
-                                    .id("v-yes")
-                                    .h(px(56.))
-                                    .px(px(30.))
-                                    .rounded(px(20.))
-                                    .bg(c(PRIMARY))
-                                    .text_color(c(ON_PRIMARY))
-                                    .font_weight(FontWeight::EXTRA_BOLD)
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| this.answer_verify(true, cx)))
-                                    .child("They match"),
-                            ),
-                    );
-            }
-            VerifyStage::Finished(text) => {
-                card = card.child(div().text_size(px(18.)).child(text.clone())).child(
+        let mut dialog = MaterialDialog::new("verify-dialog").modal(true).icon(sym("verified_user"));
+        dialog = match &v.stage {
+            VerifyStage::Waiting => dialog
+                .width(560.)
+                .headline(format!("Verify this device · {}", v.label))
+                .supporting_text("Accept the request on another signed-in device, such as your phone.")
+                .content(
+                    div().flex().justify_center().py(px(8.)).child(LoadingIndicator::new("verify-wait", "Waiting")),
+                ),
+            VerifyStage::Compare(emojis) => dialog
+                .width(820.)
+                .headline("Compare emojis")
+                .supporting_text("Your other device should show the same seven, in the same order.")
+                .content(div().flex().gap(px(8.)).children(emojis.iter().map(|e| {
                     div()
-                        .id("v-close")
-                        .h(px(52.))
-                        .px(px(28.))
-                        .rounded(px(18.))
-                        .bg(c(PRIMARY))
-                        .text_color(c(ON_PRIMARY))
-                        .font_weight(FontWeight::EXTRA_BOLD)
+                        .w(px(96.))
+                        .py(px(16.))
+                        .rounded(px(24.))
+                        .bg(c(SURFACE_HI))
                         .flex()
+                        .flex_col()
                         .items_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .gap(px(8.))
+                        .child(div().text_size(px(40.)).child(e.symbol.clone()))
+                        .child(typo(div().text_color(c(ON_VAR)), TypeRole::LabelMedium).child(e.description.clone()))
+                })))
+                .action(
+                    MaterialButton::new("v-no")
+                        .variant(ButtonVariant::Text)
+                        .child("They don't match")
+                        .on_click(cx.listener(|this, _, _, cx| this.answer_verify(false, cx))),
+                )
+                .action(
+                    MaterialButton::new("v-yes")
+                        .variant(ButtonVariant::Filled)
+                        .child("They match")
+                        .on_click(cx.listener(|this, _, _, cx| this.answer_verify(true, cx))),
+                ),
+            VerifyStage::Finished(text) => {
+                dialog.width(480.).headline("Device verification").supporting_text(text.clone()).action(
+                    MaterialButton::new("v-close").variant(ButtonVariant::Filled).child("Done").on_click(cx.listener(
+                        |this, _, _, cx| {
                             this.verify = None;
                             cx.notify();
-                        }))
-                        .child("Done"),
-                );
+                        },
+                    )),
+                )
             }
-        }
-        card
+        };
+        dialog
     }
 
     fn answer_verify(&mut self, yes: bool, cx: &mut Context<Self>) {
@@ -1126,33 +967,21 @@ impl AppView {
             .justify_center()
             .gap(px(16.))
             .bg(c(BG))
-            .child(icon("messages-square", 56., OUTLINE))
-            .child(div().text_size(px(22.)).font_weight(FontWeight::EXTRA_BOLD).child(if no_accounts {
+            .child(icon("forum", 64., OUTLINE))
+            .child(typo(div(), TypeRole::HeadlineSmall).child(if no_accounts {
                 "Welcome to Accord"
             } else {
                 "Pick a conversation"
             }))
-            .child(div().text_color(c(ON_VAR)).child(if no_accounts {
+            .child(typo(div().text_color(c(ON_VAR)), TypeRole::BodyLarge).child(if no_accounts {
                 "Add your Beeper and Matrix accounts. They all stay signed in at once."
             } else {
                 "Your chats from every account, in one place."
             }))
             .when(no_accounts, |d| {
                 d.child(
-                    div()
-                        .id("welcome-add")
-                        .mt(px(8.))
-                        .h(px(56.))
-                        .px(px(28.))
-                        .rounded(px(18.))
-                        .bg(c(PRIMARY))
-                        .text_color(c(ON_PRIMARY))
-                        .font_weight(FontWeight::EXTRA_BOLD)
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| this.open_login(None, window, cx)))
-                        .child("Add account"),
+                    ExtendedFab::new("welcome-add", sym("person_add"), "Add account")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_login(None, window, cx))),
                 )
             })
     }
@@ -1198,24 +1027,24 @@ impl Render for AppView {
             .when_some(self.login.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(scrim().child(v)))
             .when_some(self.verify.as_ref(), |d, v| d.child(scrim().child(self.render_verify(v, cx))))
             .when_some(self.toast.clone(), |d, t| {
+                let this = cx.entity().downgrade();
                 d.child(
-                    div()
-                        .id("toast")
-                        .absolute()
-                        .bottom(px(24.))
-                        .right(px(24.))
-                        .max_w(px(420.))
-                        .px(px(18.))
-                        .py(px(14.))
-                        .rounded(px(18.))
-                        .bg(c(SURFACE_HIER))
-                        .shadow_lg()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toast = None;
-                            cx.notify();
-                        }))
-                        .child(t),
+                    Snackbar::new("toast", t)
+                        .open(true)
+                        .position(SnackbarPosition::End)
+                        .close(
+                            "Dismiss",
+                            cx.listener(|this, _, _, cx| {
+                                this.toast = None;
+                                cx.notify();
+                            }),
+                        )
+                        .on_dismiss(move |_, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                this.toast = None;
+                                cx.notify();
+                            });
+                        }),
                 )
             })
     }

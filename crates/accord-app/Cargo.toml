@@ -14,14 +14,15 @@ path = "src/main.rs"
 accord-core = { path = "../accord-core" }
 accord-store = { path = "../accord-store" }
 accord-notify = { path = "../accord-notify" }
-gpui = { package = "gpui-pre", version = "=0.3.14" }
-gpui-component = "0.11"
+gpui-kit = "0.11"
+# Material 3 Expressive components over GPUI Kit (https://material.mizore.blog).
+# Default features would switch Kit to the gpui-fast backend; stay on upstream GPUI.
+gpui-kit-material = { version = "0.3", default-features = false, features = ["full", "serde", "embedded-symbols"] }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["wayland", "x11", "font-kit"] }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
-gpui-kit-assets = "0.11"
 eyeball = "0.8"
 eyeball-im = "0.9"
 futures = "0.3"
