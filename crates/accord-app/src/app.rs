@@ -16,15 +16,21 @@ use tokio::runtime::Handle;
 
 use gpui_kit_material::{
     prelude::{
-        ButtonVariant, ExtendedFab, IconButton, ListDensity, ListItem, ListLeading, LoadingIndicator, MaterialButton,
-        MaterialDialog, MaterialDivider, Snackbar, SnackbarPosition,
+        Avatar, ButtonVariant, ExtendedFab, IconButton, ListDensity, ListItem, ListLeading, LoadingIndicator,
+        MaterialButton, MaterialDialog, MaterialDivider, Snackbar, SnackbarPosition,
     },
+    shapes::{MaterialShape, ShapeKind},
     tokens::typography::TypeRole,
+    tokens::{
+        elevation,
+        shape::{list_corners, OuterCorners},
+    },
 };
 
 use crate::{
     bridge::on_backend,
     chat::ChatView,
+    create::{CreateEvent, CreateView},
     login::{LoginEvent, LoginView},
     theme::*,
 };
@@ -67,6 +73,7 @@ pub struct AppView {
     chat: Option<Entity<ChatView>>,
     switcher_open: bool,
     login: Option<(Entity<LoginView>, Subscription)>,
+    create: Option<(Entity<CreateView>, Subscription)>,
     verify: Option<VerifyPrompt>,
     verify_tx: mpsc::UnboundedSender<VerifyMsg>,
     seen_flows: HashSet<String>,
@@ -167,6 +174,7 @@ impl AppView {
             chat: None,
             switcher_open: false,
             login: None,
+            create: None,
             verify: None,
             verify_tx,
             seen_flows: HashSet::new(),
@@ -275,6 +283,61 @@ impl AppView {
         cx.notify();
     }
 
+    /// The rail's "+": create a room or space (inside the space being viewed, if any), or join one.
+    fn open_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.switcher_open = false;
+        let parent = match &self.server {
+            Server::Space(k) => self.spaces.iter().find(|s| &s.key == k).map(|s| (k.clone(), s.name.clone())),
+            _ => None,
+        };
+        let (mgr, rt, preferred) = (self.mgr.clone(), self.rt.clone(), self.rail_filter);
+        let view = cx.new(|cx| CreateView::new(mgr, rt, preferred, parent, window, cx));
+        let sub = cx.subscribe(&view, |this, _, ev: &CreateEvent, cx| {
+            this.create = None;
+            if let CreateEvent::Done { key, space } = ev {
+                if *space {
+                    this.server = Server::Space(key.clone());
+                    this.room = None;
+                    this.chat = None;
+                } else {
+                    this.wait_and_open(key.clone(), cx);
+                }
+            }
+            this.refresh(cx);
+        });
+        self.create = Some((view, sub));
+        cx.notify();
+    }
+
+    /// Open a room as soon as sync has delivered it (a just-created or just-joined room takes a
+    /// moment to reach the inbox).
+    fn wait_and_open(&mut self, key: RoomKey, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            for _ in 0..100 {
+                let found = this
+                    .update(cx, |t, cx| {
+                        let Some(s) = t.mgr.inbox().get(&key) else { return false };
+                        t.server = if let Some(b) = &s.bridge {
+                            Server::Bridge(b.protocol.clone())
+                        } else if let Some(sp) = s.parent_spaces.first() {
+                            Server::Space(RoomKey::new(key.account, sp.clone()))
+                        } else {
+                            Server::Home
+                        };
+                        t.pending_open = Some(key.clone());
+                        t.refresh(cx);
+                        true
+                    })
+                    .unwrap_or(true);
+                if found {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+            }
+        })
+        .detach();
+    }
+
     /// Emoji verification, either requested by us (`incoming == None`) or answering another
     /// device's request.
     fn start_verification(&mut self, account: AccountId, incoming: Option<(String, String)>) {
@@ -342,12 +405,15 @@ impl AppView {
 
     // ---- rendering ---------------------------------------------------------------------------
 
+    /// A server-rail icon. Selected items with a themed colour take an M3 Expressive cookie
+    /// shape; brand-coloured ones (networks) become a raised squircle.
     #[allow(clippy::too_many_arguments)]
     fn rail_button(
         &self,
         id: SharedString,
         label: SharedString,
         colors: (gpui::Rgba, gpui::Rgba),
+        shape_role: Option<ColorRole>,
         selected: bool,
         owner: Option<u32>,
         badge: Option<(String, bool)>,
@@ -355,30 +421,40 @@ impl AppView {
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let _ = label;
+        let shape_id = SharedString::from(format!("{id}-shape"));
+        let button = div()
+            .id(id)
+            .relative()
+            .size_full()
+            .text_color(colors.1)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(px(16.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
+        let button =
+            match (selected, shape_role) {
+                (true, Some(role)) => button
+                    .child(div().absolute().inset_0().child(
+                        MaterialShape::new(shape_id, ShapeKind::Cookie9Sided).color(role).size(48.).label(label),
+                    ))
+                    .child(div().relative().child(content)),
+                _ => button
+                    .rounded(px(if selected { 18. } else { 24. }))
+                    .bg(colors.0)
+                    .shadow(if selected { elevation::level2() } else { elevation::level1() })
+                    .hover(|s| s.rounded(px(18.)).shadow(elevation::level2()))
+                    .child(content),
+            };
         div()
             .relative()
             .flex_none()
             .size(px(48.))
-            .child(
-                div()
-                    .id(id)
-                    .size_full()
-                    .rounded(px(if selected { 16. } else { 24. }))
-                    .bg(colors.0)
-                    .text_color(colors.1)
-                    .font_weight(FontWeight::EXTRA_BOLD)
-                    .text_size(px(15.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.rounded(px(16.)))
-                    .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
-                    .child(content),
-            )
+            .child(button)
             .when(selected, |d| {
-                d.child(div().absolute().left(px(-14.)).top(px(6.)).w(px(4.)).h(px(36.)).rounded_r(px(4.)).bg(c(ON)))
+                d.child(div().absolute().left(px(-14.)).top(px(8.)).w(px(4.)).h(px(32.)).rounded_r(px(4.)).bg(c(ON)))
             })
             .when_some(owner, |d, col| {
                 d.child(
@@ -389,12 +465,12 @@ impl AppView {
                         .size(px(12.))
                         .rounded_full()
                         .border_2()
-                        .border_color(c(SURFACE))
+                        .border_color(c(RAIL))
                         .bg(hex(col)),
                 )
             })
             .when_some(badge, |d, (text, mention)| {
-                d.child(div().absolute().right(px(-6.)).bottom(px(-4.)).child(count_pill(text, mention)))
+                d.child(div().absolute().right(px(-4.)).bottom(px(-2.)).child(count_pill(text, mention)))
             })
     }
 
@@ -421,17 +497,25 @@ impl AppView {
             .gap(px(10.))
             .py(px(14.))
             .bg(c(RAIL))
-            .child(self.rail_button(
-                "rail-home".into(),
-                "Home".into(),
-                if self.server == Server::Home { (c(PRIMARY), c(ON_PRIMARY)) } else { (c(SURFACE_HIER), c(ON)) },
-                self.server == Server::Home,
-                None,
-                (home_unread > 0).then(|| (home_unread.to_string(), false)),
-                icon("chat_bubble", 24., if self.server == Server::Home { ON_PRIMARY } else { ON }).into_any_element(),
-                |this, _, cx| this.select_server(Server::Home, cx),
-                cx,
-            ))
+            .child(
+                self.rail_button(
+                    "rail-home".into(),
+                    "Home".into(),
+                    if self.server == Server::Home {
+                        (c(PRIMARY), c(ON_PRIMARY_CONT))
+                    } else {
+                        (c(SURFACE_HIER), c(ON))
+                    },
+                    Some(PRIMARY_CONT),
+                    self.server == Server::Home,
+                    None,
+                    (home_unread > 0).then(|| (home_unread.to_string(), false)),
+                    icon("chat_bubble", 24., if self.server == Server::Home { ON_PRIMARY_CONT } else { ON })
+                        .into_any_element(),
+                    |this, _, cx| this.select_server(Server::Home, cx),
+                    cx,
+                ),
+            )
             .child(div().w(px(32.)).h(px(2.)).rounded_full().bg(c(SELECTED)));
 
         // Pinned tray of every Beeper bridge.
@@ -442,20 +526,8 @@ impl AppView {
                 .find(|a| a.meta.kind == AccountKind::Beeper)
                 .map(|a| a.meta.color & 0xFFFFFF)
                 .unwrap_or(0x9C8CFF);
-            let mut tray = div()
-                .w(px(62.))
-                .flex_none()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(12.))
-                .pt(px(8.))
-                .pb(px(14.))
-                .rounded(px(31.))
-                .bg(c(SURFACE))
-                .border_1()
-                .border_color(hex(0x2A2350))
-                .child(icon("keep", 14., PRIMARY));
+            // Pinned bridges: always shown, always in this spot, between two dividers.
+            let mut tray = div().flex_none().flex().flex_col().items_center().gap(px(10.));
             for n in &self.bridges {
                 let selected = self.server == Server::Bridge(n.protocol.clone());
                 let (bg, fg) = if selected { network_accent(&n.protocol) } else { network_colors(&n.protocol) };
@@ -465,6 +537,7 @@ impl AppView {
                     format!("rail-bridge-{}", n.protocol).into(),
                     n.name.clone().into(),
                     colors,
+                    None,
                     selected,
                     Some(beeper_color),
                     (n.unread_rooms > 0).then(|| (n.unread_rooms.to_string(), false)),
@@ -485,7 +558,8 @@ impl AppView {
             rail = rail.child(self.rail_button(
                 format!("rail-space-{}", s.key).into(),
                 s.name.clone().into(),
-                if selected { (fg, bg) } else { (bg, fg) },
+                if selected { (bg, c(ColorRole::ON_SECONDARY_CONTAINER)) } else { (bg, fg) },
+                Some(ColorRole::SECONDARY_CONTAINER),
                 selected,
                 account_color(s.key.account),
                 None,
@@ -497,18 +571,19 @@ impl AppView {
 
         rail.child(div().flex_1()).child(self.rail_button(
             "rail-add".into(),
-            "Add".into(),
-            (c(SURFACE), c(OK)),
+            "Create or join a room".into(),
+            (c(SURFACE_HI), c(PRIMARY)),
+            None,
             false,
             None,
             None,
-            icon("add", 22., OK).into_any_element(),
-            |this, window, cx| this.open_login(None, window, cx),
+            icon("add", 24., PRIMARY).into_any_element(),
+            |this, window, cx| this.open_create(window, cx),
             cx,
         ))
     }
 
-    fn room_row(&self, r: &RoomSummary, cx: &mut Context<Self>) -> impl IntoElement {
+    fn room_row(&self, r: &RoomSummary, corners: OuterCorners, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.room.as_ref() == Some(&r.key);
         let unread = r.has_unread();
         let key = r.key.clone();
@@ -548,8 +623,8 @@ impl AppView {
             .leading(leading)
             .density(ListDensity::Compact)
             .selected(selected)
-            .pill(true)
-            .container(SURFACE)
+            .segment(corners)
+            .container(SURFACE_HI)
             .on_click(cx.listener(move |this, _, window, cx| this.open_room(key.clone(), window, cx)));
         if let Some(p) = preview {
             item = item.supporting(p);
@@ -558,6 +633,20 @@ impl AppView {
             item = item.trailing_text(t);
         }
         item
+    }
+
+    /// A titled M3 Expressive segmented group: rows 2 px apart, outer corners rounded.
+    fn room_group(&self, title: &str, rooms: &[&RoomSummary], cx: &mut Context<Self>) -> gpui::Div {
+        let n = rooms.len();
+        div().flex().flex_col().when(n > 0, |d| {
+            d.child(section_label(title.to_owned())).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children(rooms.iter().enumerate().map(|(i, r)| self.room_row(r, list_corners(i, n), cx))),
+            )
+        })
     }
 
     fn render_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -584,7 +673,8 @@ impl AppView {
             }
         };
 
-        let mut list = div().id("room-list").flex_1().overflow_y_scroll().px(px(8.)).flex().flex_col();
+        let mut list =
+            div().id("room-list").flex_1().overflow_y_scroll().px(px(8.)).pb(px(8.)).flex().flex_col().gap(px(4.));
         match &self.server {
             Server::Home => {
                 let (dms, rooms): (Vec<_>, Vec<_>) = self.rooms.iter().partition(|r| r.is_dm);
@@ -592,53 +682,34 @@ impl AppView {
                 if invites > 0 {
                     list = list.child(section_label(format!("Invites · {invites}")));
                 }
-                list = list.child(section_label("Direct messages"));
-                for r in &dms {
-                    list = list.child(self.room_row(r, cx));
-                }
-                list = list.child(section_label("Rooms not in a space"));
-                for r in &rooms {
-                    list = list.child(self.room_row(r, cx));
-                }
+                list = list.child(self.room_group("Direct messages", &dms, cx));
+                list = list.child(self.room_group("Rooms not in a space", &rooms, cx));
             }
             Server::Bridge(_) => {
-                let pinned: Vec<_> = self.rooms.iter().filter(|r| r.is_favourite).collect();
-                if !pinned.is_empty() {
-                    list = list.child(section_label("Pinned"));
-                    for r in pinned {
-                        list = list.child(self.room_row(r, cx));
-                    }
-                }
-                list = list.child(section_label("Groups"));
-                for r in self.rooms.iter().filter(|r| !r.is_favourite && !r.is_dm && r.joined_members > 2) {
-                    list = list.child(self.room_row(r, cx));
-                }
-                list = list.child(section_label("Direct messages"));
-                for r in self.rooms.iter().filter(|r| !r.is_favourite && (r.is_dm || r.joined_members <= 2)) {
-                    list = list.child(self.room_row(r, cx));
-                }
+                let pinned: Vec<&RoomSummary> = self.rooms.iter().filter(|r| r.is_favourite).collect();
+                let groups: Vec<&RoomSummary> =
+                    self.rooms.iter().filter(|r| !r.is_favourite && !r.is_dm && r.joined_members > 2).collect();
+                let dms: Vec<&RoomSummary> =
+                    self.rooms.iter().filter(|r| !r.is_favourite && (r.is_dm || r.joined_members <= 2)).collect();
+                list = list
+                    .child(self.room_group("Pinned", &pinned, cx))
+                    .child(self.room_group("Groups", &groups, cx))
+                    .child(self.room_group("Direct messages", &dms, cx));
             }
             Server::Space(_) => {
-                list = list.child(section_label("Rooms"));
-                for r in &self.rooms {
-                    list = list.child(self.room_row(r, cx));
-                }
+                let rooms: Vec<&RoomSummary> = self.rooms.iter().collect();
+                list = list.child(self.room_group("Rooms", &rooms, cx));
             }
         }
 
         let header = match banner {
-            None => div()
-                .px(px(18.))
-                .pt(px(18.))
-                .pb(px(6.))
-                .text_size(px(22.))
-                .font_weight(FontWeight::EXTRA_BOLD)
-                .child(title)
-                .into_any_element(),
+            None => {
+                typo(div().px(px(20.)).pt(px(20.)).pb(px(4.)), TypeRole::HeadlineSmall).child(title).into_any_element()
+            }
             Some((a, _b, sub)) => div()
                 .m(px(8.))
                 .h(px(104.))
-                .rounded(px(22.))
+                .rounded(px(24.))
                 .bg(hex(a).opacity(0.32))
                 .px(px(16.))
                 .py(px(14.))
@@ -656,29 +727,42 @@ impl AppView {
             .flex()
             .flex_col()
             .bg(c(SURFACE))
-            .rounded_tl(px(28.))
-            .mt(px(8.))
+            .my(px(8.))
+            .mr(px(8.))
+            .rounded(px(28.))
+            .shadow(elevation::level1())
+            .overflow_hidden()
             .child(header)
             .child(list)
             .child(self.render_user_panel(cx))
     }
 
+    /// Discord-style user panel on a raised Material surface: avatar with presence, name and
+    /// status, unread on the other accounts, Do-not-disturb and the account switcher.
     fn render_user_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(acc) = self.panel_account().cloned() else {
-            return div()
-                .id("user-panel-empty")
+        let shell = || {
+            div()
                 .m(px(8.))
-                .p(px(14.))
-                .rounded(px(22.))
-                .bg(c(BG))
-                .cursor_pointer()
-                .text_color(c(OK))
-                .font_weight(FontWeight::BOLD)
-                .on_click(cx.listener(|this, _, window, cx| this.open_login(None, window, cx)))
-                .child("+ Add an account")
+                .p(px(6.))
+                .rounded(px(24.))
+                .bg(c(SURFACE_HI))
+                .shadow(elevation::level2())
+                .flex()
+                .items_center()
+                .gap(px(4.))
+        };
+        let Some(acc) = self.panel_account().cloned() else {
+            return shell()
+                .justify_center()
+                .child(
+                    MaterialButton::new("user-panel-add")
+                        .variant(ButtonVariant::Tonal)
+                        .icon(sym("person_add"))
+                        .child("Add an account")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_login(None, window, cx))),
+                )
                 .into_any_element();
         };
-        let color = acc.meta.color & 0xFFFFFF;
         let (status_color, status_text) = match &acc.state {
             AccountState::Syncing => (OK, "Online"),
             AccountState::Initialising => (ON_MUTED, "Connecting…"),
@@ -688,7 +772,7 @@ impl AppView {
             AccountState::Error(_) => (DANGER, "Error"),
         };
         // Unread on *other* accounts.
-        let others: Vec<(u32, String, bool)> = self
+        let others: Vec<(String, bool)> = self
             .accounts
             .iter()
             .filter(|a| a.meta.id != acc.meta.id)
@@ -696,9 +780,9 @@ impl AppView {
                 let u = self.totals.per_account.get(&a.meta.id)?;
                 let letter = a.meta.label.chars().next().unwrap_or('?');
                 if u.mentions > 0 {
-                    Some((a.meta.color & 0xFFFFFF, format!("{letter} @{}", u.mentions), true))
+                    Some((format!("{letter} @{}", u.mentions), true))
                 } else if u.rooms > 0 {
-                    Some((a.meta.color & 0xFFFFFF, format!("{letter} {}", u.rooms), false))
+                    Some((format!("{letter} {}", u.rooms), false))
                 } else {
                     None
                 }
@@ -706,15 +790,10 @@ impl AppView {
             .collect();
         let name = acc.display_name.clone().unwrap_or_else(|| acc.meta.label.clone());
         let dnd = self.mgr.notifications().do_not_disturb();
+        let syncing = matches!(acc.state, AccountState::Syncing);
+        let open = self.switcher_open;
 
-        div()
-            .m(px(8.))
-            .p(px(8.))
-            .rounded(px(22.))
-            .bg(c(if self.switcher_open { SELECTED } else { BG }))
-            .flex()
-            .items_center()
-            .gap(px(6.))
+        shell()
             .child(
                 div()
                     .id("user-panel")
@@ -724,8 +803,9 @@ impl AppView {
                     .items_center()
                     .gap(px(10.))
                     .p(px(4.))
-                    .rounded(px(18.))
+                    .rounded(px(20.))
                     .cursor_pointer()
+                    .when(open, |d| d.bg(c(SURFACE_HIER)))
                     .hover(|s| s.bg(c(SURFACE_HIER)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.switcher_open = !this.switcher_open;
@@ -734,16 +814,17 @@ impl AppView {
                     .child(
                         div()
                             .relative()
-                            .child(avatar(&acc.meta.user_id, &name, 36.).border_2().border_color(hex(color)))
+                            .flex_none()
+                            .child(Avatar::new("user-avatar", name.clone()).monogram(initials(&name)).size(40.))
                             .child(
                                 div()
                                     .absolute()
-                                    .right(px(-2.))
-                                    .bottom(px(-2.))
-                                    .size(px(12.))
+                                    .right(px(-1.))
+                                    .bottom(px(-1.))
+                                    .size(px(14.))
                                     .rounded_full()
                                     .border_2()
-                                    .border_color(c(BG))
+                                    .border_color(c(SURFACE_HI))
                                     .bg(c(status_color)),
                             ),
                     )
@@ -753,35 +834,14 @@ impl AppView {
                             .flex_col()
                             .min_w(px(0.))
                             .flex_1()
-                            .child(div().text_size(px(14.)).font_weight(FontWeight::EXTRA_BOLD).truncate().child(name))
+                            .child(typo(div().truncate(), TypeRole::TitleSmall).child(name))
                             .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(c(if matches!(acc.state, AccountState::Syncing) {
-                                        ON_VAR
-                                    } else {
-                                        status_color
-                                    }))
-                                    .truncate()
-                                    .child(if matches!(acc.state, AccountState::Syncing) {
-                                        acc.meta.user_id.clone()
-                                    } else {
-                                        status_text.to_owned()
-                                    }),
+                                typo(div().truncate(), TypeRole::BodySmall)
+                                    .text_color(c(if syncing { ON_VAR } else { status_color }))
+                                    .child(if syncing { acc.meta.user_id.clone() } else { status_text.to_owned() }),
                             ),
                     )
-                    .children(others.into_iter().map(|(col, text, mention)| {
-                        div()
-                            .flex_none()
-                            .px(px(7.))
-                            .py(px(2.))
-                            .rounded_full()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::EXTRA_BOLD)
-                            .bg(c(if mention { DANGER } else { SURFACE_HIER }))
-                            .text_color(if mention { c(ON_DANGER) } else { hex(col) })
-                            .child(text)
-                    })),
+                    .children(others.into_iter().map(|(text, mention)| count_pill(text, mention))),
             )
             .child(
                 IconButton::new("dnd", sym(if dnd { "notifications_off" } else { "notifications" }), "Do not disturb")
@@ -797,6 +857,17 @@ impl AppView {
                         });
                         cx.notify();
                     })),
+            )
+            .child(
+                IconButton::new(
+                    "switch-accounts",
+                    sym(if open { "expand_more" } else { "expand_less" }),
+                    "Switch accounts",
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.switcher_open = !this.switcher_open;
+                    cx.notify();
+                })),
             )
             .into_any_element()
     }
@@ -874,7 +945,7 @@ impl AppView {
             .p(px(8.))
             .rounded(px(28.))
             .bg(c(ColorRole::SURFACE_CONTAINER))
-            .shadow_lg()
+            .shadow(elevation::level3())
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -886,8 +957,7 @@ impl AppView {
                         div().flex().items_center().gap(px(8.)).px(px(16.)).text_color(c(ON_VAR)),
                         TypeRole::BodySmall,
                     )
-                    .child(icon("keep", 14., PRIMARY))
-                    .child("Beeper bridges stay pinned in every view"),
+                    .child("Beeper bridges stay in the rail in every view"),
                 )
             })
             .child(MaterialDivider::new("sw-div"))
@@ -987,6 +1057,11 @@ impl AppView {
     }
 }
 
+/// The conversation pane: a floating, rounded, raised card.
+fn card() -> gpui::Div {
+    div().flex_1().min_w(px(0.)).my(px(8.)).mr(px(8.)).rounded(px(28.)).overflow_hidden().shadow(elevation::level1())
+}
+
 fn inbox_accounts(inbox: &accord_core::UnifiedInbox) -> Vec<AccountId> {
     let mut v: Vec<AccountId> = inbox
         .snapshot(&InboxFilter {
@@ -1009,8 +1084,8 @@ impl Render for AppView {
             self.open_room(key, window, cx);
         }
         let main = match &self.chat {
-            Some(chat) => div().flex_1().min_w(px(0.)).mt(px(8.)).child(chat.clone()).into_any_element(),
-            None => div().flex_1().min_w(px(0.)).mt(px(8.)).child(self.render_empty_main(cx)).into_any_element(),
+            Some(chat) => card().child(chat.clone()).into_any_element(),
+            None => card().child(self.render_empty_main(cx)).into_any_element(),
         };
         let scrim = || div().absolute().inset_0().bg(gpui::rgba(0x05060999)).flex().items_center().justify_center();
 
@@ -1025,6 +1100,7 @@ impl Render for AppView {
             .child(main)
             .when(self.switcher_open, |d| d.child(self.render_switcher(cx)))
             .when_some(self.login.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(scrim().child(v)))
+            .when_some(self.create.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(scrim().child(v)))
             .when_some(self.verify.as_ref(), |d, v| d.child(scrim().child(self.render_verify(v, cx))))
             .when_some(self.toast.clone(), |d, t| {
                 let this = cx.entity().downgrade();

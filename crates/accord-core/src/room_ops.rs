@@ -120,16 +120,66 @@ impl Account {
     }
 
     pub async fn create_room(&self, name: &str, topic: Option<&str>, encrypted: bool) -> Result<OwnedRoomId> {
+        self.create(name, topic, encrypted, false, None).await
+    }
+
+    /// A new space, optionally nested in `parent`.
+    pub async fn create_space(&self, name: &str, topic: Option<&str>, parent: Option<&RoomId>) -> Result<OwnedRoomId> {
+        self.create(name, topic, false, true, parent).await
+    }
+
+    /// A new room (or space). With `parent`, it is added to that space as a child, and the
+    /// child points back at it, so it shows up inside the space for everyone.
+    pub async fn create(
+        &self,
+        name: &str,
+        topic: Option<&str>,
+        encrypted: bool,
+        space: bool,
+        parent: Option<&RoomId>,
+    ) -> Result<OwnedRoomId> {
+        use matrix_sdk::ruma::{
+            api::client::room::create_room::v3::CreationContent,
+            events::{
+                room::encryption::RoomEncryptionEventContent, space::child::SpaceChildEventContent,
+                space::parent::SpaceParentEventContent, InitialStateEvent,
+            },
+            room::RoomType,
+            serde::Raw,
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::Invalid("a name is required".into()));
+        }
+        let parent_room = parent.map(|p| self.room(p)).transpose()?;
+        let via =
+            vec![self.client.user_id().ok_or_else(|| Error::Other("not signed in".into()))?.server_name().to_owned()];
+
         let mut req = CreateRoomRequest::new();
         req.name = Some(name.to_owned());
-        req.topic = topic.map(ToOwned::to_owned);
-        if encrypted {
-            use matrix_sdk::ruma::events::{room::encryption::RoomEncryptionEventContent, InitialStateEvent};
-            req.initial_state =
-                vec![InitialStateEvent::with_empty_state_key(RoomEncryptionEventContent::with_recommended_defaults())
-                    .to_raw_any()];
+        req.topic = topic.map(str::trim).filter(|t| !t.is_empty()).map(ToOwned::to_owned);
+        if space {
+            let mut content = CreationContent::new();
+            content.room_type = Some(RoomType::Space);
+            req.creation_content = Some(Raw::new(&content).map_err(|e| Error::Other(e.to_string()))?);
         }
-        Ok(self.client.create_room(req).await?.room_id().to_owned())
+        if encrypted && !space {
+            req.initial_state.push(
+                InitialStateEvent::with_empty_state_key(RoomEncryptionEventContent::with_recommended_defaults())
+                    .to_raw_any(),
+            );
+        }
+        if let Some(p) = parent {
+            let mut content = SpaceParentEventContent::new(via.clone());
+            content.canonical = true;
+            req.initial_state.push(InitialStateEvent::new(p.to_owned(), content).to_raw_any());
+        }
+        let room = self.client.create_room(req).await?;
+        let id = room.room_id().to_owned();
+        if let Some(parent_room) = parent_room {
+            parent_room.send_state_event_for_key(&id, SpaceChildEventContent::new(via)).await?;
+        }
+        Ok(id)
     }
 
     pub async fn set_typing(&self, room: &RoomId, typing: bool) -> Result<()> {

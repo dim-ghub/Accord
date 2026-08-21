@@ -19,7 +19,8 @@ use tokio::runtime::Handle;
 
 use crate::{bridge::on_backend, theme::*};
 use gpui_kit_material::{
-    prelude::{IconButton, IconButtonVariant},
+    prelude::{ButtonSize, IconButton, IconButtonVariant},
+    tokens::elevation,
     tokens::typography::TypeRole,
 };
 
@@ -744,9 +745,8 @@ impl ChatView {
             .gap(px(2.))
             .p(px(4.))
             .rounded_full()
-            .bg(c(SURFACE_HIER))
-            .border_1()
-            .border_color(hex(0x343A46))
+            .bg(c(SURFACE_HI))
+            .shadow(elevation::level2())
             .opacity(0.)
             .group_hover(group.clone(), |s| s.opacity(1.));
         for r in QUICK_REACTIONS {
@@ -769,29 +769,19 @@ impl ChatView {
         // Reply / edit / delete.
         if !deleted {
             bar = bar.child(div().w(px(1.)).h(px(20.)).mx(px(2.)).bg(c(OUTLINE)));
-            let action = |id: String, ic: &'static str, color: ColorRole| {
-                div()
-                    .id(SharedString::from(id))
-                    .size(px(30.))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c(SELECTED)))
-                    .child(icon(ic, 16., color))
-            };
             if ev.can_be_replied_to() {
                 let evc = ev.clone();
                 bar = bar.child(
-                    action(format!("reply-{ix}"), "reply", ON_VAR)
+                    IconButton::new(SharedString::from(format!("reply-{ix}")), sym("reply"), "Reply")
+                        .button_size(ButtonSize::ExtraSmall)
                         .on_click(cx.listener(move |this, _, window, cx| this.start_reply(src, &evc, window, cx))),
                 );
             }
             if ev.is_own() && ev.is_editable() {
                 let evc = ev.clone();
                 bar = bar.child(
-                    action(format!("edit-{ix}"), "pencil", ON_VAR)
+                    IconButton::new(SharedString::from(format!("edit-{ix}")), sym("edit"), "Edit")
+                        .button_size(ButtonSize::ExtraSmall)
                         .on_click(cx.listener(move |this, _, window, cx| this.start_edit(src, &evc, window, cx))),
                 );
             }
@@ -799,9 +789,14 @@ impl ChatView {
                 let armed = self.armed_delete.as_ref() == Some(&item_key(ev));
                 let evc = ev.clone();
                 bar = bar.child(
-                    action(format!("delete-{ix}"), "trash", if armed { DANGER } else { ON_VAR })
-                        .when(armed, |d| d.bg(hex(0x3A1A17)))
-                        .on_click(cx.listener(move |this, _, _, cx| this.delete(src, &evc, cx))),
+                    IconButton::new(
+                        SharedString::from(format!("delete-{ix}")),
+                        sym("delete"),
+                        if armed { "Click again to delete" } else { "Delete" },
+                    )
+                    .button_size(ButtonSize::ExtraSmall)
+                    .variant(if armed { IconButtonVariant::Filled } else { IconButtonVariant::Standard })
+                    .on_click(cx.listener(move |this, _, _, cx| this.delete(src, &evc, cx))),
                 );
             }
         }
@@ -812,8 +807,10 @@ impl ChatView {
             .relative()
             .flex()
             .gap(px(14.))
-            .px(px(24.))
-            .hover(|s| s.bg(hex(0x171A20)));
+            .mx(px(8.))
+            .px(px(16.))
+            .rounded(px(16.))
+            .hover(|s| s.bg(c(ColorRole::SURFACE_CONTAINER_LOW)));
         let row = if grouped {
             row.py(px(2.)).child(div().w(px(40.)).flex_none()).child(content)
         } else {
@@ -925,8 +922,7 @@ impl Render for ChatView {
             .items_center()
             .gap(px(12.))
             .px(px(24.))
-            .border_b_1()
-            .border_color(c(SURFACE_HIER))
+            .bg(c(ColorRole::SURFACE_CONTAINER_LOW))
             .child(if s.is_dm || s.bridge.is_some() || merged {
                 avatar(s.key.room.as_str(), &s.name, 36.)
             } else {
@@ -1047,6 +1043,7 @@ impl Render for ChatView {
             .px(px(12.))
             .rounded(px(28.))
             .bg(c(SURFACE_HI))
+            .shadow(elevation::level2())
             .child(IconButton::new("attach", sym("add_circle"), "Attach"))
             .children(target_chip)
             .child(div().flex_1().child(Input::new(&self.input).appearance(false)))

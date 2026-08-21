@@ -8,6 +8,7 @@ extern crate gpui_kit as gpui;
 mod app;
 mod bridge;
 mod chat;
+mod create;
 mod demo;
 mod login;
 mod theme;
