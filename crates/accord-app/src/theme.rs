@@ -2,11 +2,18 @@
 //! violet seed, colour *roles* for everything (never stored colours), Material Symbols icons,
 //! and a few small builders shared by the views.
 
-use gpui::{div, prelude::*, px, rgb, svg, Div, Rgba, SharedString, Svg};
+use std::time::Duration;
+
+use gpui::{
+    div, prelude::*, px, rgb, svg, Animation, AnimationElement, AnimationExt, App, Div, ElementId, Rgba, SharedString,
+    Svg, Window,
+};
+pub use gpui_kit_material::motion::MotionToken;
 pub use gpui_kit_material::prelude::ColorRole;
 use gpui_kit_material::{
     color::dynamic::{SeedScheme, Variant},
     icons::{Style as SymbolStyle, Symbol},
+    motion,
     tokens::typography::TypeRole,
 };
 
@@ -15,7 +22,50 @@ pub const SEED: u32 = 0x7B61FF;
 
 pub fn scheme(dark: bool) -> gpui_kit_material::color::Scheme {
     // TonalSpot keeps the seed's hue (Expressive rotates it away from violet).
-    SeedScheme::new(SEED).variant(Variant::TonalSpot).dark(dark).scheme()
+    // Accord is flat: no elevation shadows anywhere. Every Material shadow is painted in the
+    // SHADOW role, so a transparent role removes them from library components too.
+    SeedScheme::new(SEED)
+        .variant(Variant::TonalSpot)
+        .dark(dark)
+        .scheme()
+        .with_role(ColorRole::SHADOW, gpui_kit_material::color::Color::hexa(0x0000_0000))
+}
+
+// ---- motion ------------------------------------------------------------------------------------
+//
+// Everything that moves follows the Material 3 motion tokens (Expressive scheme): spatial
+// tokens for position, size and shape; effects tokens for opacity and colour.
+
+/// Follow `target` on a Material motion token, retargeting smoothly when it changes. `id` must be
+/// stable for the thing animating (and unique among things animating in this view).
+pub fn tween(id: impl Into<ElementId>, target: f32, token: MotionToken, window: &mut Window, cx: &mut App) -> f32 {
+    motion::token_value(id, target, token, window, cx)
+}
+
+/// Mix two colours (`t` = 0 gives `a`), for colour transitions driven by a [`tween`].
+pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0., 1.);
+    Rgba { r: lerp(a.r, b.r, t), g: lerp(a.g, b.g, t), b: lerp(a.b, b.b, t), a: lerp(a.a, b.a, t) }
+}
+
+pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Entrance: fade in on the fast-effects token while rising `dy` px into place on the
+/// default-spatial token. Plays once per `id`, so give each new piece of content a new id
+/// (e.g. include the room or space it shows).
+pub fn enter<E: IntoElement + Styled + 'static>(el: E, id: impl Into<ElementId>, dy: f32) -> AnimationElement<E> {
+    let spatial = motion::curve(MotionToken::DefaultSpatial);
+    let fade = motion::curve(MotionToken::FastEffects);
+    let total = spatial.duration().max(fade.duration()).max(Duration::from_millis(1));
+    let span = |d: Duration| (d.as_secs_f32() / total.as_secs_f32()).max(1e-3);
+    let (ts, tf) = (span(spatial.duration()), span(fade.duration()));
+    el.with_animation(id, Animation::new(total), move |el, t| {
+        let s = (spatial.ease())((t / ts).min(1.));
+        let f = (fade.ease())((t / tf).min(1.)).clamp(0., 1.);
+        el.opacity(f).relative().top(px(dy * (1. - s)))
+    })
 }
 
 // Surfaces, from the darkest (rail) to the most raised.

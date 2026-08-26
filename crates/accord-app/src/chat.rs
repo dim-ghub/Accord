@@ -20,7 +20,6 @@ use tokio::runtime::Handle;
 use crate::{bridge::on_backend, theme::*};
 use gpui_kit_material::{
     prelude::{ButtonSize, IconButton, IconButtonVariant},
-    tokens::elevation,
     tokens::typography::TypeRole,
 };
 
@@ -82,6 +81,8 @@ pub struct ChatView {
     editing: Option<(usize, EventTimelineItem)>,
     /// Delete needs a second click; holds the item key that is armed.
     armed_delete: Option<String>,
+    /// The message under the pointer (its hover bar animates in).
+    hovered: Option<String>,
     /// Reply quotes already requested from the server.
     fetched_replies: std::collections::HashSet<String>,
     error: Option<String>,
@@ -211,6 +212,7 @@ impl ChatView {
             reply_to: None,
             editing: None,
             armed_delete: None,
+            hovered: None,
             fetched_replies: Default::default(),
             error: None,
             _subs: vec![sub],
@@ -703,7 +705,7 @@ impl ChatView {
         Some(row.into_any_element())
     }
 
-    fn render_item(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_item(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(ix).cloned() else { return div().into_any_element() };
         let (src, item) = match row {
             Row::Date(d) => return divider(d, false).into_any_element(),
@@ -735,20 +737,46 @@ impl ChatView {
         let body = self.render_body(body, &room, ev.is_local_echo(), cx);
         let reactions = self.render_reactions(src, ix, ev, cx);
 
-        // Quick reactions, shown on hover.
+        // Quick reactions, shown on hover: fades in (fast effects) and rises 4 px (fast spatial).
+        let key = item_key(ev);
+        let shown = self.hovered.as_ref() == Some(&key) || self.armed_delete.as_ref() == Some(&key);
+        let fade = tween(
+            SharedString::from(format!("bar-fade-{key}")),
+            if shown { 1. } else { 0. },
+            MotionToken::FastEffects,
+            window,
+            cx,
+        )
+        .clamp(0., 1.);
+        let rise = tween(
+            SharedString::from(format!("bar-rise-{key}")),
+            if shown { 0. } else { 6. },
+            MotionToken::FastSpatial,
+            window,
+            cx,
+        );
+        let hovered_row = self.hovered.as_ref() == Some(&key);
+        let highlight = tween(
+            SharedString::from(format!("row-hl-{key}")),
+            if hovered_row { 1. } else { 0. },
+            MotionToken::DefaultEffects,
+            window,
+            cx,
+        )
+        .clamp(0., 1.);
         let group = SharedString::from(format!("msg-{ix}"));
         let mut bar = div()
             .absolute()
-            .top(px(-14.))
+            .top(px(-14. + rise))
             .right(px(24.))
             .flex()
             .gap(px(2.))
             .p(px(4.))
             .rounded_full()
             .bg(c(SURFACE_HI))
-            .shadow(elevation::level2())
-            .opacity(0.)
-            .group_hover(group.clone(), |s| s.opacity(1.));
+            .border_1()
+            .border_color(c(OUTLINE))
+            .opacity(fade);
         for r in QUICK_REACTIONS {
             let evc = ev.clone();
             bar = bar.child(
@@ -801,16 +829,25 @@ impl ChatView {
             }
         }
         let content = div().flex().flex_col().min_w(px(0.)).flex_1().children(quote).child(body).children(reactions);
+        let hover_key = key.clone();
         let row = div()
             .id(group.clone())
             .group(group)
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.hovered = Some(hover_key.clone());
+                } else if this.hovered.as_ref() == Some(&hover_key) {
+                    this.hovered = None;
+                }
+                cx.notify();
+            }))
             .relative()
             .flex()
             .gap(px(14.))
             .mx(px(8.))
             .px(px(16.))
             .rounded(px(16.))
-            .hover(|s| s.bg(c(ColorRole::SURFACE_CONTAINER_LOW)));
+            .bg(mix(c(ColorRole::SURFACE_CONTAINER_LOW).opacity(0.), c(ColorRole::SURFACE_CONTAINER_LOW), highlight));
         let row = if grouped {
             row.py(px(2.)).child(div().w(px(40.)).flex_none()).child(content)
         } else {
@@ -850,7 +887,7 @@ impl ChatView {
                     .child(content),
             )
         };
-        row.child(bar).into_any_element()
+        row.when(fade > 0.01, |d| d.child(bar)).into_any_element()
     }
 }
 
@@ -922,6 +959,7 @@ impl Render for ChatView {
             .items_center()
             .gap(px(12.))
             .px(px(24.))
+            .rounded_t(px(28.))
             .bg(c(ColorRole::SURFACE_CONTAINER_LOW))
             .child(if s.is_dm || s.bridge.is_some() || merged {
                 avatar(s.key.room.as_str(), &s.name, 36.)
@@ -1005,8 +1043,12 @@ impl Render for ChatView {
             }
             _ => None,
         };
+        let banner_id = SharedString::from(format!(
+            "banner-{}",
+            self.editing.as_ref().or(self.reply_to.as_ref()).map(|(_, i)| item_key(i)).unwrap_or_default()
+        ));
         let banner = mode.map(|(ic, text)| {
-            div()
+            let banner = div()
                 .mx(px(16.))
                 .px(px(16.))
                 .py(px(8.))
@@ -1031,7 +1073,8 @@ impl Render for ChatView {
                         .hover(|s| s.bg(c(SELECTED)))
                         .on_click(cx.listener(|this, _, window, cx| this.cancel_compose_mode(window, cx)))
                         .child(icon("close", 14., ON_VAR)),
-                )
+                );
+            enter(banner, banner_id.clone(), 8.)
         });
         let composer = div()
             .mx(px(16.))
@@ -1043,7 +1086,6 @@ impl Render for ChatView {
             .px(px(12.))
             .rounded(px(28.))
             .bg(c(SURFACE_HI))
-            .shadow(elevation::level2())
             .child(IconButton::new("attach", sym("add_circle"), "Attach"))
             .children(target_chip)
             .child(div().flex_1().child(Input::new(&self.input).appearance(false)))
@@ -1053,6 +1095,6 @@ impl Render for ChatView {
                     .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
             );
 
-        div().size_full().flex().flex_col().bg(c(BG)).child(header).child(body).children(banner).child(composer)
+        div().size_full().flex().flex_col().child(header).child(body).children(banner).child(composer)
     }
 }

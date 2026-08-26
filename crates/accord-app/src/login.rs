@@ -47,6 +47,8 @@ pub struct LoginView {
     user: Entity<InputState>,
     pass: Entity<InputState>,
     tx: mpsc::UnboundedSender<Msg>,
+    /// False while the dialog plays its close motion.
+    open: bool,
 }
 
 impl EventEmitter<LoginEvent> for LoginView {}
@@ -100,6 +102,7 @@ impl LoginView {
             user: cx.new(|cx| InputState::new(window, cx)),
             pass: cx.new(|cx| InputState::new(window, cx).masked(true)),
             tx,
+            open: true,
         };
         if let Some(id) = reauth {
             this.begin(None, Some(id));
@@ -284,6 +287,14 @@ fn primary_button(id: &'static str, label: &str) -> MaterialButton {
     MaterialButton::new(id).variant(ButtonVariant::Filled).child(SharedString::from(label.to_owned()))
 }
 
+impl LoginView {
+    /// Play the close motion (the owner drops the view afterwards).
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.open = false;
+        cx.notify();
+    }
+}
+
 impl Render for LoginView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = if self.reauth.is_some() { "Sign in again" } else { "Add an account" };
@@ -385,7 +396,7 @@ impl Render for LoginView {
             .width(520.)
             .headline(title)
             .content(body)
-            .modal(true)
+            .modal(self.open)
             .on_dismiss({
                 let this = cx.entity().downgrade();
                 move |_, cx| {

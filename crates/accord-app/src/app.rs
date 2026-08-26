@@ -17,14 +17,12 @@ use tokio::runtime::Handle;
 use gpui_kit_material::{
     prelude::{
         Avatar, ButtonVariant, ExtendedFab, IconButton, ListDensity, ListItem, ListLeading, LoadingIndicator,
-        MaterialButton, MaterialDialog, MaterialDivider, Snackbar, SnackbarPosition,
+        MaterialButton, MaterialContextMenu, MaterialDialog, MaterialMenu, MaterialMenuItem, Snackbar,
+        SnackbarPosition,
     },
     shapes::{MaterialShape, ShapeKind},
+    tokens::shape::{list_corners, OuterCorners},
     tokens::typography::TypeRole,
-    tokens::{
-        elevation,
-        shape::{list_corners, OuterCorners},
-    },
 };
 
 use crate::{
@@ -72,9 +70,16 @@ pub struct AppView {
     totals: UnreadTotals,
     chat: Option<Entity<ChatView>>,
     switcher_open: bool,
+    /// The rail item under the pointer (drives its hover pill and shape).
+    rail_hover: Option<SharedString>,
+    /// Bumped on every rail selection, so the panel's content plays its entrance.
+    nav_gen: u64,
     login: Option<(Entity<LoginView>, Subscription)>,
     create: Option<(Entity<CreateView>, Subscription)>,
     verify: Option<VerifyPrompt>,
+    verify_open: bool,
+    /// Dialogs playing their close motion; dropped once it has finished.
+    closing: Vec<gpui::AnyView>,
     verify_tx: mpsc::UnboundedSender<VerifyMsg>,
     seen_flows: HashSet<String>,
     toast: Option<String>,
@@ -143,11 +148,13 @@ impl AppView {
                         match m {
                             VerifyMsg::Stage(label, stage) => {
                                 t.verify = Some(VerifyPrompt { label, stage, answer: None });
+                                t.verify_open = true;
                             }
                             VerifyMsg::Ask(emojis, tx) => {
                                 let label = t.verify.as_ref().map(|v| v.label.clone()).unwrap_or_default();
                                 t.verify =
                                     Some(VerifyPrompt { label, stage: VerifyStage::Compare(emojis), answer: Some(tx) });
+                                t.verify_open = true;
                             }
                         }
                         cx.notify();
@@ -173,9 +180,13 @@ impl AppView {
             totals: UnreadTotals::default(),
             chat: None,
             switcher_open: false,
+            rail_hover: None,
+            nav_gen: 0,
             login: None,
             create: None,
             verify: None,
+            verify_open: false,
+            closing: Vec::new(),
             verify_tx,
             seen_flows: HashSet::new(),
             toast: None,
@@ -194,6 +205,9 @@ impl AppView {
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.accounts = self.mgr.summaries();
+        if self.demo && self.accounts.is_empty() {
+            self.accounts = crate::demo::ACCOUNTS.get().cloned().unwrap_or_default();
+        }
         let inbox = self.mgr.inbox();
         // Beeper bridges stay pinned whatever the rail filter says.
         let beeper: Vec<AccountId> =
@@ -246,6 +260,9 @@ impl AppView {
     }
 
     fn select_server(&mut self, server: Server, cx: &mut Context<Self>) {
+        if self.server != server {
+            self.nav_gen += 1;
+        }
         self.server = server;
         self.switcher_open = false;
         self.refresh(cx);
@@ -269,9 +286,9 @@ impl AppView {
         let view = cx.new(|cx| LoginView::new(mgr, rt, reauth, window, cx));
         let sub = cx.subscribe(&view, |this, _, ev: &LoginEvent, cx| {
             match ev {
-                LoginEvent::Close => this.login = None,
+                LoginEvent::Close => this.close_login(cx),
                 LoginEvent::SignedIn(id) => {
-                    this.login = None;
+                    this.close_login(cx);
                     let id = *id;
                     this.toast = Some("Signed in. Verify this device to read encrypted history.".into());
                     this.start_verification(id, None);
@@ -281,6 +298,27 @@ impl AppView {
         });
         self.login = Some((view, sub));
         cx.notify();
+    }
+
+    fn close_login(&mut self, cx: &mut Context<Self>) {
+        if let Some((v, _)) = self.login.take() {
+            v.update(cx, |v, cx| v.close(cx));
+            self.retire(v.into(), cx);
+        }
+    }
+
+    /// Keep a closed dialog drawn while its close motion plays, then drop it.
+    fn retire(&mut self, view: gpui::AnyView, cx: &mut Context<Self>) {
+        let id = view.entity_id();
+        self.closing.push(view);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(700)).await;
+            let _ = this.update(cx, |t, cx| {
+                t.closing.retain(|v| v.entity_id() != id);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The rail's "+": create a room or space (inside the space being viewed, if any), or join one.
@@ -293,7 +331,10 @@ impl AppView {
         let (mgr, rt, preferred) = (self.mgr.clone(), self.rt.clone(), self.rail_filter);
         let view = cx.new(|cx| CreateView::new(mgr, rt, preferred, parent, window, cx));
         let sub = cx.subscribe(&view, |this, _, ev: &CreateEvent, cx| {
-            this.create = None;
+            if let Some((v, _)) = this.create.take() {
+                v.update(cx, |v, cx| v.close(cx));
+                this.retire(v.into(), cx);
+            }
             if let CreateEvent::Done { key, space } = ev {
                 if *space {
                     this.server = Server::Space(key.clone());
@@ -405,25 +446,58 @@ impl AppView {
 
     // ---- rendering ---------------------------------------------------------------------------
 
-    /// A server-rail icon. Selected items with a themed colour take an M3 Expressive cookie
-    /// shape; brand-coloured ones (networks) become a raised squircle.
+    /// A server-rail icon. Themed items are M3 Expressive shapes that morph circle → rounded
+    /// square (hover) → cookie (selected); brand-coloured ones (networks) are squircles whose
+    /// corners and colour ease the same way. The selection pill on the left grows on hover and
+    /// on selection. All of it runs on the Material motion tokens.
     #[allow(clippy::too_many_arguments)]
     fn rail_button(
         &self,
         id: SharedString,
         label: SharedString,
-        colors: (gpui::Rgba, gpui::Rgba),
-        shape_role: Option<ColorRole>,
+        colors: ((gpui::Rgba, gpui::Rgba), (gpui::Rgba, gpui::Rgba)),
+        shape_roles: Option<(ColorRole, ColorRole)>,
         selected: bool,
         owner: Option<u32>,
         badge: Option<(String, bool)>,
         content: AnyElement,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let shape_id = SharedString::from(format!("{id}-shape"));
+        let hovered = self.rail_hover.as_ref() == Some(&id);
+        let active = if selected {
+            1.
+        } else if hovered {
+            0.5
+        } else {
+            0.
+        };
+        let shape = tween(SharedString::from(format!("{id}-act")), active, MotionToken::FastSpatial, window, cx);
+        let pill_h = tween(
+            SharedString::from(format!("{id}-pill")),
+            if selected {
+                40.
+            } else if hovered {
+                20.
+            } else {
+                0.
+            },
+            MotionToken::DefaultSpatial,
+            window,
+            cx,
+        );
+        let fill = tween(
+            SharedString::from(format!("{id}-fill")),
+            if selected { 1. } else { 0. },
+            MotionToken::DefaultEffects,
+            window,
+            cx,
+        );
+        let colors = (mix(colors.0 .0, colors.1 .0, fill), mix(colors.0 .1, colors.1 .1, fill));
+        let hover_id = id.clone();
         let button = div()
-            .id(id)
+            .id(id.clone())
             .relative()
             .size_full()
             .text_color(colors.1)
@@ -433,28 +507,62 @@ impl AppView {
             .items_center()
             .justify_center()
             .cursor_pointer()
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                let now = if *hovered { Some(hover_id.clone()) } else { None };
+                if *hovered || this.rail_hover.as_ref() == Some(&hover_id) {
+                    this.rail_hover = now;
+                    cx.notify();
+                }
+            }))
             .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
-        let button =
-            match (selected, shape_role) {
-                (true, Some(role)) => button
-                    .child(div().absolute().inset_0().child(
-                        MaterialShape::new(shape_id, ShapeKind::Cookie9Sided).color(role).size(48.).label(label),
-                    ))
-                    .child(div().relative().child(content)),
-                _ => button
-                    .rounded(px(if selected { 18. } else { 24. }))
-                    .bg(colors.0)
-                    .shadow(if selected { elevation::level2() } else { elevation::level1() })
-                    .hover(|s| s.rounded(px(18.)).shadow(elevation::level2()))
-                    .child(content),
-            };
+        let button = match shape_roles {
+            Some((rest_role, selected_role)) => {
+                let kind = if selected {
+                    ShapeKind::Cookie9Sided
+                } else if hovered {
+                    ShapeKind::Square
+                } else {
+                    ShapeKind::Circle
+                };
+                let spin = tween(
+                    SharedString::from(format!("{id}-spin")),
+                    if selected { 40. } else { 0. },
+                    MotionToken::SlowSpatial,
+                    window,
+                    cx,
+                );
+                button
+                    .child(
+                        div().absolute().inset_0().child(
+                            MaterialShape::new(SharedString::from(format!("{id}-shape")), kind)
+                                .animated(true)
+                                .motion(MotionToken::FastSpatial)
+                                .color(if selected { selected_role } else { rest_role })
+                                .rotation(spin)
+                                .size(48.)
+                                .label(label),
+                        ),
+                    )
+                    .child(div().relative().child(content))
+            }
+            None => button.rounded(px(lerp(24., 14., shape))).bg(colors.0).child(content),
+        };
         div()
             .relative()
             .flex_none()
             .size(px(48.))
             .child(button)
-            .when(selected, |d| {
-                d.child(div().absolute().left(px(-14.)).top(px(8.)).w(px(4.)).h(px(32.)).rounded_r(px(4.)).bg(c(ON)))
+            .when(pill_h > 0.5, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(-14.))
+                        .top(px(24. - pill_h / 2.))
+                        .w(px(4.))
+                        .h(px(pill_h))
+                        .rounded_r(px(4.))
+                        .bg(c(ON)),
+                )
             })
             .when_some(owner, |d, col| {
                 d.child(
@@ -474,7 +582,7 @@ impl AppView {
             })
     }
 
-    fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_rail(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let account_color =
             |id: AccountId| self.accounts.iter().find(|a| a.meta.id == id).map(|a| a.meta.color & 0xFFFFFF);
         let home_unread: u64 = self
@@ -501,18 +609,15 @@ impl AppView {
                 self.rail_button(
                     "rail-home".into(),
                     "Home".into(),
-                    if self.server == Server::Home {
-                        (c(PRIMARY), c(ON_PRIMARY_CONT))
-                    } else {
-                        (c(SURFACE_HIER), c(ON))
-                    },
-                    Some(PRIMARY_CONT),
+                    ((c(SURFACE_HIER), c(ON)), (c(PRIMARY_CONT), c(ON_PRIMARY_CONT))),
+                    Some((SURFACE_HIER, PRIMARY_CONT)),
                     self.server == Server::Home,
                     None,
                     (home_unread > 0).then(|| (home_unread.to_string(), false)),
                     icon("chat_bubble", 24., if self.server == Server::Home { ON_PRIMARY_CONT } else { ON })
                         .into_any_element(),
                     |this, _, cx| this.select_server(Server::Home, cx),
+                    window,
                     cx,
                 ),
             )
@@ -530,8 +635,8 @@ impl AppView {
             let mut tray = div().flex_none().flex().flex_col().items_center().gap(px(10.));
             for n in &self.bridges {
                 let selected = self.server == Server::Bridge(n.protocol.clone());
-                let (bg, fg) = if selected { network_accent(&n.protocol) } else { network_colors(&n.protocol) };
-                let colors = (hex(bg), hex(fg));
+                let (rest, sel) = (network_colors(&n.protocol), network_accent(&n.protocol));
+                let colors = ((hex(rest.0), hex(rest.1)), (hex(sel.0), hex(sel.1)));
                 let proto = n.protocol.clone();
                 tray = tray.child(self.rail_button(
                     format!("rail-bridge-{}", n.protocol).into(),
@@ -543,6 +648,7 @@ impl AppView {
                     (n.unread_rooms > 0).then(|| (n.unread_rooms.to_string(), false)),
                     div().child(network_letter(&n.protocol, &n.name)).into_any_element(),
                     move |this, _, cx| this.select_server(Server::Bridge(proto.clone()), cx),
+                    window,
                     cx,
                 ));
             }
@@ -553,18 +659,18 @@ impl AppView {
         for s in self.spaces.iter().filter(|s| self.rail_filter.is_none_or(|f| f == s.key.account)) {
             let selected = self.server == Server::Space(s.key.clone());
             let (bg, fg) = avatar_roles(s.key.room.as_str());
-            let (bg, fg) = (c(bg), c(fg));
             let key = s.key.clone();
             rail = rail.child(self.rail_button(
                 format!("rail-space-{}", s.key).into(),
                 s.name.clone().into(),
-                if selected { (bg, c(ColorRole::ON_SECONDARY_CONTAINER)) } else { (bg, fg) },
-                Some(ColorRole::SECONDARY_CONTAINER),
+                ((c(bg), c(fg)), (c(ColorRole::SECONDARY_CONTAINER), c(ColorRole::ON_SECONDARY_CONTAINER))),
+                Some((bg, ColorRole::SECONDARY_CONTAINER)),
                 selected,
                 account_color(s.key.account),
                 None,
                 div().child(initials(&s.name)).into_any_element(),
                 move |this, _, cx| this.select_server(Server::Space(key.clone()), cx),
+                window,
                 cx,
             ));
         }
@@ -572,13 +678,14 @@ impl AppView {
         rail.child(div().flex_1()).child(self.rail_button(
             "rail-add".into(),
             "Create or join a room".into(),
-            (c(SURFACE_HI), c(PRIMARY)),
-            None,
+            ((c(SURFACE_HI), c(PRIMARY)), (c(SURFACE_HI), c(PRIMARY))),
+            Some((SURFACE_HI, SURFACE_HI)),
             false,
             None,
             None,
             icon("add", 24., PRIMARY).into_any_element(),
             |this, window, cx| this.open_create(window, cx),
+            window,
             cx,
         ))
     }
@@ -632,7 +739,82 @@ impl AppView {
         if let Some(t) = trailing {
             item = item.trailing_text(t);
         }
-        item
+        // Right-click: Material context menu (it plays its own reveal motion).
+        let menu = self.room_menu(r);
+        div()
+            .relative()
+            .child(MaterialContextMenu::new(SharedString::from(format!("room-menu-{}", r.key)), menu))
+            .child(item)
+    }
+
+    /// The room context menu's builder: read state, favourite, mute and leave.
+    fn room_menu(&self, r: &RoomSummary) -> impl Fn(&mut Window, &mut gpui::App) -> MaterialMenu + 'static {
+        use accord_core::RoomNotificationMode as Mode;
+        let (mgr, rt, key) = (self.mgr.clone(), self.rt.clone(), r.key.clone());
+        let (unread, favourite) = (r.has_unread(), r.is_favourite);
+        let muted = r.notification_mode == Some(Mode::Mute);
+        move |_, _| {
+            // Each item runs one account action on the backend.
+            let act =
+                |label: &str,
+                 ic: &str,
+                 f: fn(Arc<accord_core::Account>, RoomKey) -> futures::future::BoxFuture<'static, ()>| {
+                    let (mgr, rt, key) = (mgr.clone(), rt.clone(), key.clone());
+                    MaterialMenuItem::new(label.to_owned()).leading(icon(ic, 20., ON_VAR)).on_click(move |_, _, _| {
+                        if let Ok(a) = mgr.account(&key.account) {
+                            rt.spawn(f(a, key.clone()));
+                        }
+                    })
+                };
+            let mut menu = MaterialMenu::new(SharedString::from(format!("room-menu-items-{key}"))).width(240.);
+            menu = menu.item(if unread {
+                act("Mark as read", "mark_chat_read", |a, k| {
+                    Box::pin(async move {
+                        let _ = a.mark_room_read(&k.room).await;
+                    })
+                })
+            } else {
+                act("Mark as unread", "mark_chat_unread", |a, k| {
+                    Box::pin(async move {
+                        let _ = a.set_marked_unread(&k.room, true).await;
+                    })
+                })
+            });
+            menu = menu.item(if favourite {
+                act("Remove from favourites", "star", |a, k| {
+                    Box::pin(async move {
+                        let _ = a.set_favourite(&k.room, false).await;
+                    })
+                })
+            } else {
+                act("Favourite", "star", |a, k| {
+                    Box::pin(async move {
+                        let _ = a.set_favourite(&k.room, true).await;
+                    })
+                })
+            });
+            menu = menu.item(
+                (if muted {
+                    act("Unmute", "notifications", |a, k| {
+                        Box::pin(async move {
+                            let _ = a.set_notification_mode(&k.room, None).await;
+                        })
+                    })
+                } else {
+                    act("Mute", "notifications_off", |a, k| {
+                        Box::pin(async move {
+                            let _ = a.set_notification_mode(&k.room, Some(Mode::Mute)).await;
+                        })
+                    })
+                })
+                .divider(true),
+            );
+            menu.item(act("Leave", "logout", |a, k| {
+                Box::pin(async move {
+                    let _ = a.leave(&k.room).await;
+                })
+            }))
+        }
     }
 
     /// A titled M3 Expressive segmented group: rows 2 px apart, outer corners rounded.
@@ -650,7 +832,6 @@ impl AppView {
     }
 
     fn render_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let _ = window;
         let (title, banner): (String, Option<(u32, u32, String)>) = match &self.server {
             Server::Home => ("Home".into(), None),
             Server::Bridge(p) => {
@@ -721,6 +902,12 @@ impl AppView {
                 .into_any_element(),
         };
 
+        // The content of the selected rail item fades and rises in whenever the selection changes.
+        let content = enter(
+            div().flex_1().min_h(px(0.)).flex().flex_col().child(header).child(list),
+            ("panel-content", self.nav_gen as usize),
+            16.,
+        );
         div()
             .w(px(300.))
             .flex_none()
@@ -730,30 +917,20 @@ impl AppView {
             .my(px(8.))
             .mr(px(8.))
             .rounded(px(28.))
-            .shadow(elevation::level1())
             .overflow_hidden()
-            .child(header)
-            .child(list)
-            .child(self.render_user_panel(cx))
+            .child(content)
+            .child(self.render_user_panel(window, cx))
     }
 
-    /// Discord-style user panel on a raised Material surface: avatar with presence, name and
-    /// status, unread on the other accounts, Do-not-disturb and the account switcher.
-    fn render_user_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let shell = || {
-            div()
-                .m(px(8.))
-                .p(px(6.))
-                .rounded(px(24.))
-                .bg(c(SURFACE_HI))
-                .shadow(elevation::level2())
-                .flex()
-                .items_center()
-                .gap(px(4.))
-        };
+    /// Discord-style user panel: avatar with presence, name and status, unread on the other
+    /// accounts, Do-not-disturb and settings. Clicking the account expands the panel upwards
+    /// into the account list (no separate menu); the height and fade run on Material tokens.
+    fn render_user_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.switcher_open && !self.accounts.is_empty();
+        let shell = || div().m(px(8.)).p(px(6.)).rounded(px(24.)).bg(c(SURFACE_HI)).flex().flex_col();
         let Some(acc) = self.panel_account().cloned() else {
             return shell()
-                .justify_center()
+                .items_center()
                 .child(
                     MaterialButton::new("user-panel-add")
                         .variant(ButtonVariant::Tonal)
@@ -791,58 +968,74 @@ impl AppView {
         let name = acc.display_name.clone().unwrap_or_else(|| acc.meta.label.clone());
         let dnd = self.mgr.notifications().do_not_disturb();
         let syncing = matches!(acc.state, AccountState::Syncing);
-        let open = self.switcher_open;
 
-        shell()
+        let (drawer, drawer_h) = self.render_account_drawer(cx);
+        let t = tween("user-panel-open", if open { 1. } else { 0. }, MotionToken::DefaultSpatial, window, cx).max(0.);
+        let fade =
+            tween("user-panel-fade", if open { 1. } else { 0. }, MotionToken::FastEffects, window, cx).clamp(0., 1.);
+        let chevron = tween("user-panel-chevron", if open { 180. } else { 0. }, MotionToken::FastSpatial, window, cx);
+
+        let identity = div()
+            .id("user-panel")
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .p(px(4.))
+            .rounded(px(20.))
+            .cursor_pointer()
+            .hover(|s| s.bg(c(SURFACE_HIER)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.switcher_open = !this.switcher_open;
+                cx.notify();
+            }))
             .child(
                 div()
-                    .id("user-panel")
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .p(px(4.))
-                    .rounded(px(20.))
-                    .cursor_pointer()
-                    .when(open, |d| d.bg(c(SURFACE_HIER)))
-                    .hover(|s| s.bg(c(SURFACE_HIER)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.switcher_open = !this.switcher_open;
-                        cx.notify();
-                    }))
+                    .relative()
+                    .flex_none()
+                    .child(Avatar::new("user-avatar", name.clone()).monogram(initials(&name)).size(40.))
                     .child(
                         div()
-                            .relative()
-                            .flex_none()
-                            .child(Avatar::new("user-avatar", name.clone()).monogram(initials(&name)).size(40.))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .right(px(-1.))
-                                    .bottom(px(-1.))
-                                    .size(px(14.))
-                                    .rounded_full()
-                                    .border_2()
-                                    .border_color(c(SURFACE_HI))
-                                    .bg(c(status_color)),
-                            ),
-                    )
+                            .absolute()
+                            .right(px(-1.))
+                            .bottom(px(-1.))
+                            .size(px(14.))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(c(SURFACE_HI))
+                            .bg(c(status_color)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w(px(0.))
+                    .flex_1()
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .min_w(px(0.))
-                            .flex_1()
-                            .child(typo(div().truncate(), TypeRole::TitleSmall).child(name))
-                            .child(
-                                typo(div().truncate(), TypeRole::BodySmall)
-                                    .text_color(c(if syncing { ON_VAR } else { status_color }))
-                                    .child(if syncing { acc.meta.user_id.clone() } else { status_text.to_owned() }),
-                            ),
+                            .items_center()
+                            .gap(px(2.))
+                            .child(typo(div().truncate().min_w(px(0.)), TypeRole::TitleSmall).child(name))
+                            .child(div().flex_none().child(icon("expand_less", 16., ON_VAR).with_transformation(
+                                gpui::Transformation::rotate(gpui::radians(chevron.to_radians())),
+                            ))),
                     )
-                    .children(others.into_iter().map(|(text, mention)| count_pill(text, mention))),
+                    .child(
+                        typo(div().truncate(), TypeRole::BodySmall)
+                            .text_color(c(if syncing { ON_VAR } else { status_color }))
+                            .child(if syncing { acc.meta.user_id.clone() } else { status_text.to_owned() }),
+                    ),
             )
+            .children(others.into_iter().map(|(text, mention)| count_pill(text, mention)));
+
+        let bar = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(identity)
             .child(
                 IconButton::new("dnd", sym(if dnd { "notifications_off" } else { "notifications" }), "Do not disturb")
                     .toggle(true)
@@ -858,33 +1051,39 @@ impl AppView {
                         cx.notify();
                     })),
             )
+            // Settings: not built yet.
+            .child(IconButton::new("settings", sym("settings"), "Settings"));
+
+        shell()
             .child(
-                IconButton::new(
-                    "switch-accounts",
-                    sym(if open { "expand_more" } else { "expand_less" }),
-                    "Switch accounts",
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.switcher_open = !this.switcher_open;
-                    cx.notify();
-                })),
+                div()
+                    .h(px(drawer_h * t))
+                    .overflow_hidden()
+                    .opacity(fade)
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .child(div().flex_none().h(px(drawer_h)).child(drawer)),
             )
+            .child(bar)
             .into_any_element()
     }
 
-    fn render_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut items = div().flex().flex_col().gap(px(2.)).rounded(px(20.)).overflow_hidden();
-        items = items.child(
-            ListItem::new("sw-all", "All accounts")
-                .supporting("Spaces from every account")
-                .leading(ListLeading::Radio(self.rail_filter.is_none()))
-                .container(SURFACE_HI)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.rail_filter = None;
-                    this.switcher_open = false;
-                    this.refresh(cx);
-                })),
-        );
+    /// The account list the user panel expands into, and its natural height (the panel animates
+    /// its height, so every row here has a fixed height).
+    fn render_account_drawer(&self, cx: &mut Context<Self>) -> (AnyElement, f32) {
+        const ROW: f32 = 56.;
+        const ACTION: f32 = 48.;
+        const GAP: f32 = 2.;
+        let row = |el: ListItem| div().h(px(ROW)).child(el.density(ListDensity::Compact).container(SURFACE_HIER));
+        let mut rows: Vec<gpui::Div> = vec![row(ListItem::new("sw-all", "All accounts")
+            .supporting("Spaces from every account")
+            .leading(ListLeading::Radio(self.rail_filter.is_none()))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.rail_filter = None;
+                this.switcher_open = false;
+                this.refresh(cx);
+            })))];
         for a in &self.accounts {
             let id = a.meta.id;
             let needs = matches!(a.state, AccountState::NeedsReauth { .. });
@@ -892,7 +1091,6 @@ impl AppView {
             let mut item = ListItem::new(SharedString::from(format!("sw-{id}")), a.meta.label.clone())
                 .supporting(a.meta.user_id.clone())
                 .leading(ListLeading::Radio(self.rail_filter == Some(id)))
-                .container(SURFACE_HI)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if needs {
                         this.open_login(Some(id), window, cx);
@@ -903,6 +1101,7 @@ impl AppView {
                     if let Server::Space(k) = &this.server {
                         if k.account != id {
                             this.server = Server::Home;
+                            this.nav_gen += 1;
                         }
                     }
                     this.refresh(cx);
@@ -914,58 +1113,53 @@ impl AppView {
             } else if u.rooms > 0 {
                 item = item.trailing_text(u.rooms.to_string());
             }
-            items = items.child(item);
+            rows.push(row(item));
         }
+        let n = rows.len();
+        let accounts = div().flex().flex_col().gap(px(GAP)).rounded(px(20.)).overflow_hidden().children(rows);
 
+        let action = |id: &'static str, label: &'static str, ic: &str| {
+            MaterialButton::new(id).variant(ButtonVariant::Text).icon(sym(ic)).child(label)
+        };
         let verify_target = self.panel_account().map(|a| a.meta.id);
-        let mut actions = div().flex().flex_col().gap(px(2.)).rounded(px(20.)).overflow_hidden().child(
-            ListItem::new("sw-add", "Add account")
-                .leading(ListLeading::Icon(sym("person_add")))
-                .container(SURFACE_HI)
-                .on_click(cx.listener(|this, _, window, cx| this.open_login(None, window, cx))),
-        );
-        if let Some(id) = verify_target {
-            actions = actions.child(
-                ListItem::new("sw-verify", "Verify this device")
-                    .leading(ListLeading::Icon(sym("verified_user")))
-                    .container(SURFACE_HI)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.switcher_open = false;
-                        this.start_verification(id, None);
-                        cx.notify();
-                    })),
-            );
-        }
+        let actions = div()
+            .h(px(ACTION))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(
+                action("sw-add", "Add account", "person_add")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_login(None, window, cx))),
+            )
+            .when_some(verify_target, |d, id| {
+                d.child(action("sw-verify", "Verify", "verified_user").on_click(cx.listener(move |this, _, _, cx| {
+                    this.switcher_open = false;
+                    this.start_verification(id, None);
+                    cx.notify();
+                })))
+            });
 
-        div()
-            .absolute()
-            .left(px(84.))
-            .bottom(px(90.))
-            .w(px(340.))
-            .p(px(8.))
-            .rounded(px(28.))
-            .bg(c(ColorRole::SURFACE_CONTAINER))
-            .shadow(elevation::level3())
+        let label_h = 32.;
+        let height = label_h + n as f32 * ROW + (n.saturating_sub(1)) as f32 * GAP + ACTION + 8.;
+        let el = div()
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .child(section_label("Rail shows"))
-            .child(items)
-            .when(self.accounts.iter().any(|a| a.meta.kind == AccountKind::Beeper), |d| {
-                d.child(
-                    typo(
-                        div().flex().items_center().gap(px(8.)).px(px(16.)).text_color(c(ON_VAR)),
-                        TypeRole::BodySmall,
-                    )
-                    .child("Beeper bridges stay in the rail in every view"),
+            .child(
+                typo(
+                    div().h(px(label_h)).px(px(12.)).flex().items_center().text_color(c(PRIMARY)),
+                    TypeRole::TitleSmall,
                 )
-            })
-            .child(MaterialDivider::new("sw-div"))
+                .child("Rail shows"),
+            )
+            .child(accounts)
             .child(actions)
+            .child(div().h(px(8.)))
+            .into_any_element();
+        (el, height)
     }
 
     fn render_verify(&self, v: &VerifyPrompt, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut dialog = MaterialDialog::new("verify-dialog").modal(true).icon(sym("verified_user"));
+        let mut dialog = MaterialDialog::new("verify-dialog").modal(self.verify_open).icon(sym("verified_user"));
         dialog = match &v.stage {
             VerifyStage::Waiting => dialog
                 .width(560.)
@@ -1007,7 +1201,17 @@ impl AppView {
                 dialog.width(480.).headline("Device verification").supporting_text(text.clone()).action(
                     MaterialButton::new("v-close").variant(ButtonVariant::Filled).child("Done").on_click(cx.listener(
                         |this, _, _, cx| {
-                            this.verify = None;
+                            this.verify_open = false;
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor().timer(Duration::from_millis(700)).await;
+                                let _ = this.update(cx, |t, cx| {
+                                    if !t.verify_open {
+                                        t.verify = None;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
                             cx.notify();
                         },
                     )),
@@ -1036,7 +1240,6 @@ impl AppView {
             .items_center()
             .justify_center()
             .gap(px(16.))
-            .bg(c(BG))
             .child(icon("forum", 64., OUTLINE))
             .child(typo(div(), TypeRole::HeadlineSmall).child(if no_accounts {
                 "Welcome to Accord"
@@ -1057,9 +1260,10 @@ impl AppView {
     }
 }
 
-/// The conversation pane: a floating, rounded, raised card.
+/// The conversation pane: a floating, rounded card. It paints its own background; GPUI clips
+/// children to rectangles only, so nothing inside may paint into its corners.
 fn card() -> gpui::Div {
-    div().flex_1().min_w(px(0.)).my(px(8.)).mr(px(8.)).rounded(px(28.)).overflow_hidden().shadow(elevation::level1())
+    div().flex_1().min_w(px(0.)).my(px(8.)).mr(px(8.)).rounded(px(28.)).bg(c(BG)).overflow_hidden()
 }
 
 fn inbox_accounts(inbox: &accord_core::UnifiedInbox) -> Vec<AccountId> {
@@ -1083,11 +1287,15 @@ impl Render for AppView {
         if let Some(key) = self.pending_open.take() {
             self.open_room(key, window, cx);
         }
-        let main = match &self.chat {
-            Some(chat) => card().child(chat.clone()).into_any_element(),
-            None => card().child(self.render_empty_main(cx)).into_any_element(),
+        // A newly opened conversation (or the empty state) fades and rises into the card.
+        let main = match (&self.chat, &self.room) {
+            (Some(chat), Some(key)) => card()
+                .child(enter(div().size_full().child(chat.clone()), SharedString::from(format!("chat-{key}")), 12.))
+                .into_any_element(),
+            _ => card()
+                .child(enter(div().size_full().child(self.render_empty_main(cx)), "chat-empty", 12.))
+                .into_any_element(),
         };
-        let scrim = || div().absolute().inset_0().bg(gpui::rgba(0x05060999)).flex().items_center().justify_center();
 
         div()
             .size_full()
@@ -1095,13 +1303,13 @@ impl Render for AppView {
             .flex()
             .bg(c(RAIL))
             .text_color(c(ON))
-            .child(self.render_rail(cx))
+            .child(self.render_rail(window, cx))
             .child(self.render_panel(window, cx))
             .child(main)
-            .when(self.switcher_open, |d| d.child(self.render_switcher(cx)))
-            .when_some(self.login.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(scrim().child(v)))
-            .when_some(self.create.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(scrim().child(v)))
-            .when_some(self.verify.as_ref(), |d, v| d.child(scrim().child(self.render_verify(v, cx))))
+            .when_some(self.login.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(v))
+            .when_some(self.create.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(v))
+            .when_some(self.verify.as_ref(), |d, v| d.child(self.render_verify(v, cx)))
+            .children(self.closing.iter().cloned())
             .when_some(self.toast.clone(), |d, t| {
                 let this = cx.entity().downgrade();
                 d.child(

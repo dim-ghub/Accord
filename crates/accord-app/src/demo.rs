@@ -58,8 +58,34 @@ fn room(
     }
 }
 
+/// Sample accounts for the demo (they are not signed in; only the UI sees them).
+pub static ACCOUNTS: std::sync::OnceLock<Vec<accord_core::AccountSummary>> = std::sync::OnceLock::new();
+
+fn account(
+    id: AccountId,
+    user: &str,
+    kind: accord_core::AccountKind,
+    name: &str,
+    color: u32,
+) -> accord_core::AccountSummary {
+    let mut meta = accord_store::AccountMeta::new(user, "https://example.invalid", kind);
+    meta.id = id;
+    meta.color = color;
+    accord_core::AccountSummary {
+        meta,
+        state: accord_core::AccountState::Syncing,
+        sync_mode: None,
+        display_name: Some(name.to_owned()),
+        avatar_url: None,
+    }
+}
+
 pub fn fill(mgr: &AccountManager) {
     let (b, m) = (AccountId::new(), AccountId::new());
+    let _ = ACCOUNTS.set(vec![
+        account(b, "@sam:beeper.com", accord_core::AccountKind::Beeper, "Sam", 0xFF9C8CFF),
+        account(m, "@sam:matrix.org", accord_core::AccountKind::Generic, "Sam", 0xFF5BC0EB),
+    ]);
     let inbox = mgr.inbox();
     let wa = Some(("whatsapp", "WhatsApp"));
     let tg = Some(("telegram", "Telegram"));

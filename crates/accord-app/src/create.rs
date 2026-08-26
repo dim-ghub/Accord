@@ -50,6 +50,8 @@ pub struct CreateView {
     topic: Entity<InputState>,
     address: Entity<InputState>,
     tx: mpsc::UnboundedSender<Msg>,
+    /// False while the dialog plays its close motion.
+    open: bool,
 }
 
 impl EventEmitter<CreateEvent> for CreateView {}
@@ -109,6 +111,7 @@ impl CreateView {
             topic: cx.new(|cx| InputState::new(window, cx)),
             address: cx.new(|cx| InputState::new(window, cx)),
             tx,
+            open: true,
         }
     }
 
@@ -268,6 +271,14 @@ fn field(id: &'static str, label: &str, input: &Entity<InputState>) -> impl Into
     TextField::new(id, input).outlined().label(SharedString::from(label.to_owned())).w_full()
 }
 
+impl CreateView {
+    /// Play the close motion (the owner drops the view afterwards).
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.open = false;
+        cx.notify();
+    }
+}
+
 impl Render for CreateView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut body = div().flex().flex_col().gap(px(16.)).w_full().px(px(24.));
@@ -353,12 +364,14 @@ impl Render for CreateView {
         }
 
         let mut dialog =
-            MaterialDialog::new("create-dialog").width(520.).headline(title).content(body).modal(true).on_dismiss({
-                let this = cx.entity().downgrade();
-                move |_, cx| {
-                    let _ = this.update(cx, |_, cx| cx.emit(CreateEvent::Close));
-                }
-            });
+            MaterialDialog::new("create-dialog").width(520.).headline(title).content(body).modal(self.open).on_dismiss(
+                {
+                    let this = cx.entity().downgrade();
+                    move |_, cx| {
+                        let _ = this.update(cx, |_, cx| cx.emit(CreateEvent::Close));
+                    }
+                },
+            );
         dialog = if self.mode == Mode::Menu {
             dialog.action(
                 MaterialButton::new("create-cancel")
