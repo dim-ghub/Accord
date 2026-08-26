@@ -842,9 +842,9 @@ impl ChatView {
                 cx.notify();
             }))
             .relative()
+            .w_full()
             .flex()
             .gap(px(14.))
-            .mx(px(8.))
             .px(px(16.))
             .rounded(px(16.))
             .bg(mix(c(ColorRole::SURFACE_CONTAINER_LOW).opacity(0.), c(ColorRole::SURFACE_CONTAINER_LOW), highlight));
@@ -887,7 +887,9 @@ impl ChatView {
                     .child(content),
             )
         };
-        row.when(fade > 0.01, |d| d.child(bar)).into_any_element()
+        // Full-width row inside an 8 px gutter, so the toolbar always sits at the right edge,
+        // however short the message is.
+        div().w_full().px(px(8.)).child(row.when(fade > 0.01, |d| d.child(bar))).into_any_element()
     }
 }
 

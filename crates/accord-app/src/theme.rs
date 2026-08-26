@@ -22,13 +22,7 @@ pub const SEED: u32 = 0x7B61FF;
 
 pub fn scheme(dark: bool) -> gpui_kit_material::color::Scheme {
     // TonalSpot keeps the seed's hue (Expressive rotates it away from violet).
-    // Accord is flat: no elevation shadows anywhere. Every Material shadow is painted in the
-    // SHADOW role, so a transparent role removes them from library components too.
-    SeedScheme::new(SEED)
-        .variant(Variant::TonalSpot)
-        .dark(dark)
-        .scheme()
-        .with_role(ColorRole::SHADOW, gpui_kit_material::color::Color::hexa(0x0000_0000))
+    SeedScheme::new(SEED).variant(Variant::TonalSpot).dark(dark).scheme()
 }
 
 // ---- motion ------------------------------------------------------------------------------------
