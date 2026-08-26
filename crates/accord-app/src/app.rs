@@ -16,9 +16,9 @@ use tokio::runtime::Handle;
 
 use gpui_kit_material::{
     prelude::{
-        Avatar, ButtonGroup, ButtonVariant, ExtendedFab, IconButton, ListDensity, ListItem, ListLeading,
-        LoadingIndicator, MaterialButton, MaterialContextMenu, MaterialDialog, MaterialMenu, MaterialMenuItem,
-        Snackbar, SnackbarPosition,
+        Avatar, ButtonVariant, ConnectedButtonGroup, ExtendedFab, GroupSelection, IconButton, ListDensity, ListItem,
+        ListLeading, LoadingIndicator, MaterialButton, MaterialContextMenu, MaterialDialog, MaterialMenu,
+        MaterialMenuItem, Snackbar, SnackbarPosition,
     },
     shapes::{MaterialShape, ShapeKind},
     tokens::shape::{list_corners, OuterCorners},
@@ -1122,24 +1122,33 @@ impl AppView {
                 .child(item.density(ListDensity::Compact).segment(list_corners(i, n)).container(SURFACE_HIER))
         }));
 
-        // M3 button group: tonal buttons sharing the width.
-        let action = |id: &'static str, label: &'static str, ic: &str| {
-            MaterialButton::new(id).variant(ButtonVariant::Tonal).icon(sym(ic)).child(label)
-        };
+        // M3 Expressive connected button group (plain actions), filling the drawer's width.
         let verify_target = self.panel_account().map(|a| a.meta.id);
-        let mut group = ButtonGroup::new("account-actions", "Account actions").equal_widths(true).item(
-            action("sw-add", "Add account", "person_add")
-                .on_click(cx.listener(|this, _, window, cx| this.open_login(None, window, cx))),
-        );
-        if let Some(id) = verify_target {
-            group = group.item(action("sw-verify", "Verify", "verified_user").on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.switcher_open = false;
-                    this.start_verification(id, None);
-                    cx.notify();
-                },
-            )));
+        let mut options = vec![("add", "Add account")];
+        if verify_target.is_some() {
+            options.push(("verify", "Verify"));
         }
+        let this = cx.entity().downgrade();
+        let group = ConnectedButtonGroup::new("account-actions", "Account actions")
+            .selection(GroupSelection::None)
+            .options(options)
+            .icon("add", sym("person_add"))
+            .icon("verify", sym("verified_user"))
+            .full_width()
+            .on_activate(move |value, window, cx| {
+                let value = value.clone();
+                let _ = this.update(cx, |this, cx| match value.as_ref() {
+                    "add" => this.open_login(None, window, cx),
+                    "verify" => {
+                        if let Some(id) = verify_target {
+                            this.switcher_open = false;
+                            this.start_verification(id, None);
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                });
+            });
         let actions = div().h(px(ACTION)).w_full().flex().items_center().child(div().w_full().child(group));
 
         const TOP: f32 = 2.;
