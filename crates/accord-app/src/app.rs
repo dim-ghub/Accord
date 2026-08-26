@@ -16,9 +16,9 @@ use tokio::runtime::Handle;
 
 use gpui_kit_material::{
     prelude::{
-        Avatar, ButtonVariant, ExtendedFab, IconButton, ListDensity, ListItem, ListLeading, LoadingIndicator,
-        MaterialButton, MaterialContextMenu, MaterialDialog, MaterialMenu, MaterialMenuItem, Snackbar,
-        SnackbarPosition,
+        Avatar, ButtonGroup, ButtonVariant, ExtendedFab, IconButton, ListDensity, ListItem, ListLeading,
+        LoadingIndicator, MaterialButton, MaterialContextMenu, MaterialDialog, MaterialMenu, MaterialMenuItem,
+        Snackbar, SnackbarPosition,
     },
     shapes::{MaterialShape, ShapeKind},
     tokens::shape::{list_corners, OuterCorners},
@@ -1075,15 +1075,14 @@ impl AppView {
         const ROW: f32 = 56.;
         const ACTION: f32 = 48.;
         const GAP: f32 = 2.;
-        let row = |el: ListItem| div().h(px(ROW)).child(el.density(ListDensity::Compact).container(SURFACE_HIER));
-        let mut rows: Vec<gpui::Div> = vec![row(ListItem::new("sw-all", "All accounts")
+        let mut rows: Vec<ListItem> = vec![ListItem::new("sw-all", "All accounts")
             .supporting("Spaces from every account")
             .leading(ListLeading::Radio(self.rail_filter.is_none()))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.rail_filter = None;
                 this.switcher_open = false;
                 this.refresh(cx);
-            })))];
+            }))];
         for a in &self.accounts {
             let id = a.meta.id;
             let needs = matches!(a.state, AccountState::NeedsReauth { .. });
@@ -1113,47 +1112,47 @@ impl AppView {
             } else if u.rooms > 0 {
                 item = item.trailing_text(u.rooms.to_string());
             }
-            rows.push(row(item));
+            rows.push(item);
         }
+        // M3 Expressive segmented list: large outer corners, small inner ones where rows meet.
         let n = rows.len();
-        let accounts = div().flex().flex_col().gap(px(GAP)).rounded(px(20.)).overflow_hidden().children(rows);
+        let accounts = div().flex().flex_col().gap(px(GAP)).children(rows.into_iter().enumerate().map(|(i, item)| {
+            div()
+                .h(px(ROW))
+                .child(item.density(ListDensity::Compact).segment(list_corners(i, n)).container(SURFACE_HIER))
+        }));
 
+        // M3 button group: tonal buttons sharing the width.
         let action = |id: &'static str, label: &'static str, ic: &str| {
-            MaterialButton::new(id).variant(ButtonVariant::Text).icon(sym(ic)).child(label)
+            MaterialButton::new(id).variant(ButtonVariant::Tonal).icon(sym(ic)).child(label)
         };
         let verify_target = self.panel_account().map(|a| a.meta.id);
-        let actions = div()
-            .h(px(ACTION))
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .child(
-                action("sw-add", "Add account", "person_add")
-                    .on_click(cx.listener(|this, _, window, cx| this.open_login(None, window, cx))),
-            )
-            .when_some(verify_target, |d, id| {
-                d.child(action("sw-verify", "Verify", "verified_user").on_click(cx.listener(move |this, _, _, cx| {
+        let mut group = ButtonGroup::new("account-actions", "Account actions").equal_widths(true).item(
+            action("sw-add", "Add account", "person_add")
+                .on_click(cx.listener(|this, _, window, cx| this.open_login(None, window, cx))),
+        );
+        if let Some(id) = verify_target {
+            group = group.item(action("sw-verify", "Verify", "verified_user").on_click(cx.listener(
+                move |this, _, _, cx| {
                     this.switcher_open = false;
                     this.start_verification(id, None);
                     cx.notify();
-                })))
-            });
+                },
+            )));
+        }
+        let actions = div().h(px(ACTION)).w_full().flex().items_center().child(div().w_full().child(group));
 
-        let label_h = 32.;
-        let height = label_h + n as f32 * ROW + (n.saturating_sub(1)) as f32 * GAP + ACTION + 8.;
+        const TOP: f32 = 2.;
+        const BOTTOM: f32 = 8.;
+        let height = TOP + n as f32 * ROW + (n.saturating_sub(1)) as f32 * GAP + 8. + ACTION + BOTTOM;
         let el = div()
             .flex()
             .flex_col()
-            .child(
-                typo(
-                    div().h(px(label_h)).px(px(12.)).flex().items_center().text_color(c(PRIMARY)),
-                    TypeRole::TitleSmall,
-                )
-                .child("Rail shows"),
-            )
+            .child(div().h(px(TOP)))
             .child(accounts)
-            .child(actions)
             .child(div().h(px(8.)))
+            .child(actions)
+            .child(div().h(px(BOTTOM)))
             .into_any_element();
         (el, height)
     }
