@@ -107,6 +107,7 @@ dependencies = [
  "eyeball",
  "eyeball-im",
  "futures",
+ "gpui-base",
  "gpui-kit",
  "gpui-kit-material",
  "gpui-pre-platform",

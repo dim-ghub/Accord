@@ -724,16 +724,17 @@ impl ChatView {
             .map(|d| d.with_timezone(&chrono::Local).format("%H:%M").to_string())
             .unwrap_or_default();
 
-        // Group consecutive messages from the same sender (and network) within 5 minutes.
-        let grouped = ix > 0
-            && matches!(self.rows.get(ix - 1), Some(Row::Event { src: psrc, item: p })
-                if *psrc == src && p.as_event().is_some_and(|p| p.sender().as_str() == sender
-                    && ts.saturating_sub(u64::from(p.timestamp().0)) < 5 * 60_000));
+        // Consecutive messages from the same sender (and network) within 5 minutes form a group:
+        // one name and avatar, bubbles joined by tighter corners.
+        let grouped = self.grouped_with_prev(ix);
+        let grouped_next = self.grouped_with_prev(ix + 1);
+        let own = ev.is_own();
         let name_color = sender_color(&sender);
         let room = self.sources[src].key.clone();
         let network = self.sources[src].network.clone().filter(|_| self.sources.len() > 1);
         let quote = self.render_reply_quote(src, ev);
         let deleted = matches!(body, Body::Deleted);
+        let media = matches!(body, Body::Image { .. } | Body::File { .. });
         let body = self.render_body(body, &room, ev.is_local_echo(), cx);
         let reactions = self.render_reactions(src, ix, ev, cx);
 
@@ -828,7 +829,81 @@ impl ChatView {
                 );
             }
         }
-        let content = div().flex().flex_col().min_w(px(0.)).flex_1().children(quote).child(body).children(reactions);
+        // The bubble: own messages on the right in the primary container, others on the left on a
+        // raised surface. Large corners, except small ones on the sender's side where the bubble
+        // joins the previous or next one in its group.
+        const BIG: f32 = 20.;
+        const SMALL: f32 = 6.;
+        let (top_join, bottom_join) = (if grouped { SMALL } else { BIG }, if grouped_next { SMALL } else { BIG });
+        let (tl, tr, bl, br) = if own { (BIG, top_join, BIG, bottom_join) } else { (top_join, BIG, bottom_join, BIG) };
+        let time_el = (!grouped_next).then(|| {
+            div()
+                .flex()
+                .justify_end()
+                .text_size(px(11.))
+                .text_color(c(if own { ON_PRIMARY_CONT } else { ON_VAR }))
+                .opacity(0.8)
+                .child(time.clone())
+        });
+        let bubble = div()
+            .max_w(gpui::relative(0.72))
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .rounded_tl(px(tl))
+            .rounded_tr(px(tr))
+            .rounded_bl(px(bl))
+            .rounded_br(px(br))
+            .map(|d| match (media, deleted) {
+                (true, _) => d,
+                (_, true) => d.px(px(14.)).py(px(8.)).border_1().border_color(c(OUTLINE)),
+                _ => d.px(px(14.)).py(px(8.)).bg(c(if own { PRIMARY_CONT } else { SURFACE_HI })),
+            })
+            .children(quote)
+            .child(body)
+            .children(time_el);
+        let column = div()
+            .flex()
+            .flex_col()
+            .min_w(px(0.))
+            .flex_1()
+            .when(own, |d| d.items_end())
+            .when(!own, |d| d.items_start())
+            .when(!grouped, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .pb(px(4.))
+                        .px(px(4.))
+                        .when(!own, |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(name_color)
+                                    .child(name.clone()),
+                            )
+                        })
+                        .when_some(network, |d, n| {
+                            d.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .px(px(7.))
+                                    .py(px(1.))
+                                    .rounded_full()
+                                    .bg(c(SURFACE_HIER))
+                                    .text_color(c(ON_VAR))
+                                    .child(n),
+                            )
+                        }),
+                )
+            })
+            .child(bubble)
+            .children(reactions);
         let hover_key = key.clone();
         let row = div()
             .id(group.clone())
@@ -844,52 +919,40 @@ impl ChatView {
             .relative()
             .w_full()
             .flex()
-            .gap(px(14.))
-            .px(px(16.))
+            .items_end()
+            .gap(px(8.))
+            .px(px(12.))
+            .pt(px(if grouped { 2. } else { 12. }))
+            .pb(px(if grouped_next { 0. } else { 2. }))
             .rounded(px(16.))
             .bg(mix(c(ColorRole::SURFACE_CONTAINER_LOW).opacity(0.), c(ColorRole::SURFACE_CONTAINER_LOW), highlight));
-        let row = if grouped {
-            row.py(px(2.)).child(div().w(px(40.)).flex_none()).child(content)
+        // Others' avatar sits beside the last bubble of their group.
+        let row = if own {
+            row.child(column)
+        } else if grouped_next {
+            row.child(div().w(px(32.)).flex_none()).child(column)
         } else {
-            row.pt(px(12.)).pb(px(2.)).child(avatar(&sender, &name, 40.)).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_w(px(0.))
-                    .flex_1()
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .items_end()
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(name_color)
-                                    .child(name),
-                            )
-                            .when_some(network, |d, n| {
-                                d.child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .px(px(7.))
-                                        .py(px(1.))
-                                        .rounded_full()
-                                        .bg(c(SURFACE_HIER))
-                                        .text_color(c(ON_VAR))
-                                        .child(n),
-                                )
-                            })
-                            .child(div().text_size(px(12.)).text_color(c(ON_MUTED)).child(time)),
-                    )
-                    .child(content),
-            )
+            row.child(avatar(&sender, &name, 32.)).child(column)
         };
         // Full-width row inside an 8 px gutter, so the toolbar always sits at the right edge,
         // however short the message is.
         div().w_full().px(px(8.)).child(row.when(fade > 0.01, |d| d.child(bar))).into_any_element()
+    }
+}
+
+impl ChatView {
+    /// Whether row `ix` continues the group of row `ix - 1` (same source and sender, within five
+    /// minutes).
+    fn grouped_with_prev(&self, ix: usize) -> bool {
+        let (Some(Row::Event { src, item }), Some(Row::Event { src: psrc, item: p })) =
+            (self.rows.get(ix), ix.checked_sub(1).and_then(|i| self.rows.get(i)))
+        else {
+            return false;
+        };
+        let (Some(ev), Some(p)) = (item.as_event(), p.as_event()) else { return false };
+        src == psrc
+            && ev.sender() == p.sender()
+            && u64::from(ev.timestamp().0).saturating_sub(u64::from(p.timestamp().0)) < 5 * 60_000
     }
 }
 
@@ -1078,15 +1141,16 @@ impl Render for ChatView {
                 );
             enter(banner, banner_id.clone(), 8.)
         });
+        // 48 px tall and 16 px above the window's bottom edge, level with the user panel.
         let composer = div()
-            .mx(px(16.))
-            .mb(px(16.))
+            .mx(px(8.))
+            .mb(px(8.))
             .flex()
             .items_center()
             .gap(px(8.))
-            .min_h(px(56.))
-            .px(px(12.))
-            .rounded(px(28.))
+            .min_h(px(48.))
+            .px(px(4.))
+            .rounded(px(24.))
             .bg(c(SURFACE_HI))
             .child(IconButton::new("attach", sym("add_circle"), "Attach"))
             .children(target_chip)

@@ -18,7 +18,7 @@ use gpui_kit_material::{
     prelude::{
         Avatar, ButtonVariant, ConnectedButtonGroup, ExtendedFab, GroupSelection, IconButton, ListDensity, ListItem,
         ListLeading, LoadingIndicator, MaterialButton, MaterialContextMenu, MaterialDialog, MaterialMenu,
-        MaterialMenuItem, Snackbar, SnackbarPosition,
+        MaterialMenuItem, MaterialTooltip, Snackbar, SnackbarPosition,
     },
     shapes::{MaterialShape, ShapeKind},
     tokens::shape::{list_corners, OuterCorners},
@@ -496,6 +496,8 @@ impl AppView {
         );
         let colors = (mix(colors.0 .0, colors.1 .0, fill), mix(colors.0 .1, colors.1 .1, fill));
         let hover_id = id.clone();
+        let tip_id = SharedString::from(format!("{id}-tip"));
+        let tip_label = label.clone();
         let button = div()
             .id(id.clone())
             .relative()
@@ -547,7 +549,7 @@ impl AppView {
             }
             None => button.rounded(px(lerp(24., 14., shape))).bg(colors.0).child(content),
         };
-        div()
+        let item = div()
             .relative()
             .flex_none()
             .size(px(48.))
@@ -579,7 +581,12 @@ impl AppView {
             })
             .when_some(badge, |d, (text, mention)| {
                 d.child(div().absolute().right(px(-4.)).bottom(px(-2.)).child(count_pill(text, mention)))
-            })
+            });
+        // M3 plain tooltip with the item's name, to the right of the rail.
+        MaterialTooltip::plain(tip_id, tip_label)
+            .placement(gpui_base::Placement::Right)
+            .show_delay(Duration::from_millis(250))
+            .trigger(item)
     }
 
     fn render_rail(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -927,7 +934,8 @@ impl AppView {
     /// into the account list (no separate menu); the height and fade run on Material tokens.
     fn render_user_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.switcher_open && !self.accounts.is_empty();
-        let shell = || div().m(px(8.)).p(px(6.)).rounded(px(24.)).bg(c(SURFACE_HI)).flex().flex_col();
+        // 48 px tall when closed, 16 px above the window's bottom edge: the same as the composer.
+        let shell = || div().m(px(8.)).p(px(4.)).rounded(px(24.)).bg(c(SURFACE_HI)).flex().flex_col();
         let Some(acc) = self.panel_account().cloned() else {
             return shell()
                 .items_center()
@@ -982,7 +990,8 @@ impl AppView {
             .flex()
             .items_center()
             .gap(px(10.))
-            .p(px(4.))
+            .h(px(40.))
+            .px(px(4.))
             .rounded(px(20.))
             .cursor_pointer()
             .hover(|s| s.bg(c(SURFACE_HIER)))
@@ -994,13 +1003,13 @@ impl AppView {
                 div()
                     .relative()
                     .flex_none()
-                    .child(Avatar::new("user-avatar", name.clone()).monogram(initials(&name)).size(40.))
+                    .child(Avatar::new("user-avatar", name.clone()).monogram(initials(&name)).size(32.))
                     .child(
                         div()
                             .absolute()
                             .right(px(-1.))
                             .bottom(px(-1.))
-                            .size(px(14.))
+                            .size(px(12.))
                             .rounded_full()
                             .border_2()
                             .border_color(c(SURFACE_HI))
