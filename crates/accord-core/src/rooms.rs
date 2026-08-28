@@ -240,6 +240,13 @@ async fn has_state(room: &Room, ty: &str) -> bool {
 
 /// Beeper marks the rooms it manages with `com.beeper.managed` and the note-to-self room with
 /// `com.beeper.rooms.note_to_self`; several also have fixed IDs on `beeper.local`.
+/// A DM that is not listed in `m.direct`. Beeper (and some other clients) do not always record
+/// their DMs there, so a private two-person room counts too: exactly two active members (joined
+/// or invited), not a space, and no published address.
+fn looks_like_dm(room: &Room) -> bool {
+    !room.is_space() && room.canonical_alias().is_none() && room.active_members_count() == 2
+}
+
 pub(crate) async fn is_beeper_system_room(room: &Room) -> bool {
     let id = room.room_id().as_str();
     let fixed = id
@@ -345,7 +352,7 @@ pub(crate) async fn compute_summary(account: AccountId, room: &Room, extras: Sum
         avatar_url: room.avatar_url().map(|u| u.to_string()),
         canonical_alias: room.canonical_alias().map(|a| a.to_string()),
         membership: room.state().into(),
-        is_dm: room.is_direct().await.unwrap_or(false),
+        is_dm: room.is_direct().await.unwrap_or(false) || looks_like_dm(room),
         is_space: room.is_space(),
         is_encrypted: room.encryption_state().is_encrypted(),
         is_favourite: room.is_favourite(),

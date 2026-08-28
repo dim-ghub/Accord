@@ -18,7 +18,7 @@ use gpui_kit_material::{
     prelude::{
         Avatar, ButtonVariant, ConnectedButtonGroup, ExtendedFab, GroupSelection, IconButton, ListDensity, ListItem,
         ListLeading, LoadingIndicator, MaterialButton, MaterialContextMenu, MaterialDialog, MaterialMenu,
-        MaterialMenuItem, MaterialTooltip, Snackbar, SnackbarPosition,
+        MaterialMenuItem, MaterialTooltip, Snackbar, SnackbarDuration,
     },
     shapes::{MaterialShape, ShapeKind},
     tokens::shape::{list_corners, OuterCorners},
@@ -26,6 +26,7 @@ use gpui_kit_material::{
 };
 
 use crate::{
+    avatars::{avatar_or_image, AvatarStore},
     bridge::on_backend,
     chat::ChatView,
     create::{CreateEvent, CreateView},
@@ -58,6 +59,8 @@ enum VerifyMsg {
 }
 
 pub struct AppView {
+    /// Room, space and user pictures, shared with the conversation view.
+    avatars: Entity<AvatarStore>,
     mgr: Arc<AccountManager>,
     rt: Handle,
     server: Server,
@@ -72,6 +75,9 @@ pub struct AppView {
     switcher_open: bool,
     /// The rail item under the pointer (drives its hover pill and shape).
     rail_hover: Option<SharedString>,
+    /// The room row under the pointer (its hover layer fades in).
+    room_hover: Option<RoomKey>,
+    panel_hover: bool,
     /// Bumped on every rail selection, so the panel's content plays its entrance.
     nav_gen: u64,
     login: Option<(Entity<LoginView>, Subscription)>,
@@ -167,7 +173,10 @@ impl AppView {
         })
         .detach();
 
+        let avatars = cx.new(|_| AvatarStore::new(mgr.clone(), rt.clone()));
+        cx.observe(&avatars, |_, _, cx| cx.notify()).detach();
         let mut this = Self {
+            avatars,
             mgr,
             rt,
             server: Server::Home,
@@ -181,6 +190,8 @@ impl AppView {
             chat: None,
             switcher_open: false,
             rail_hover: None,
+            room_hover: None,
+            panel_hover: false,
             nav_gen: 0,
             login: None,
             create: None,
@@ -275,7 +286,8 @@ impl AppView {
         let Some(summary) = self.mgr.inbox().get(&key) else { return };
         self.mgr.notifications().set_focused_room(Some(key.clone()));
         let (mgr, rt) = (self.mgr.clone(), self.rt.clone());
-        self.chat = Some(cx.new(|cx| ChatView::new(mgr, rt, summary, window, cx)));
+        let avatars = self.avatars.clone();
+        self.chat = Some(cx.new(|cx| ChatView::new(mgr, rt, avatars, summary, window, cx)));
         self.room = Some(key);
         cx.notify();
     }
@@ -461,6 +473,7 @@ impl AppView {
         owner: Option<u32>,
         badge: Option<(String, bool)>,
         content: AnyElement,
+        image: Option<Arc<gpui::Image>>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -517,8 +530,12 @@ impl AppView {
                 }
             }))
             .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
-        let button = match shape_roles {
-            Some((rest_role, selected_role)) => {
+        let button = match (image, shape_roles) {
+            // A space's own picture: a circle that eases to a rounded square.
+            (Some(image), _) => {
+                button.child(gpui::img(image).size(px(48.)).rounded(px(lerp(24., 14., shape))).flex_none())
+            }
+            (None, Some((rest_role, selected_role))) => {
                 let kind = if selected {
                     ShapeKind::Cookie9Sided
                 } else if hovered {
@@ -547,7 +564,7 @@ impl AppView {
                     )
                     .child(div().relative().child(content))
             }
-            None => button.rounded(px(lerp(24., 14., shape))).bg(colors.0).child(content),
+            (None, None) => button.rounded(px(lerp(24., 14., shape))).bg(colors.0).child(content),
         };
         let item = div()
             .relative()
@@ -623,6 +640,7 @@ impl AppView {
                     (home_unread > 0).then(|| (home_unread.to_string(), false)),
                     icon("chat_bubble", 24., if self.server == Server::Home { ON_PRIMARY_CONT } else { ON })
                         .into_any_element(),
+                    None,
                     |this, _, cx| this.select_server(Server::Home, cx),
                     window,
                     cx,
@@ -654,6 +672,7 @@ impl AppView {
                     Some(beeper_color),
                     (n.unread_rooms > 0).then(|| (n.unread_rooms.to_string(), false)),
                     div().child(network_letter(&n.protocol, &n.name)).into_any_element(),
+                    None,
                     move |this, _, cx| this.select_server(Server::Bridge(proto.clone()), cx),
                     window,
                     cx,
@@ -666,6 +685,7 @@ impl AppView {
         for s in self.spaces.iter().filter(|s| self.rail_filter.is_none_or(|f| f == s.key.account)) {
             let selected = self.server == Server::Space(s.key.clone());
             let (bg, fg) = avatar_roles(s.key.room.as_str());
+            let image = self.avatars.update(cx, |a, cx| a.get(s.key.account, s.avatar_url.as_deref(), cx));
             let key = s.key.clone();
             rail = rail.child(self.rail_button(
                 format!("rail-space-{}", s.key).into(),
@@ -676,6 +696,7 @@ impl AppView {
                 account_color(s.key.account),
                 None,
                 div().child(initials(&s.name)).into_any_element(),
+                image,
                 move |this, _, cx| this.select_server(Server::Space(key.clone()), cx),
                 window,
                 cx,
@@ -691,28 +712,73 @@ impl AppView {
             None,
             None,
             icon("add", 24., PRIMARY).into_any_element(),
+            None,
             |this, window, cx| this.open_create(window, cx),
             window,
             cx,
         ))
     }
 
-    fn room_row(&self, r: &RoomSummary, corners: OuterCorners, cx: &mut Context<Self>) -> impl IntoElement {
+    /// A room in the channel panel: an M3 Expressive segmented-list row drawn here so that it
+    /// can move. Hover fades its state layer in (effects token); selection fills it with the
+    /// secondary container while its inner corners open to match the outer ones (spatial token).
+    fn room_row(
+        &self,
+        r: &RoomSummary,
+        corners: OuterCorners,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        const OUTER: f32 = 16.;
+        const INNER: f32 = 4.;
         let selected = self.room.as_ref() == Some(&r.key);
-        let unread = r.has_unread();
-        let key = r.key.clone();
-        let account_color = self
-            .accounts
-            .iter()
-            .find(|a| a.meta.id == r.key.account)
-            .map(|a| hex(a.meta.color & 0xFFFFFF))
-            .unwrap_or_else(|| c(OUTLINE));
-        let _ = &account_color;
-        let leading = if r.is_dm || r.bridge.is_some() || !r.merged_networks.is_empty() {
-            ListLeading::Monogram(initials(&r.name))
+        let hovered = self.room_hover.as_ref() == Some(&r.key);
+        let id = format!("room-{}", r.key);
+        let sel = tween(
+            SharedString::from(format!("{id}-sel")),
+            if selected { 1. } else { 0. },
+            MotionToken::FastSpatial,
+            window,
+            cx,
+        );
+        let fill = tween(
+            SharedString::from(format!("{id}-fill")),
+            if selected { 1. } else { 0. },
+            MotionToken::DefaultEffects,
+            window,
+            cx,
+        )
+        .clamp(0., 1.);
+        let hover = tween(
+            SharedString::from(format!("{id}-hover")),
+            if hovered { 1. } else { 0. },
+            MotionToken::FastEffects,
+            window,
+            cx,
+        )
+        .clamp(0., 1.);
+        let radius = |outer: bool| px(if outer { OUTER } else { lerp(INNER, OUTER, sel.max(0.)) });
+
+        let base = mix(c(SURFACE_HI), c(ColorRole::SECONDARY_CONTAINER), fill);
+        let ink = mix(c(ON), c(ColorRole::ON_SECONDARY_CONTAINER), fill);
+        // M3 hover state layer: the content colour at 8 %.
+        let bg = mix(base, ink, 0.08 * hover);
+
+        let image = self.avatars.update(cx, |a, cx| a.get(r.key.account, r.avatar_url.as_deref(), cx));
+        let person = r.is_dm || r.bridge.is_some() || !r.merged_networks.is_empty();
+        let leading = if image.is_some() || person {
+            avatar_or_image(image, r.key.room.as_str(), &r.name, 40.)
         } else {
-            ListLeading::Icon(sym("tag"))
+            div()
+                .size(px(40.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon("tag", 22., ON_VAR))
+                .into_any_element()
         };
+
         let mut preview = r.preview.as_ref().map(|p| match (&p.sender_name, r.is_dm) {
             (Some(n), false) => format!("{n}: {}", p.body),
             _ => p.body.clone(),
@@ -726,32 +792,67 @@ impl AppView {
             });
         }
         let trailing = if r.unread_mentions > 0 {
-            Some(format!("@{}", r.unread_mentions))
+            Some((format!("@{}", r.unread_mentions), true))
         } else if r.unread_notifications > 0 {
-            Some(r.unread_notifications.to_string())
+            Some((r.unread_notifications.to_string(), false))
         } else {
             None
         };
-        let _ = (unread, account_color);
-        let mut item = ListItem::new(SharedString::from(format!("room-{}", r.key)), r.name.clone())
-            .leading(leading)
-            .density(ListDensity::Compact)
-            .selected(selected)
-            .segment(corners)
-            .container(SURFACE_HI)
-            .on_click(cx.listener(move |this, _, window, cx| this.open_room(key.clone(), window, cx)));
-        if let Some(p) = preview {
-            item = item.supporting(p);
-        }
-        if let Some(t) = trailing {
-            item = item.trailing_text(t);
-        }
+        let unread = r.has_unread();
+
+        let key = r.key.clone();
+        let hover_key = r.key.clone();
+        let row = div()
+            .id(SharedString::from(id.clone()))
+            .w_full()
+            .min_h(px(if preview.is_some() { 56. } else { 44. }))
+            .px(px(12.))
+            .py(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .bg(bg)
+            .text_color(ink)
+            .rounded_tl(radius(corners[0]))
+            .rounded_tr(radius(corners[1]))
+            .rounded_br(radius(corners[2]))
+            .rounded_bl(radius(corners[3]))
+            .cursor_pointer()
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.room_hover = Some(hover_key.clone());
+                } else if this.room_hover.as_ref() == Some(&hover_key) {
+                    this.room_hover = None;
+                }
+                cx.notify();
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| this.open_room(key.clone(), window, cx)))
+            .child(leading)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        typo(div().truncate(), TypeRole::BodyLarge)
+                            .when(unread, |d| d.font_weight(FontWeight::SEMIBOLD))
+                            .child(r.name.clone()),
+                    )
+                    .when_some(preview, |d, p| {
+                        d.child(
+                            typo(div().truncate(), TypeRole::BodyMedium).text_color(mix(c(ON_VAR), ink, fill)).child(p),
+                        )
+                    }),
+            )
+            .when_some(trailing, |d, (t, mention)| d.child(count_pill(t, mention)));
+
         // Right-click: Material context menu (it plays its own reveal motion).
         let menu = self.room_menu(r);
         div()
             .relative()
             .child(MaterialContextMenu::new(SharedString::from(format!("room-menu-{}", r.key)), menu))
-            .child(item)
+            .child(row)
     }
 
     /// The room context menu's builder: read state, favourite, mute and leave.
@@ -825,7 +926,13 @@ impl AppView {
     }
 
     /// A titled M3 Expressive segmented group: rows 2 px apart, outer corners rounded.
-    fn room_group(&self, title: &str, rooms: &[&RoomSummary], cx: &mut Context<Self>) -> gpui::Div {
+    fn room_group(
+        &self,
+        title: &str,
+        rooms: &[&RoomSummary],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let n = rooms.len();
         div().flex().flex_col().when(n > 0, |d| {
             d.child(section_label(title.to_owned())).child(
@@ -833,7 +940,7 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .children(rooms.iter().enumerate().map(|(i, r)| self.room_row(r, list_corners(i, n), cx))),
+                    .children(rooms.iter().enumerate().map(|(i, r)| self.room_row(r, list_corners(i, n), window, cx))),
             )
         })
     }
@@ -870,8 +977,8 @@ impl AppView {
                 if invites > 0 {
                     list = list.child(section_label(format!("Invites · {invites}")));
                 }
-                list = list.child(self.room_group("Direct messages", &dms, cx));
-                list = list.child(self.room_group("Rooms not in a space", &rooms, cx));
+                list = list.child(self.room_group("Direct messages", &dms, window, cx));
+                list = list.child(self.room_group("Rooms not in a space", &rooms, window, cx));
             }
             Server::Bridge(_) => {
                 let pinned: Vec<&RoomSummary> = self.rooms.iter().filter(|r| r.is_favourite).collect();
@@ -880,13 +987,13 @@ impl AppView {
                 let dms: Vec<&RoomSummary> =
                     self.rooms.iter().filter(|r| !r.is_favourite && (r.is_dm || r.joined_members <= 2)).collect();
                 list = list
-                    .child(self.room_group("Pinned", &pinned, cx))
-                    .child(self.room_group("Groups", &groups, cx))
-                    .child(self.room_group("Direct messages", &dms, cx));
+                    .child(self.room_group("Pinned", &pinned, window, cx))
+                    .child(self.room_group("Groups", &groups, window, cx))
+                    .child(self.room_group("Direct messages", &dms, window, cx));
             }
             Server::Space(_) => {
                 let rooms: Vec<&RoomSummary> = self.rooms.iter().collect();
-                list = list.child(self.room_group("Rooms", &rooms, cx));
+                list = list.child(self.room_group("Rooms", &rooms, window, cx));
             }
         }
 
@@ -983,6 +1090,9 @@ impl AppView {
             tween("user-panel-fade", if open { 1. } else { 0. }, MotionToken::FastEffects, window, cx).clamp(0., 1.);
         let chevron = tween("user-panel-chevron", if open { 180. } else { 0. }, MotionToken::FastSpatial, window, cx);
 
+        let identity_hover =
+            tween("user-panel-hover", if self.panel_hover { 1. } else { 0. }, MotionToken::FastEffects, window, cx)
+                .clamp(0., 1.);
         let identity = div()
             .id("user-panel")
             .flex_1()
@@ -994,7 +1104,11 @@ impl AppView {
             .px(px(4.))
             .rounded(px(20.))
             .cursor_pointer()
-            .hover(|s| s.bg(c(SURFACE_HIER)))
+            .bg(mix(c(SURFACE_HIER).opacity(0.), c(SURFACE_HIER), identity_hover))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.panel_hover = *hovered;
+                cx.notify();
+            }))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.switcher_open = !this.switcher_open;
                 cx.notify();
@@ -1328,25 +1442,16 @@ impl Render for AppView {
             .when_some(self.verify.as_ref(), |d, v| d.child(self.render_verify(v, cx)))
             .children(self.closing.iter().cloned())
             .when_some(self.toast.clone(), |d, t| {
-                let this = cx.entity().downgrade();
-                d.child(
-                    Snackbar::new("toast", t)
-                        .open(true)
-                        .position(SnackbarPosition::End)
-                        .close(
-                            "Dismiss",
-                            cx.listener(|this, _, _, cx| {
-                                this.toast = None;
-                                cx.notify();
-                            }),
-                        )
-                        .on_dismiss(move |_, cx| {
-                            let _ = this.update(cx, |this, cx| {
-                                this.toast = None;
-                                cx.notify();
-                            });
+                // Top centre; stays until dismissed.
+                d.child(div().absolute().top(px(16.)).left_0().right_0().flex().justify_center().child(
+                    Snackbar::new("toast", t).open(true).duration(SnackbarDuration::Indefinite).close(
+                        "Dismiss",
+                        cx.listener(|this, _, _, cx| {
+                            this.toast = None;
+                            cx.notify();
                         }),
-                )
+                    ),
+                ))
             })
     }
 }

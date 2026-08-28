@@ -6,6 +6,7 @@
 extern crate gpui_kit as gpui;
 
 mod app;
+mod avatars;
 mod bridge;
 mod chat;
 mod create;

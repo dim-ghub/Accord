@@ -17,7 +17,11 @@ use gpui::{
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use tokio::runtime::Handle;
 
-use crate::{bridge::on_backend, theme::*};
+use crate::{
+    avatars::{avatar_or_image, AvatarStore},
+    bridge::on_backend,
+    theme::*,
+};
 use gpui_kit_material::{
     prelude::{ButtonSize, IconButton, IconButtonVariant},
     tokens::typography::TypeRole,
@@ -64,6 +68,7 @@ enum Body {
 }
 
 pub struct ChatView {
+    avatars: Entity<AvatarStore>,
     mgr: Arc<AccountManager>,
     rt: Handle,
     summary: RoomSummary,
@@ -93,10 +98,12 @@ impl ChatView {
     pub fn new(
         mgr: Arc<AccountManager>,
         rt: Handle,
+        avatars: Entity<AvatarStore>,
         summary: RoomSummary,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let avatar_sub = cx.observe(&avatars, |_, _, cx| cx.notify());
         let key = summary.key.clone();
         let account = mgr.account(&key.account).ok();
         let (account_label, account_color) = account
@@ -141,8 +148,11 @@ impl ChatView {
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { secondary: false, shift: false } = ev {
-                this.send(window, cx);
+            match ev {
+                InputEvent::PressEnter { secondary: false, shift: false } => this.send(window, cx),
+                // The send button appears once there is something to send.
+                InputEvent::Change => cx.notify(),
+                _ => {}
             }
         });
 
@@ -215,7 +225,8 @@ impl ChatView {
             hovered: None,
             fetched_replies: Default::default(),
             error: None,
-            _subs: vec![sub],
+            avatars,
+            _subs: vec![sub, avatar_sub],
         }
     }
 
@@ -768,8 +779,6 @@ impl ChatView {
         let group = SharedString::from(format!("msg-{ix}"));
         let mut bar = div()
             .absolute()
-            .top(px(-14. + rise))
-            .right(px(24.))
             .flex()
             .gap(px(2.))
             .p(px(4.))
@@ -846,7 +855,6 @@ impl ChatView {
                 .child(time.clone())
         });
         let bubble = div()
-            .max_w(gpui::relative(0.72))
             .min_w(px(0.))
             .flex()
             .flex_col()
@@ -863,6 +871,17 @@ impl ChatView {
             .children(quote)
             .child(body)
             .children(time_el);
+        // The toolbar floats beside the bubble, level with its top: to the right of others'
+        // messages, to the left of your own (the side with room).
+        let bar = bar.top(px(rise)).map(|b| {
+            if own {
+                b.right(gpui::relative(1.)).mr(px(8.))
+            } else {
+                b.left(gpui::relative(1.)).ml(px(8.))
+            }
+        });
+        let bubble =
+            div().relative().max_w(gpui::relative(0.72)).flex().child(bubble).when(fade > 0.01, |d| d.child(bar));
         let column = div()
             .flex()
             .flex_col()
@@ -932,11 +951,17 @@ impl ChatView {
         } else if grouped_next {
             row.child(div().w(px(32.)).flex_none()).child(column)
         } else {
-            row.child(avatar(&sender, &name, 32.)).child(column)
+            let account = self.sources[src].key.account;
+            let url = match ev.sender_profile() {
+                TimelineDetails::Ready(p) => p.avatar_url.as_ref().map(|u| u.to_string()),
+                _ => None,
+            };
+            let image = self.avatars.update(cx, |a, cx| a.get(account, url.as_deref(), cx));
+            row.child(avatar_or_image(image, &sender, &name, 32.)).child(column)
         };
         // Full-width row inside an 8 px gutter, so the toolbar always sits at the right edge,
         // however short the message is.
-        div().w_full().px(px(8.)).child(row.when(fade > 0.01, |d| d.child(bar))).into_any_element()
+        div().w_full().px(px(8.)).child(row).into_any_element()
     }
 }
 
@@ -975,7 +1000,7 @@ fn fmt_size(bytes: u64) -> String {
 }
 
 /// Image format from magic bytes (servers do not always send a reliable MIME type).
-fn sniff_format(b: &[u8]) -> Option<ImageFormat> {
+pub(crate) fn sniff_format(b: &[u8]) -> Option<ImageFormat> {
     match b {
         [0x89, b'P', b'N', b'G', ..] => Some(ImageFormat::Png),
         [0xFF, 0xD8, ..] => Some(ImageFormat::Jpeg),
@@ -988,7 +1013,9 @@ fn sniff_format(b: &[u8]) -> Option<ImageFormat> {
 
 fn divider(label: String, accent: bool) -> gpui::Div {
     let line = if accent { DANGER } else { OUTLINE };
+    // Centred label between two rules, across the whole timeline (Discord-style).
     typo(div(), TypeRole::LabelMedium)
+        .w_full()
         .flex()
         .items_center()
         .gap(px(12.))
@@ -996,12 +1023,14 @@ fn divider(label: String, accent: bool) -> gpui::Div {
         .py(px(10.))
         .text_color(c(if accent { DANGER } else { ON_MUTED }))
         .child(div().flex_1().h(px(1.)).bg(c(line)))
-        .child(label)
+        .child(div().flex_none().child(label))
         .child(div().flex_1().h(px(1.)).bg(c(line)))
 }
 
 impl Render for ChatView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (account, url) = (self.summary.key.account, self.summary.avatar_url.clone());
+        let header_image = self.avatars.update(cx, |a, cx| a.get(account, url.as_deref(), cx));
         let s = &self.summary;
         let merged = !s.merged_networks.is_empty();
         let mut subtitle: Vec<String> = Vec::new();
@@ -1026,10 +1055,12 @@ impl Render for ChatView {
             .px(px(24.))
             .rounded_t(px(28.))
             .bg(c(ColorRole::SURFACE_CONTAINER_LOW))
-            .child(if s.is_dm || s.bridge.is_some() || merged {
-                avatar(s.key.room.as_str(), &s.name, 36.)
+            .child(if let Some(image) = header_image {
+                avatar_or_image(Some(image), "", "", 36.)
+            } else if s.is_dm || s.bridge.is_some() || merged {
+                avatar(s.key.room.as_str(), &s.name, 36.).into_any_element()
             } else {
-                div().text_size(px(22.)).text_color(c(ON_MUTED)).child("#")
+                div().text_size(px(22.)).text_color(c(ON_MUTED)).child("#").into_any_element()
             })
             .child(
                 div()
@@ -1142,9 +1173,9 @@ impl Render for ChatView {
             enter(banner, banner_id.clone(), 8.)
         });
         // 48 px tall and 16 px above the window's bottom edge, level with the user panel.
-        let composer = div()
-            .mx(px(8.))
-            .mb(px(8.))
+        // The text box: 48 px tall and 16 px above the window's bottom edge, level with the user
+        // panel. The reply/edit banner sits on top of it.
+        let field = div()
             .flex()
             .items_center()
             .gap(px(8.))
@@ -1154,13 +1185,39 @@ impl Render for ChatView {
             .bg(c(SURFACE_HI))
             .child(IconButton::new("attach", sym("add_circle"), "Attach"))
             .children(target_chip)
-            .child(div().flex_1().child(Input::new(&self.input).appearance(false)))
-            .child(
-                IconButton::new("send", sym("send"), "Send")
-                    .variant(IconButtonVariant::Filled)
-                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
-            );
+            .child(div().flex_1().child(Input::new(&self.input).appearance(false)));
+        let field = div().flex_1().min_w(px(0.)).flex().flex_col().children(banner).child(field);
 
-        div().size_full().flex().flex_col().child(header).child(body).children(banner).child(composer)
+        // Send: hidden while there is nothing to send, then a squircle slides in from the right,
+        // outside the text box (default spatial for the slide, fast effects for the fade).
+        let has_text = !self.input.read(cx).value().trim().is_empty();
+        let shown = tween("send-shown", if has_text { 1. } else { 0. }, MotionToken::DefaultSpatial, window, cx);
+        let fade =
+            tween("send-fade", if has_text { 1. } else { 0. }, MotionToken::FastEffects, window, cx).clamp(0., 1.);
+        const SEND: f32 = 48.;
+        let send = div()
+            .id("send")
+            .size(px(SEND))
+            .flex_none()
+            .rounded(px(16.))
+            .bg(c(PRIMARY))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.92))
+            .active(|s| s.rounded(px(12.)))
+            .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
+            .child(icon("send", 22., ON_PRIMARY));
+        let slot = div()
+            .flex_none()
+            .h(px(SEND))
+            .w(px((SEND + 8.) * shown.max(0.)))
+            .overflow_hidden()
+            .child(div().relative().left(px(8. + (1. - shown) * SEND)).opacity(fade).child(send));
+
+        let composer = div().mx(px(8.)).mb(px(8.)).flex().items_end().child(field).child(slot);
+
+        div().size_full().flex().flex_col().child(header).child(body).child(composer)
     }
 }
