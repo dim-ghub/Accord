@@ -854,11 +854,11 @@ impl ChatView {
             .flex()
             .items_center()
             .map(|b| {
-                // Both sides slide the same way (left to right) into place.
+                // Each side slides in towards its bubble.
                 if own {
                     b.right(gpui::relative(1.)).pr(px(4. + slide))
                 } else {
-                    b.left(gpui::relative(1.)).pl(px(4.)).ml(px(-slide))
+                    b.left(gpui::relative(1.)).pl(px(4. + slide))
                 }
             })
             .child(bar);
