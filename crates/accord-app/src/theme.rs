@@ -42,6 +42,18 @@ pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
     Rgba { r: lerp(a.r, b.r, t), g: lerp(a.g, b.g, t), b: lerp(a.b, b.b, t), a: lerp(a.a, b.a, t) }
 }
 
+/// An M3 hover state layer: `ink` at 8 % (scaled by `amount`) over `base`, which may be
+/// transparent.
+pub fn state_layer(base: Rgba, ink: Rgba, amount: f32) -> Rgba {
+    let a = 0.08 * amount.clamp(0., 1.);
+    let out_a = a + base.a * (1. - a);
+    if out_a <= 0. {
+        return base;
+    }
+    let ch = |i: f32, b: f32| (i * a + b * base.a * (1. - a)) / out_a;
+    Rgba { r: ch(ink.r, base.r), g: ch(ink.g, base.g), b: ch(ink.b, base.b), a: out_a }
+}
+
 pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }

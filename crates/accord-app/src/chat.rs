@@ -95,6 +95,8 @@ pub struct ChatView {
     menu_open: Option<String>,
     /// Message waiting for the delete confirmation.
     confirm_delete: Option<(usize, EventTimelineItem)>,
+    /// Toolbar button under the pointer.
+    bar_hover: Option<String>,
     /// The message under the pointer (its hover bar animates in).
     hovered: Option<String>,
     /// Reply quotes already requested from the server.
@@ -233,6 +235,7 @@ impl ChatView {
             react_open: None,
             menu_open: None,
             confirm_delete: None,
+            bar_hover: None,
             hovered: None,
             fetched_replies: Default::default(),
             error: None,
@@ -778,7 +781,7 @@ impl ChatView {
         );
         let group = SharedString::from(format!("msg-{ix}"));
         let this = cx.entity().downgrade();
-        let tip = |id: String, text: &'static str, el: IconButton| {
+        let tip = |id: String, text: &'static str, el: gpui::Stateful<gpui::Div>| {
             MaterialTooltip::plain(SharedString::from(id), text).placement(Placement::Bottom).trigger(el)
         };
         let mut bar = div().flex().items_center().gap(px(2.)).opacity(fade);
@@ -787,20 +790,19 @@ impl ChatView {
             bar = bar.child(tip(
                 format!("react-tip-{key}"),
                 "Reactions",
-                IconButton::new(SharedString::from(format!("react-{key}")), sym("add_reaction"), "Reactions")
-                    .toggle(true)
-                    .selected(picker_open)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                self.bar_button(format!("react-{key}"), "add_reaction", picker_open, window, cx).on_click(cx.listener(
+                    move |this, _, _, cx| {
                         this.react_open = if this.react_open.as_ref() == Some(&k) { None } else { Some(k.clone()) };
                         cx.notify();
-                    })),
+                    },
+                )),
             ));
             if ev.can_be_replied_to() {
                 let evc = ev.clone();
                 bar = bar.child(tip(
                     format!("reply-tip-{key}"),
                     "Reply",
-                    IconButton::new(SharedString::from(format!("reply-{key}")), sym("reply"), "Reply")
+                    self.bar_button(format!("reply-{key}"), "reply", false, window, cx)
                         .on_click(cx.listener(move |this, _, window, cx| this.start_reply(src, &evc, window, cx))),
                 ));
             }
@@ -835,7 +837,7 @@ impl ChatView {
             bar = bar.child(
                 MenuPopup::new(
                     SharedString::from(format!("more-{key}")),
-                    IconButton::new(SharedString::from(format!("more-btn-{key}")), sym("more_vert"), "More"),
+                    self.bar_button(format!("more-btn-{key}"), "more_vert", menu_open, window, cx),
                     menu,
                 )
                 .open(menu_open)
@@ -852,10 +854,11 @@ impl ChatView {
             .flex()
             .items_center()
             .map(|b| {
+                // Both sides slide the same way (left to right) into place.
                 if own {
                     b.right(gpui::relative(1.)).pr(px(4. + slide))
                 } else {
-                    b.left(gpui::relative(1.)).pl(px(4. + slide))
+                    b.left(gpui::relative(1.)).pl(px(4.)).ml(px(-slide))
                 }
             })
             .child(bar);
@@ -1025,6 +1028,50 @@ impl ChatView {
 }
 
 impl ChatView {
+    /// A 40 px icon button for the message toolbar. Drawn here rather than with the library's
+    /// IconButton because that one blocks the pointer from the message row, which then stops
+    /// being hovered and hides the toolbar. Its hover layer fades on the effects token.
+    fn bar_button(
+        &self,
+        id: String,
+        icon_name: &str,
+        selected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let hovered = self.bar_hover.as_deref() == Some(id.as_str());
+        let hover = tween(
+            SharedString::from(format!("{id}-hover")),
+            if hovered { 1. } else { 0. },
+            MotionToken::FastEffects,
+            window,
+            cx,
+        )
+        .clamp(0., 1.);
+        let base = if selected { c(ColorRole::SECONDARY_CONTAINER) } else { c(ON_VAR).opacity(0.) };
+        let ink = if selected { ColorRole::ON_SECONDARY_CONTAINER } else { ON_VAR };
+        let hover_id = id.clone();
+        div()
+            .id(SharedString::from(id))
+            .size(px(40.))
+            .flex_none()
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .bg(state_layer(base, c(ink), hover))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.bar_hover = Some(hover_id.clone());
+                } else if this.bar_hover.as_ref() == Some(&hover_id) {
+                    this.bar_hover = None;
+                }
+                cx.notify();
+            }))
+            .child(icon(icon_name, 22., ink))
+    }
+
     /// Whether row `ix` continues the group of row `ix - 1` (same source and sender, within five
     /// minutes).
     fn grouped_with_prev(&self, ix: usize) -> bool {
