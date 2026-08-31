@@ -22,12 +22,16 @@ use crate::{
     bridge::on_backend,
     theme::*,
 };
+use gpui_base::Placement;
 use gpui_kit_material::{
-    prelude::{ButtonSize, IconButton, IconButtonVariant},
+    prelude::{
+        ButtonVariant, IconButton, MaterialButton, MaterialDialog, MaterialMenu, MaterialMenuItem, MaterialTooltip,
+        MenuPopup,
+    },
     tokens::typography::TypeRole,
 };
 
-const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🎉"];
+const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "😡"];
 
 enum TimelineMsg {
     Ready(usize, RoomTimeline),
@@ -85,7 +89,12 @@ pub struct ChatView {
     reply_to: Option<(usize, EventTimelineItem)>,
     editing: Option<(usize, EventTimelineItem)>,
     /// Delete needs a second click; holds the item key that is armed.
-    armed_delete: Option<String>,
+    /// Message whose reaction picker is open.
+    react_open: Option<String>,
+    /// Message whose "more" menu is open.
+    menu_open: Option<String>,
+    /// Message waiting for the delete confirmation.
+    confirm_delete: Option<(usize, EventTimelineItem)>,
     /// The message under the pointer (its hover bar animates in).
     hovered: Option<String>,
     /// Reply quotes already requested from the server.
@@ -221,7 +230,9 @@ impl ChatView {
             images: HashMap::new(),
             reply_to: None,
             editing: None,
-            armed_delete: None,
+            react_open: None,
+            menu_open: None,
+            confirm_delete: None,
             hovered: None,
             fetched_replies: Default::default(),
             error: None,
@@ -360,13 +371,7 @@ impl ChatView {
     }
 
     fn delete(&mut self, src: usize, item: &EventTimelineItem, cx: &mut Context<Self>) {
-        let key = item_key(item);
-        if self.armed_delete.as_ref() != Some(&key) {
-            self.armed_delete = Some(key);
-            cx.notify();
-            return;
-        }
-        self.armed_delete = None;
+        self.confirm_delete = None;
         let Some(tl) = self.sources.get(src).and_then(|s| s.timeline.clone()) else { return };
         let id = item.identifier();
         self.rt.spawn(async move {
@@ -749,9 +754,13 @@ impl ChatView {
         let body = self.render_body(body, &room, ev.is_local_echo(), cx);
         let reactions = self.render_reactions(src, ix, ev, cx);
 
-        // Quick reactions, shown on hover: fades in (fast effects) and rises 4 px (fast spatial).
+        // Google-Messages-style toolbar beside the bubble: react, reply and more. It shows while
+        // the message is hovered or one of its popups is open, fading on the effects token and
+        // sliding 6 px on the spatial one.
         let key = item_key(ev);
-        let shown = self.hovered.as_ref() == Some(&key) || self.armed_delete.as_ref() == Some(&key);
+        let picker_open = self.react_open.as_ref() == Some(&key);
+        let menu_open = self.menu_open.as_ref() == Some(&key);
+        let shown = self.hovered.as_ref() == Some(&key) || picker_open || menu_open;
         let fade = tween(
             SharedString::from(format!("bar-fade-{key}")),
             if shown { 1. } else { 0. },
@@ -760,84 +769,145 @@ impl ChatView {
             cx,
         )
         .clamp(0., 1.);
-        let rise = tween(
-            SharedString::from(format!("bar-rise-{key}")),
+        let slide = tween(
+            SharedString::from(format!("bar-slide-{key}")),
             if shown { 0. } else { 6. },
             MotionToken::FastSpatial,
             window,
             cx,
         );
-        let hovered_row = self.hovered.as_ref() == Some(&key);
-        let highlight = tween(
-            SharedString::from(format!("row-hl-{key}")),
-            if hovered_row { 1. } else { 0. },
-            MotionToken::DefaultEffects,
-            window,
-            cx,
-        )
-        .clamp(0., 1.);
         let group = SharedString::from(format!("msg-{ix}"));
-        let mut bar = div()
-            .absolute()
-            .flex()
-            .gap(px(2.))
-            .p(px(4.))
-            .rounded_full()
-            .bg(c(SURFACE_HI))
-            .border_1()
-            .border_color(c(OUTLINE))
-            .opacity(fade);
-        for r in QUICK_REACTIONS {
-            let evc = ev.clone();
-            bar = bar.child(
-                div()
-                    .id(SharedString::from(format!("quick-{ix}-{r}")))
-                    .size(px(30.))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c(SELECTED)))
-                    .on_click(cx.listener(move |this, _, _, _| this.toggle_reaction(src, &evc, r)))
-                    .child(r),
-            );
-        }
-
-        // Reply / edit / delete.
+        let this = cx.entity().downgrade();
+        let tip = |id: String, text: &'static str, el: IconButton| {
+            MaterialTooltip::plain(SharedString::from(id), text).placement(Placement::Bottom).trigger(el)
+        };
+        let mut bar = div().flex().items_center().gap(px(2.)).opacity(fade);
         if !deleted {
-            bar = bar.child(div().w(px(1.)).h(px(20.)).mx(px(2.)).bg(c(OUTLINE)));
+            let k = key.clone();
+            bar = bar.child(tip(
+                format!("react-tip-{key}"),
+                "Reactions",
+                IconButton::new(SharedString::from(format!("react-{key}")), sym("add_reaction"), "Reactions")
+                    .toggle(true)
+                    .selected(picker_open)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.react_open = if this.react_open.as_ref() == Some(&k) { None } else { Some(k.clone()) };
+                        cx.notify();
+                    })),
+            ));
             if ev.can_be_replied_to() {
                 let evc = ev.clone();
-                bar = bar.child(
-                    IconButton::new(SharedString::from(format!("reply-{ix}")), sym("reply"), "Reply")
-                        .button_size(ButtonSize::ExtraSmall)
+                bar = bar.child(tip(
+                    format!("reply-tip-{key}"),
+                    "Reply",
+                    IconButton::new(SharedString::from(format!("reply-{key}")), sym("reply"), "Reply")
                         .on_click(cx.listener(move |this, _, window, cx| this.start_reply(src, &evc, window, cx))),
-                );
+                ));
             }
-            if ev.is_own() && ev.is_editable() {
-                let evc = ev.clone();
-                bar = bar.child(
-                    IconButton::new(SharedString::from(format!("edit-{ix}")), sym("edit"), "Edit")
-                        .button_size(ButtonSize::ExtraSmall)
-                        .on_click(cx.listener(move |this, _, window, cx| this.start_edit(src, &evc, window, cx))),
-                );
+            // More: a Material menu with what else can be done to the message.
+            let mut menu = MaterialMenu::new(SharedString::from(format!("more-menu-{key}"))).width(200.);
+            if let Some(text) = ev.content().as_message().map(|m| m.body().to_owned()) {
+                menu =
+                    menu.item(MaterialMenuItem::new("Copy text").leading(icon("content_copy", 20., ON_VAR)).on_click(
+                        move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone())),
+                    ));
             }
-            if ev.is_own() {
-                let armed = self.armed_delete.as_ref() == Some(&item_key(ev));
-                let evc = ev.clone();
-                bar = bar.child(
-                    IconButton::new(
-                        SharedString::from(format!("delete-{ix}")),
-                        sym("delete"),
-                        if armed { "Click again to delete" } else { "Delete" },
-                    )
-                    .button_size(ButtonSize::ExtraSmall)
-                    .variant(if armed { IconButtonVariant::Filled } else { IconButtonVariant::Standard })
-                    .on_click(cx.listener(move |this, _, _, cx| this.delete(src, &evc, cx))),
-                );
+            if own && ev.is_editable() {
+                let (evc, this) = (ev.clone(), this.clone());
+                menu = menu.item(MaterialMenuItem::new("Edit").leading(icon("edit", 20., ON_VAR)).on_click(
+                    move |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| this.start_edit(src, &evc, window, cx));
+                    },
+                ));
             }
+            if own {
+                let (evc, this) = (ev.clone(), this.clone());
+                menu = menu.item(MaterialMenuItem::new("Delete").leading(icon("delete", 20., ON_VAR)).on_click(
+                    move |_, _, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.confirm_delete = Some((src, evc.clone()));
+                            cx.notify();
+                        });
+                    },
+                ));
+            }
+            let k = key.clone();
+            bar = bar.child(
+                MenuPopup::new(
+                    SharedString::from(format!("more-{key}")),
+                    IconButton::new(SharedString::from(format!("more-btn-{key}")), sym("more_vert"), "More"),
+                    menu,
+                )
+                .open(menu_open)
+                .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
+                    this.menu_open = if *open { Some(k.clone()) } else { None };
+                    cx.notify();
+                })),
+            );
         }
+        let bar = div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .flex()
+            .items_center()
+            .map(|b| {
+                if own {
+                    b.right(gpui::relative(1.)).pr(px(4. + slide))
+                } else {
+                    b.left(gpui::relative(1.)).pl(px(4. + slide))
+                }
+            })
+            .child(bar);
+
+        // Reaction picker: a pill of quick reactions over the top of the bubble.
+        let picker = picker_open.then(|| {
+            let mut pill = div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .p(px(4.))
+                .rounded_full()
+                .bg(c(SURFACE_HIER))
+                .shadow(gpui_kit_material::tokens::elevation::level2());
+            for r in QUICK_REACTIONS {
+                let evc = ev.clone();
+                pill = pill.child(
+                    div()
+                        .id(SharedString::from(format!("pick-{key}-{r}")))
+                        .size(px(40.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(22.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c(SELECTED)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_reaction(src, &evc, r);
+                            this.react_open = None;
+                            cx.notify();
+                        }))
+                        .child(r),
+                );
+            }
+            pill = pill.child(IconButton::new(
+                SharedString::from(format!("pick-more-{key}")),
+                sym("add_reaction"),
+                "More reactions",
+            ));
+            let pill = div()
+                .absolute()
+                .top(px(-28.))
+                .map(|d| if own { d.right(px(0.)) } else { d.left(px(0.)) })
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.react_open = None;
+                    cx.notify();
+                }))
+                .child(pill);
+            enter(pill, SharedString::from(format!("picker-{key}")), 8.)
+        });
+
         // The bubble: own messages on the right in the primary container, others on the left on a
         // raised surface. Large corners, except small ones on the sender's side where the bubble
         // joins the previous or next one in its group.
@@ -845,15 +915,6 @@ impl ChatView {
         const SMALL: f32 = 6.;
         let (top_join, bottom_join) = (if grouped { SMALL } else { BIG }, if grouped_next { SMALL } else { BIG });
         let (tl, tr, bl, br) = if own { (BIG, top_join, BIG, bottom_join) } else { (top_join, BIG, bottom_join, BIG) };
-        let time_el = (!grouped_next).then(|| {
-            div()
-                .flex()
-                .justify_end()
-                .text_size(px(11.))
-                .text_color(c(if own { ON_PRIMARY_CONT } else { ON_VAR }))
-                .opacity(0.8)
-                .child(time.clone())
-        });
         let bubble = div()
             .min_w(px(0.))
             .flex()
@@ -869,19 +930,17 @@ impl ChatView {
                 _ => d.px(px(14.)).py(px(8.)).bg(c(if own { PRIMARY_CONT } else { SURFACE_HI })),
             })
             .children(quote)
-            .child(body)
-            .children(time_el);
-        // The toolbar floats beside the bubble, level with its top: to the right of others'
-        // messages, to the left of your own (the side with room).
-        let bar = bar.top(px(rise)).map(|b| {
-            if own {
-                b.right(gpui::relative(1.)).mr(px(8.))
-            } else {
-                b.left(gpui::relative(1.)).ml(px(8.))
-            }
-        });
-        let bubble =
-            div().relative().max_w(gpui::relative(0.72)).flex().child(bubble).when(fade > 0.01, |d| d.child(bar));
+            .child(body);
+        let bubble = div()
+            .relative()
+            .max_w(gpui::relative(0.72))
+            .flex()
+            .child(bubble)
+            .when(fade > 0.01, |d| d.child(bar))
+            .children(picker);
+        // Time under the last bubble of a group, on the sender's side.
+        let time_el = (!grouped_next)
+            .then(|| div().px(px(4.)).pt(px(2.)).text_size(px(11.)).text_color(c(ON_VAR)).child(time.clone()));
         let column = div()
             .flex()
             .flex_col()
@@ -922,7 +981,8 @@ impl ChatView {
                 )
             })
             .child(bubble)
-            .children(reactions);
+            .children(reactions)
+            .children(time_el);
         let hover_key = key.clone();
         let row = div()
             .id(group.clone())
@@ -942,9 +1002,7 @@ impl ChatView {
             .gap(px(8.))
             .px(px(12.))
             .pt(px(if grouped { 2. } else { 12. }))
-            .pb(px(if grouped_next { 0. } else { 2. }))
-            .rounded(px(16.))
-            .bg(mix(c(ColorRole::SURFACE_CONTAINER_LOW).opacity(0.), c(ColorRole::SURFACE_CONTAINER_LOW), highlight));
+            .pb(px(if grouped_next { 0. } else { 2. }));
         // Others' avatar sits beside the last bubble of their group.
         let row = if own {
             row.child(column)
@@ -957,7 +1015,8 @@ impl ChatView {
                 _ => None,
             };
             let image = self.avatars.update(cx, |a, cx| a.get(account, url.as_deref(), cx));
-            row.child(avatar_or_image(image, &sender, &name, 32.)).child(column)
+            // Level with the bottom of the bubble, above the time line.
+            row.child(div().flex_none().mb(px(18.)).child(avatar_or_image(image, &sender, &name, 32.))).child(column)
         };
         // Full-width row inside an 8 px gutter, so the toolbar always sits at the right edge,
         // however short the message is.
@@ -1012,19 +1071,15 @@ pub(crate) fn sniff_format(b: &[u8]) -> Option<ImageFormat> {
 }
 
 fn divider(label: String, accent: bool) -> gpui::Div {
-    let line = if accent { DANGER } else { OUTLINE };
-    // Centred label between two rules, across the whole timeline (Discord-style).
+    // A centred label across the timeline, no rules.
     typo(div(), TypeRole::LabelMedium)
         .w_full()
         .flex()
-        .items_center()
-        .gap(px(12.))
+        .justify_center()
         .px(px(24.))
         .py(px(10.))
         .text_color(c(if accent { DANGER } else { ON_MUTED }))
-        .child(div().flex_1().h(px(1.)).bg(c(line)))
-        .child(div().flex_none().child(label))
-        .child(div().flex_1().h(px(1.)).bg(c(line)))
+        .child(label)
 }
 
 impl Render for ChatView {
@@ -1218,6 +1273,36 @@ impl Render for ChatView {
 
         let composer = div().mx(px(8.)).mb(px(8.)).flex().items_end().child(field).child(slot);
 
-        div().size_full().flex().flex_col().child(header).child(body).child(composer)
+        // Deleting asks first.
+        let confirm = self.confirm_delete.clone().map(|(src, item)| {
+            MaterialDialog::new("confirm-delete")
+                .modal(true)
+                .width(360.)
+                .headline("Delete message?")
+                .supporting_text("It will be removed for everyone in the conversation.")
+                .on_dismiss({
+                    let this = cx.entity().downgrade();
+                    move |_, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.confirm_delete = None;
+                            cx.notify();
+                        });
+                    }
+                })
+                .action(MaterialButton::new("delete-cancel").variant(ButtonVariant::Text).child("Cancel").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.confirm_delete = None;
+                        cx.notify();
+                    }),
+                ))
+                .action(
+                    MaterialButton::new("delete-confirm")
+                        .variant(ButtonVariant::Filled)
+                        .child("Delete")
+                        .on_click(cx.listener(move |this, _, _, cx| this.delete(src, &item, cx))),
+                )
+        });
+
+        div().size_full().flex().flex_col().child(header).child(body).child(composer).children(confirm)
     }
 }

@@ -1442,16 +1442,28 @@ impl Render for AppView {
             .when_some(self.verify.as_ref(), |d, v| d.child(self.render_verify(v, cx)))
             .children(self.closing.iter().cloned())
             .when_some(self.toast.clone(), |d, t| {
-                // Top centre; stays until dismissed.
-                d.child(div().absolute().top(px(16.)).left_0().right_0().flex().justify_center().child(
-                    Snackbar::new("toast", t).open(true).duration(SnackbarDuration::Indefinite).close(
-                        "Dismiss",
-                        cx.listener(|this, _, _, cx| {
-                            this.toast = None;
-                            cx.notify();
-                        }),
+                // Top centre; dismisses itself after the short duration (or with its close button).
+                let this = cx.entity().downgrade();
+                d.child(
+                    div().absolute().top(px(16.)).left_0().right_0().flex().justify_center().child(
+                        Snackbar::new("toast", t)
+                            .open(true)
+                            .duration(SnackbarDuration::Short)
+                            .close(
+                                "Dismiss",
+                                cx.listener(|this, _, _, cx| {
+                                    this.toast = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .on_dismiss(move |_, cx| {
+                                let _ = this.update(cx, |this, cx| {
+                                    this.toast = None;
+                                    cx.notify();
+                                });
+                            }),
                     ),
-                ))
+                )
             })
     }
 }
