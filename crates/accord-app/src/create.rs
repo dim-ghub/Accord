@@ -27,11 +27,14 @@ enum Mode {
     Room,
     Space,
     Join,
+    Dm,
 }
 
 enum Msg {
     Error(String),
     Done(RoomKey, bool),
+    /// Search results for query number `.0`.
+    Results(u64, Vec<accord_core::UserSearchResult>),
 }
 
 pub struct CreateView {
@@ -49,6 +52,9 @@ pub struct CreateView {
     name: Entity<InputState>,
     topic: Entity<InputState>,
     address: Entity<InputState>,
+    people: Entity<InputState>,
+    results: Vec<accord_core::UserSearchResult>,
+    search_gen: u64,
     tx: mpsc::UnboundedSender<Msg>,
     /// False while the dialog plays its close motion.
     open: bool,
@@ -69,10 +75,20 @@ impl CreateView {
         cx.spawn(async move |this, cx| {
             while let Some(msg) = rx.next().await {
                 let alive = this.update(cx, |this, cx| {
-                    this.working = false;
                     match msg {
-                        Msg::Error(e) => this.error = Some(e),
-                        Msg::Done(key, space) => cx.emit(CreateEvent::Done { key, space }),
+                        Msg::Error(e) => {
+                            this.working = false;
+                            this.error = Some(e)
+                        }
+                        Msg::Done(key, space) => {
+                            this.working = false;
+                            cx.emit(CreateEvent::Done { key, space })
+                        }
+                        Msg::Results(generation, results) => {
+                            if generation == this.search_gen {
+                                this.results = results;
+                            }
+                        }
                     }
                     cx.notify();
                 });
@@ -96,6 +112,14 @@ impl CreateView {
                 accounts.iter().find(|a| !accord_core::beeper::is_beeper_user(&a.meta.user_id)).map(|a| a.meta.id)
             })
             .or_else(|| accounts.first().map(|a| a.meta.id));
+        // Search the directory as the person types (debounced).
+        let people = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe(&people, |this: &mut Self, _, ev: &gpui_kit::component::input::InputEvent, cx| {
+            if matches!(ev, gpui_kit::component::input::InputEvent::Change) {
+                this.search(cx);
+            }
+        })
+        .detach();
         Self {
             mgr,
             rt,
@@ -110,6 +134,9 @@ impl CreateView {
             name: cx.new(|cx| InputState::new(window, cx)),
             topic: cx.new(|cx| InputState::new(window, cx)),
             address: cx.new(|cx| InputState::new(window, cx)),
+            people,
+            results: Vec::new(),
+            search_gen: 0,
             tx,
             open: true,
         }
@@ -141,6 +168,12 @@ impl CreateView {
         let name = self.name.read(cx).value().to_string();
         let topic = self.topic.read(cx).value().to_string();
         let address = self.address.read(cx).value().trim().to_owned();
+        let people = self.people.read(cx).value().trim().to_owned();
+        if mode_is_dm(self.mode) && !people.starts_with('@') && !people.contains("matrix.to") {
+            self.error = Some("Pick someone from the list, or type their full ID (@name:server)".into());
+            cx.notify();
+            return;
+        }
         let parent = self
             .parent
             .as_ref()
@@ -165,7 +198,24 @@ impl CreateView {
                     account.create(&name, Some(&topic), encrypted, false, parent.as_deref()).await.map(|id| (id, false))
                 }
                 Mode::Space => account.create_space(&name, Some(&topic), parent.as_deref()).await.map(|id| (id, true)),
-                Mode::Join => account.join(&address, &[]).await.map(|r| (r.room_id().to_owned(), r.is_space())),
+                Mode::Join => {
+                    // A matrix.to link or matrix: URI brings its own servers to join through.
+                    let (target, via) = match accord_core::parse_matrix_link(&address) {
+                        Some(link) if link.room().is_some() => {
+                            (link.room().unwrap_or_default().to_owned(), link.via().to_vec())
+                        }
+                        _ => (address.clone(), Vec::new()),
+                    };
+                    let via: Vec<&str> = via.iter().map(String::as_str).collect();
+                    account.join(&target, &via).await.map(|r| (r.room_id().to_owned(), r.is_space()))
+                }
+                Mode::Dm => {
+                    let user = match accord_core::parse_matrix_link(&people) {
+                        Some(accord_core::MatrixLink::User(u)) => u,
+                        _ => people.clone(),
+                    };
+                    account.open_dm(&user).await.map(|id| (id, false))
+                }
                 Mode::Menu => return,
             };
             let _ = tx.unbounded_send(match res {
@@ -174,6 +224,32 @@ impl CreateView {
             });
         });
         cx.notify();
+    }
+
+    /// Look people up in the user directory of the chosen account, 300 ms after the last key.
+    fn search(&mut self, cx: &mut Context<Self>) {
+        self.search_gen += 1;
+        let generation = self.search_gen;
+        let term = self.people.read(cx).value().trim().to_owned();
+        let Some(account) = self.account.and_then(|id| self.mgr.account(&id).ok()) else { return };
+        if term.len() < 2 {
+            self.results.clear();
+            cx.notify();
+            return;
+        }
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            if let Ok(results) = account.search_users(&term, 10).await {
+                let _ = tx.unbounded_send(Msg::Results(generation, results));
+            }
+        });
+    }
+
+    /// Start a DM with `user` (a result was picked).
+    fn message(&mut self, user: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.people.update(cx, |s, cx| s.set_value(user, window, cx));
+        self.submit(cx);
     }
 
     fn choice(
@@ -279,6 +355,10 @@ impl CreateView {
     }
 }
 
+fn mode_is_dm(mode: Mode) -> bool {
+    mode == Mode::Dm
+}
+
 impl Render for CreateView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut body = div().flex().flex_col().gap(px(16.)).w_full().px(px(24.));
@@ -287,6 +367,7 @@ impl Render for CreateView {
             Mode::Room => ("Create a room", Some("Create")),
             Mode::Space => ("Create a space", Some("Create")),
             Mode::Join => ("Join a room or space", Some("Join")),
+            Mode::Dm => ("Start a conversation", Some("Message")),
         };
         match self.mode {
             Mode::Menu => {
@@ -314,6 +395,14 @@ impl Render for CreateView {
                             cx,
                         ))
                         .child(self.choice(
+                            "c-dm",
+                            "person_add",
+                            "Start a conversation",
+                            "Find someone by name or Matrix ID",
+                            Mode::Dm,
+                            cx,
+                        ))
+                        .child(self.choice(
                             "c-join",
                             "travel_explore",
                             "Join by address",
@@ -336,8 +425,32 @@ impl Render for CreateView {
                     body = body.child(p);
                 }
             }
+            Mode::Dm => {
+                body = body.child(field("dm-people", "Name or Matrix ID", &self.people));
+                let n = self.results.len();
+                if n > 0 {
+                    let mut list = div().flex().flex_col().gap(px(2.));
+                    for (i, u) in self.results.iter().enumerate() {
+                        let id = u.user_id.clone();
+                        let name = u.display_name.clone().unwrap_or_else(|| u.user_id.clone());
+                        list = list.child(
+                            ListItem::new(SharedString::from(format!("dm-{}", u.user_id)), name.clone())
+                                .supporting(u.user_id.clone())
+                                .leading(ListLeading::Monogram(initials(&name)))
+                                .density(ListDensity::Compact)
+                                .segment(list_corners(i, n))
+                                .container(SURFACE_HI)
+                                .on_click(cx.listener(move |this, _, window, cx| this.message(id.clone(), window, cx))),
+                        );
+                    }
+                    body = body.child(list);
+                }
+                if let Some(p) = self.account_picker(cx) {
+                    body = body.child(p);
+                }
+            }
             Mode::Join => {
-                body = body.child(field("join-address", "Address", &self.address));
+                body = body.child(field("join-address", "Address or link", &self.address));
                 if let Some(p) = self.account_picker(cx) {
                     body = body.child(p);
                 }

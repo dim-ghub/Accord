@@ -16,9 +16,9 @@ use tokio::runtime::Handle;
 
 use gpui_kit_material::{
     prelude::{
-        Avatar, ButtonVariant, ConnectedButtonGroup, ExtendedFab, GroupSelection, IconButton, ListDensity, ListItem,
-        ListLeading, LoadingIndicator, MaterialButton, MaterialContextMenu, MaterialDialog, MaterialMenu,
-        MaterialMenuItem, MaterialTooltip, Snackbar, SnackbarDuration,
+        Avatar, ButtonVariant, ConnectedButtonGroup, ExtendedFab, FilterChip, GroupSelection, IconButton, ListDensity,
+        ListItem, ListLeading, LoadingIndicator, MaterialButton, MaterialContextMenu, MaterialDialog, MaterialMenu,
+        MaterialMenuItem, MaterialTooltip, MenuGroup, Snackbar, SnackbarDuration, TextField,
     },
     shapes::{MaterialShape, ShapeKind},
     tokens::shape::{list_corners, OuterCorners},
@@ -78,6 +78,14 @@ pub struct AppView {
     /// The room row under the pointer (its hover layer fades in).
     room_hover: Option<RoomKey>,
     panel_hover: bool,
+    /// Room waiting for the leave confirmation.
+    confirm_leave: Option<RoomSummary>,
+    filter: RoomFilter,
+    /// The window's root focus, so app-wide shortcuts (Ctrl+K) reach this view.
+    focus: gpui::FocusHandle,
+    /// Ctrl+K quick switcher: its search field and highlighted result.
+    quick: Option<(Entity<gpui_kit::component::input::InputState>, Subscription)>,
+    quick_sel: usize,
     /// Bumped on every rail selection, so the panel's content plays its entrance.
     nav_gen: u64,
     login: Option<(Entity<LoginView>, Subscription)>,
@@ -94,7 +102,9 @@ pub struct AppView {
 }
 
 impl AppView {
-    pub fn new(mgr: Arc<AccountManager>, rt: Handle, demo: bool, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(mgr: Arc<AccountManager>, rt: Handle, demo: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         // Inbox changes → re-read (coalesced to ~10 fps).
         let mut sub = mgr.inbox().subscribe();
         cx.spawn(async move |this, cx| {
@@ -192,6 +202,11 @@ impl AppView {
             rail_hover: None,
             room_hover: None,
             panel_hover: false,
+            confirm_leave: None,
+            filter: RoomFilter::All,
+            focus,
+            quick: None,
+            quick_sel: 0,
             nav_gen: 0,
             login: None,
             create: None,
@@ -331,6 +346,114 @@ impl AppView {
             });
         })
         .detach();
+    }
+
+    /// Ctrl+K: jump to any conversation on any account by name.
+    fn open_quick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx));
+        // Focus the field once the dialog has opened (the dialog moves focus into itself first).
+        let field = input.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            cx.background_executor().timer(Duration::from_millis(60)).await;
+            let _ = cx.update(|window, cx| field.update(cx, |s, cx| s.focus(window, cx)));
+        })
+        .detach();
+        let sub =
+            cx.subscribe_in(&input, window, |this, _, ev: &gpui_kit::component::input::InputEvent, window, cx| {
+                use gpui_kit::component::input::InputEvent;
+                match ev {
+                    InputEvent::Change => {
+                        this.quick_sel = 0;
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        if let Some(r) = this.quick_results(cx).get(this.quick_sel).cloned() {
+                            this.close_quick(window, cx);
+                            this.wait_and_open(r.key, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            });
+        self.quick = Some((input, sub));
+        self.quick_sel = 0;
+        cx.notify();
+    }
+
+    fn close_quick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Conversations matching the quick switcher's text, best first.
+    fn quick_results(&self, cx: &gpui::App) -> Vec<RoomSummary> {
+        let Some((input, _)) = &self.quick else { return Vec::new() };
+        let q = input.read(cx).value().trim().to_lowercase();
+        let mut rooms =
+            self.mgr.inbox().snapshot(&InboxFilter { query: (!q.is_empty()).then(|| q.clone()), ..Default::default() });
+        // Names that start with the query first, then the rest by activity (already sorted).
+        rooms.sort_by_key(|r| !r.name.to_lowercase().starts_with(&q));
+        rooms.truncate(8);
+        rooms
+    }
+
+    fn render_quick(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (input, _) = self.quick.as_ref()?;
+        let results = self.quick_results(cx);
+        let n = results.len();
+        let mut list = div().flex().flex_col().gap(px(2.));
+        for (i, r) in results.iter().enumerate() {
+            let key = r.key.clone();
+            let account = self.accounts.iter().find(|a| a.meta.id == r.key.account).map(|a| a.meta.label.clone());
+            let sub = match (&r.bridge, account) {
+                (Some(b), Some(a)) => format!("{} · {a}", b.network_name),
+                (None, Some(a)) => a,
+                (Some(b), None) => b.network_name.clone(),
+                (None, None) => String::new(),
+            };
+            list = list.child(
+                ListItem::new(SharedString::from(format!("quick-{}", r.key)), r.name.clone())
+                    .supporting(sub)
+                    .leading(ListLeading::Monogram(initials(&r.name)))
+                    .density(ListDensity::Compact)
+                    .segment(list_corners(i, n))
+                    .container(SURFACE_HI)
+                    .selected(i == self.quick_sel)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.close_quick(window, cx);
+                        this.wait_and_open(key.clone(), cx);
+                    })),
+            );
+        }
+        let this = cx.entity().downgrade();
+        Some(
+            MaterialDialog::new("quick-switcher")
+                .modal(true)
+                .width(560.)
+                .headline("Jump to a conversation")
+                .content(
+                    div()
+                        .px(px(24.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                            let n = this.quick_results(cx).len().max(1);
+                            match ev.keystroke.key.as_str() {
+                                "down" => this.quick_sel = (this.quick_sel + 1) % n,
+                                "up" => this.quick_sel = (this.quick_sel + n - 1) % n,
+                                _ => return,
+                            }
+                            cx.notify();
+                        }))
+                        .child(TextField::new("quick-field", input).outlined().label("Search all accounts").w_full())
+                        .child(list),
+                )
+                .on_dismiss(move |window, cx| {
+                    let _ = this.update(cx, |this, cx| this.close_quick(window, cx));
+                }),
+        )
     }
 
     /// The rail's "+": create a room or space (inside the space being viewed, if any), or join one.
@@ -848,80 +971,126 @@ impl AppView {
             .when_some(trailing, |d, (t, mention)| d.child(count_pill(t, mention)));
 
         // Right-click: Material context menu (it plays its own reveal motion).
-        let menu = self.room_menu(r);
+        let menu = self.room_menu(r, cx);
         div()
             .relative()
             .child(MaterialContextMenu::new(SharedString::from(format!("room-menu-{}", r.key)), menu))
             .child(row)
     }
 
-    /// The room context menu's builder: read state, favourite, mute and leave.
-    fn room_menu(&self, r: &RoomSummary) -> impl Fn(&mut Window, &mut gpui::App) -> MaterialMenu + 'static {
+    /// An invitation: who or what it is, with Accept and Decline.
+    fn invite_row(&self, r: &RoomSummary, corners: OuterCorners, cx: &mut Context<Self>) -> impl IntoElement {
+        const OUTER: f32 = 16.;
+        const INNER: f32 = 4.;
+        let radius = |outer: bool| px(if outer { OUTER } else { INNER });
+        let image = self.avatars.update(cx, |a, cx| a.get(r.key.account, r.avatar_url.as_deref(), cx));
+        let (k1, k2) = (r.key.clone(), r.key.clone());
+        let (mgr, rt) = (self.mgr.clone(), self.rt.clone());
+        let (mgr2, rt2) = (self.mgr.clone(), self.rt.clone());
+        div()
+            .w_full()
+            .px(px(12.))
+            .py(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .bg(c(SURFACE_HI))
+            .rounded_tl(radius(corners[0]))
+            .rounded_tr(radius(corners[1]))
+            .rounded_br(radius(corners[2]))
+            .rounded_bl(radius(corners[3]))
+            .child(avatar_or_image(image, r.key.room.as_str(), &r.name, 40.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(typo(div().truncate(), TypeRole::BodyLarge).child(r.name.clone()))
+                    .child(typo(div().truncate().text_color(c(ON_VAR)), TypeRole::BodyMedium).child(if r.is_dm {
+                        "Wants to chat"
+                    } else {
+                        "Invited you"
+                    })),
+            )
+            .child(
+                IconButton::new(SharedString::from(format!("decline-{}", r.key)), sym("close"), "Decline")
+                    .on_click(move |_, _, _| run_room_action(&mgr, &rt, k1.clone(), RoomAction::Decline)),
+            )
+            .child(
+                IconButton::new(SharedString::from(format!("accept-{}", r.key)), sym("check"), "Accept")
+                    .variant(gpui_kit_material::prelude::IconButtonVariant::Filled)
+                    .on_click(move |_, _, _| run_room_action(&mgr2, &rt2, k2.clone(), RoomAction::Accept)),
+            )
+    }
+
+    /// The room context menu's builder: read state, favourite, low priority, notification level,
+    /// copy link and leave.
+    fn room_menu(
+        &self,
+        r: &RoomSummary,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&mut Window, &mut gpui::App) -> MaterialMenu + 'static {
         use accord_core::RoomNotificationMode as Mode;
         let (mgr, rt, key) = (self.mgr.clone(), self.rt.clone(), r.key.clone());
-        let (unread, favourite) = (r.has_unread(), r.is_favourite);
-        let muted = r.notification_mode == Some(Mode::Mute);
+        let (unread, favourite, low) = (r.has_unread(), r.is_favourite, r.is_low_priority);
+        let mode = r.notification_mode;
+        let link =
+            format!("https://matrix.to/#/{}", r.canonical_alias.clone().unwrap_or_else(|| r.key.room.to_string()));
+        let this = cx.entity().downgrade();
+        let summary = r.clone();
         move |_, _| {
-            // Each item runs one account action on the backend.
-            let act =
-                |label: &str,
-                 ic: &str,
-                 f: fn(Arc<accord_core::Account>, RoomKey) -> futures::future::BoxFuture<'static, ()>| {
-                    let (mgr, rt, key) = (mgr.clone(), rt.clone(), key.clone());
-                    MaterialMenuItem::new(label.to_owned()).leading(icon(ic, 20., ON_VAR)).on_click(move |_, _, _| {
-                        if let Ok(a) = mgr.account(&key.account) {
-                            rt.spawn(f(a, key.clone()));
-                        }
-                    })
-                };
-            let mut menu = MaterialMenu::new(SharedString::from(format!("room-menu-items-{key}"))).width(240.);
-            menu = menu.item(if unread {
-                act("Mark as read", "mark_chat_read", |a, k| {
-                    Box::pin(async move {
-                        let _ = a.mark_room_read(&k.room).await;
-                    })
-                })
-            } else {
-                act("Mark as unread", "mark_chat_unread", |a, k| {
-                    Box::pin(async move {
-                        let _ = a.set_marked_unread(&k.room, true).await;
-                    })
-                })
-            });
-            menu = menu.item(if favourite {
-                act("Remove from favourites", "star", |a, k| {
-                    Box::pin(async move {
-                        let _ = a.set_favourite(&k.room, false).await;
-                    })
-                })
-            } else {
-                act("Favourite", "star", |a, k| {
-                    Box::pin(async move {
-                        let _ = a.set_favourite(&k.room, true).await;
-                    })
-                })
-            });
-            menu = menu.item(
-                (if muted {
-                    act("Unmute", "notifications", |a, k| {
-                        Box::pin(async move {
-                            let _ = a.set_notification_mode(&k.room, None).await;
-                        })
-                    })
-                } else {
-                    act("Mute", "notifications_off", |a, k| {
-                        Box::pin(async move {
-                            let _ = a.set_notification_mode(&k.room, Some(Mode::Mute)).await;
-                        })
-                    })
-                })
-                .divider(true),
-            );
-            menu.item(act("Leave", "logout", |a, k| {
-                Box::pin(async move {
-                    let _ = a.leave(&k.room).await;
-                })
-            }))
+            let act = |label: &str, ic: &str, action: RoomAction| {
+                let (mgr, rt, key) = (mgr.clone(), rt.clone(), key.clone());
+                MaterialMenuItem::new(label.to_owned())
+                    .leading(icon(ic, 20., ON_VAR))
+                    .on_click(move |_, _, _| run_room_action(&mgr, &rt, key.clone(), action.clone()))
+            };
+            let notify =
+                |label: &str, ic: &str, m: Option<Mode>| act(label, ic, RoomAction::Notify(m)).selected(mode == m);
+            let link = link.clone();
+            let (this, summary) = (this.clone(), summary.clone());
+            MaterialMenu::new(SharedString::from(format!("room-menu-items-{key}")))
+                .width(260.)
+                .group(MenuGroup::new().items([
+                    if unread {
+                        act("Mark as read", "mark_chat_read", RoomAction::MarkRead)
+                    } else {
+                        act("Mark as unread", "mark_chat_unread", RoomAction::MarkUnread)
+                    },
+                    if favourite {
+                        act("Remove from favourites", "star", RoomAction::Favourite(false))
+                    } else {
+                        act("Favourite", "star", RoomAction::Favourite(true))
+                    },
+                    if low {
+                        act("Remove from low priority", "low_priority", RoomAction::LowPriority(false))
+                    } else {
+                        act("Low priority", "low_priority", RoomAction::LowPriority(true))
+                    },
+                ]))
+                .group(MenuGroup::new().label("Notifications").items([
+                    notify("Default", "notifications", None),
+                    notify("All messages", "notifications_active", Some(Mode::AllMessages)),
+                    notify("Mentions only", "alternate_email", Some(Mode::MentionsAndKeywordsOnly)),
+                    notify("Mute", "notifications_off", Some(Mode::Mute)),
+                ]))
+                .group(MenuGroup::new().items(
+                    [
+                        MaterialMenuItem::new("Copy link").leading(icon("link", 20., ON_VAR)).on_click(
+                            move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone())),
+                        ),
+                        MaterialMenuItem::new("Leave").leading(icon("logout", 20., ON_VAR)).on_click(
+                            move |_, _, cx| {
+                                let summary = summary.clone();
+                                let _ = this.update(cx, |this, cx| {
+                                    this.confirm_leave = Some(summary);
+                                    cx.notify();
+                                });
+                            },
+                        ),
+                    ],
+                ))
         }
     }
 
@@ -970,32 +1139,81 @@ impl AppView {
 
         let mut list =
             div().id("room-list").flex_1().overflow_y_scroll().px(px(8.)).pb(px(8.)).flex().flex_col().gap(px(4.));
+        // The filter chips narrow every view the same way.
+        let filter = self.filter;
+        let shown: Vec<&RoomSummary> = self
+            .rooms
+            .iter()
+            .filter(|r| match filter {
+                RoomFilter::All => true,
+                RoomFilter::Unread => r.has_unread() || r.membership == accord_core::Membership::Invited,
+                RoomFilter::People => r.is_dm,
+                RoomFilter::Rooms => !r.is_dm,
+                RoomFilter::Favourites => r.is_favourite,
+            })
+            .collect();
+        let (invites, joined): (Vec<&RoomSummary>, Vec<&RoomSummary>) =
+            shown.into_iter().partition(|r| r.membership == accord_core::Membership::Invited);
+        if !invites.is_empty() {
+            list = list.child(section_label(format!("Invites · {}", invites.len()))).child(
+                div().flex().flex_col().gap(px(2.)).children(
+                    invites.iter().enumerate().map(|(i, r)| self.invite_row(r, list_corners(i, invites.len()), cx)),
+                ),
+            );
+        }
+        let favourites: Vec<&RoomSummary> = joined.iter().copied().filter(|r| r.is_favourite).collect();
+        let low: Vec<&RoomSummary> = joined.iter().copied().filter(|r| !r.is_favourite && r.is_low_priority).collect();
+        let rest: Vec<&RoomSummary> =
+            joined.iter().copied().filter(|r| !r.is_favourite && !r.is_low_priority).collect();
+        list = list.child(self.room_group(
+            if matches!(self.server, Server::Bridge(_)) { "Pinned" } else { "Favourites" },
+            &favourites,
+            window,
+            cx,
+        ));
         match &self.server {
             Server::Home => {
-                let (dms, rooms): (Vec<_>, Vec<_>) = self.rooms.iter().partition(|r| r.is_dm);
-                let invites = self.rooms.iter().filter(|r| r.membership == accord_core::Membership::Invited).count();
-                if invites > 0 {
-                    list = list.child(section_label(format!("Invites · {invites}")));
-                }
+                let (dms, rooms): (Vec<&RoomSummary>, Vec<&RoomSummary>) = rest.into_iter().partition(|r| r.is_dm);
                 list = list.child(self.room_group("Direct messages", &dms, window, cx));
                 list = list.child(self.room_group("Rooms not in a space", &rooms, window, cx));
             }
             Server::Bridge(_) => {
-                let pinned: Vec<&RoomSummary> = self.rooms.iter().filter(|r| r.is_favourite).collect();
-                let groups: Vec<&RoomSummary> =
-                    self.rooms.iter().filter(|r| !r.is_favourite && !r.is_dm && r.joined_members > 2).collect();
-                let dms: Vec<&RoomSummary> =
-                    self.rooms.iter().filter(|r| !r.is_favourite && (r.is_dm || r.joined_members <= 2)).collect();
-                list = list
-                    .child(self.room_group("Pinned", &pinned, window, cx))
-                    .child(self.room_group("Groups", &groups, window, cx))
-                    .child(self.room_group("Direct messages", &dms, window, cx));
+                let (dms, groups): (Vec<&RoomSummary>, Vec<&RoomSummary>) =
+                    rest.into_iter().partition(|r| r.is_dm || r.joined_members <= 2);
+                list = list.child(self.room_group("Groups", &groups, window, cx)).child(self.room_group(
+                    "Direct messages",
+                    &dms,
+                    window,
+                    cx,
+                ));
             }
             Server::Space(_) => {
-                let rooms: Vec<&RoomSummary> = self.rooms.iter().collect();
-                list = list.child(self.room_group("Rooms", &rooms, window, cx));
+                list = list.child(self.room_group("Rooms", &rest, window, cx));
             }
         }
+        list = list.child(self.room_group("Low priority", &low, window, cx));
+
+        let chip = |id: &'static str, label: &'static str, f: RoomFilter, this: gpui::WeakEntity<Self>| {
+            FilterChip::new(id, label).selected(filter == f).on_toggle(move |on, _, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.filter = if *on { f } else { RoomFilter::All };
+                    cx.notify();
+                });
+            })
+        };
+        let weak = cx.entity().downgrade();
+        let chips = div()
+            .id("room-filters")
+            .flex_none()
+            .flex()
+            .gap(px(6.))
+            .px(px(12.))
+            .pb(px(6.))
+            .flex_wrap()
+            .child(chip("f-unread", "Unread", RoomFilter::Unread, weak.clone()))
+            .child(chip("f-people", "People", RoomFilter::People, weak.clone()))
+            .child(chip("f-rooms", "Rooms", RoomFilter::Rooms, weak.clone()))
+            .child(chip("f-fav", "Favourites", RoomFilter::Favourites, weak));
 
         let header = match banner {
             None => {
@@ -1018,7 +1236,7 @@ impl AppView {
 
         // The content of the selected rail item fades and rises in whenever the selection changes.
         let content = enter(
-            div().flex_1().min_h(px(0.)).flex().flex_col().child(header).child(list),
+            div().flex_1().min_h(px(0.)).flex().flex_col().child(header).child(chips).child(list),
             ("panel-content", self.nav_gen as usize),
             16.,
         );
@@ -1391,6 +1609,49 @@ impl AppView {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum RoomFilter {
+    All,
+    Unread,
+    People,
+    Rooms,
+    Favourites,
+}
+
+/// A one-shot room action, run on the account that owns the room.
+#[derive(Clone)]
+enum RoomAction {
+    MarkRead,
+    MarkUnread,
+    Favourite(bool),
+    LowPriority(bool),
+    Notify(Option<accord_core::RoomNotificationMode>),
+    Leave,
+    Accept,
+    Decline,
+}
+
+fn run_room_action(mgr: &Arc<AccountManager>, rt: &Handle, key: RoomKey, action: RoomAction) {
+    let mgr = mgr.clone();
+    rt.spawn(async move {
+        let Ok(a) = mgr.account(&key.account) else { return };
+        let room = &key.room;
+        let result = match action {
+            RoomAction::MarkRead => a.mark_room_read(room).await,
+            RoomAction::MarkUnread => a.set_marked_unread(room, true).await,
+            RoomAction::Favourite(on) => a.set_favourite(room, on).await,
+            RoomAction::LowPriority(on) => a.set_low_priority(room, on).await,
+            RoomAction::Notify(mode) => a.set_notification_mode(room, mode).await,
+            RoomAction::Leave => a.leave(room).await,
+            RoomAction::Accept => a.accept_invite(room).await,
+            RoomAction::Decline => a.decline_invite(room).await,
+        };
+        if let Err(e) = result {
+            tracing::warn!("room action failed: {e}");
+        }
+    });
+}
+
 /// The conversation pane: a floating, rounded card. It paints its own background; GPUI clips
 /// children to rectangles only, so nothing inside may paint into its corners.
 fn card() -> gpui::Div {
@@ -1432,6 +1693,19 @@ impl Render for AppView {
             .size_full()
             .relative()
             .flex()
+            .track_focus(&self.focus)
+            // App-wide shortcuts, from wherever focus is.
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                let k = &ev.keystroke;
+                if (k.modifiers.control || k.modifiers.platform) && k.key == "k" {
+                    if this.quick.is_some() {
+                        this.close_quick(window, cx);
+                    } else {
+                        this.open_quick(window, cx);
+                    }
+                    cx.stop_propagation();
+                }
+            }))
             .bg(c(RAIL))
             .text_color(c(ON))
             .child(self.render_rail(window, cx))
@@ -1441,6 +1715,49 @@ impl Render for AppView {
             .when_some(self.create.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(v))
             .when_some(self.verify.as_ref(), |d, v| d.child(self.render_verify(v, cx)))
             .children(self.closing.iter().cloned())
+            .children(self.render_quick(cx))
+            .when_some(self.confirm_leave.clone(), |d, r| {
+                let this = cx.entity().downgrade();
+                d.child(
+                    MaterialDialog::new("confirm-leave")
+                        .modal(true)
+                        .width(380.)
+                        .headline(format!("Leave {}?", r.name))
+                        .supporting_text(if r.is_dm {
+                            "The conversation disappears from your list. You can be invited back."
+                        } else {
+                            "You will need an invite or the address to join again."
+                        })
+                        .on_dismiss(move |_, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                this.confirm_leave = None;
+                                cx.notify();
+                            });
+                        })
+                        .action(
+                            MaterialButton::new("leave-cancel").variant(ButtonVariant::Text).child("Cancel").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.confirm_leave = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .action(
+                            MaterialButton::new("leave-confirm")
+                                .variant(ButtonVariant::Filled)
+                                .child("Leave")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    run_room_action(&this.mgr, &this.rt, r.key.clone(), RoomAction::Leave);
+                                    if this.room.as_ref() == Some(&r.key) {
+                                        this.room = None;
+                                        this.chat = None;
+                                    }
+                                    this.confirm_leave = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .when_some(self.toast.clone(), |d, t| {
                 // Top centre; dismisses itself after the short duration (or with its close button).
                 let this = cx.entity().downgrade();

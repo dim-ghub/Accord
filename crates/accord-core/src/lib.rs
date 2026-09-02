@@ -19,6 +19,7 @@ mod config;
 mod encryption;
 mod error;
 mod inbox;
+mod links;
 mod manager;
 pub mod media;
 mod notifications;
@@ -36,6 +37,7 @@ pub use config::{BackendConfig, OAuthClientConfig, SyncPreference};
 pub use encryption::{EncryptionStatus, RecoveryStatus, SasEmoji, VerificationOutcome};
 pub use error::{Error, Result};
 pub use inbox::{AccountUnread, InboxFilter, NetworkSummary, RoomRead, UnifiedInbox, UnreadTotals};
+pub use links::{parse_matrix_link, MatrixLink};
 pub use manager::{AccountManager, BackendEvent};
 pub use notifications::{
     DisplayNotification, IncomingNotification, NotificationKind, NotificationLine, NotificationResponse,
