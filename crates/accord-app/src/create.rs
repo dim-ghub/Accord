@@ -28,6 +28,7 @@ enum Mode {
     Space,
     Join,
     Dm,
+    Explore,
 }
 
 enum Msg {
@@ -35,6 +36,10 @@ enum Msg {
     Done(RoomKey, bool),
     /// Search results for query number `.0`.
     Results(u64, Vec<accord_core::UserSearchResult>),
+    /// Directory results for query number `.0`.
+    Rooms(u64, Vec<accord_core::PublicRoom>),
+    /// A knock was sent.
+    Knocked,
 }
 
 pub struct CreateView {
@@ -54,7 +59,12 @@ pub struct CreateView {
     address: Entity<InputState>,
     people: Entity<InputState>,
     results: Vec<accord_core::UserSearchResult>,
+    directory: Entity<InputState>,
+    directory_server: Entity<InputState>,
+    rooms: Vec<accord_core::PublicRoom>,
+    rooms_loading: bool,
     search_gen: u64,
+    notice: Option<String>,
     tx: mpsc::UnboundedSender<Msg>,
     /// False while the dialog plays its close motion.
     open: bool,
@@ -89,6 +99,17 @@ impl CreateView {
                                 this.results = results;
                             }
                         }
+                        Msg::Rooms(generation, rooms) => {
+                            if generation == this.search_gen {
+                                this.rooms = rooms;
+                                this.rooms_loading = false;
+                            }
+                        }
+                        Msg::Knocked => {
+                            this.working = false;
+                            this.error = None;
+                            this.notice = Some("Request sent. You'll be let in when someone accepts it.".into());
+                        }
                     }
                     cx.notify();
                 });
@@ -114,6 +135,16 @@ impl CreateView {
             .or_else(|| accounts.first().map(|a| a.meta.id));
         // Search the directory as the person types (debounced).
         let people = cx.new(|cx| InputState::new(window, cx));
+        let directory = cx.new(|cx| InputState::new(window, cx));
+        let directory_server = cx.new(|cx| InputState::new(window, cx));
+        for input in [&directory, &directory_server] {
+            cx.subscribe(input, |this: &mut Self, _, ev: &gpui_kit::component::input::InputEvent, cx| {
+                if matches!(ev, gpui_kit::component::input::InputEvent::Change) {
+                    this.search_directory(cx);
+                }
+            })
+            .detach();
+        }
         cx.subscribe(&people, |this: &mut Self, _, ev: &gpui_kit::component::input::InputEvent, cx| {
             if matches!(ev, gpui_kit::component::input::InputEvent::Change) {
                 this.search(cx);
@@ -136,6 +167,11 @@ impl CreateView {
             address: cx.new(|cx| InputState::new(window, cx)),
             people,
             results: Vec::new(),
+            directory,
+            directory_server,
+            rooms: Vec::new(),
+            rooms_loading: false,
+            notice: None,
             search_gen: 0,
             tx,
             open: true,
@@ -145,6 +181,10 @@ impl CreateView {
     fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.mode = mode;
         self.error = None;
+        self.notice = None;
+        if mode == Mode::Explore && self.rooms.is_empty() {
+            self.search_directory(cx);
+        }
         cx.notify();
     }
 
@@ -216,7 +256,7 @@ impl CreateView {
                     };
                     account.open_dm(&user).await.map(|id| (id, false))
                 }
-                Mode::Menu => return,
+                Mode::Menu | Mode::Explore => return,
             };
             let _ = tx.unbounded_send(match res {
                 Ok((id, space)) => Msg::Done(RoomKey::new(account_id, id), space),
@@ -244,6 +284,58 @@ impl CreateView {
                 let _ = tx.unbounded_send(Msg::Results(generation, results));
             }
         });
+    }
+
+    /// Search the public room directory (the account's own server, or the one typed).
+    fn search_directory(&mut self, cx: &mut Context<Self>) {
+        self.search_gen += 1;
+        let generation = self.search_gen;
+        let term = self.directory.read(cx).value().trim().to_owned();
+        let server = self.directory_server.read(cx).value().trim().to_owned();
+        let Some(account) = self.account.and_then(|id| self.mgr.account(&id).ok()) else { return };
+        self.rooms_loading = true;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let server = Some(server.as_str()).filter(|s| !s.is_empty());
+            match account.search_public_rooms(server, &term, 30).await {
+                Ok(rooms) => {
+                    let _ = tx.unbounded_send(Msg::Rooms(generation, rooms));
+                }
+                Err(e) => {
+                    let _ = tx.unbounded_send(Msg::Rooms(generation, Vec::new()));
+                    let _ = tx.unbounded_send(Msg::Error(e.to_string()));
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    /// Join a directory room, or ask to join one that is not open.
+    fn join_public(&mut self, room: accord_core::PublicRoom, cx: &mut Context<Self>) {
+        let Some(account_id) = self.account else { return };
+        let Ok(account) = self.mgr.account(&account_id) else { return };
+        let server = self.directory_server.read(cx).value().trim().to_owned();
+        let tx = self.tx.clone();
+        self.working = true;
+        self.error = None;
+        self.rt.spawn(async move {
+            let target = room.alias.clone().unwrap_or_else(|| room.room_id.clone());
+            let via: Vec<&str> = Some(server.as_str()).filter(|s| !s.is_empty()).into_iter().collect();
+            let msg = if room.open {
+                match account.join(&target, &via).await {
+                    Ok(r) => Msg::Done(RoomKey::new(account_id, r.room_id().to_owned()), r.is_space()),
+                    Err(e) => Msg::Error(e.to_string()),
+                }
+            } else {
+                match account.knock(&target, &via, None).await {
+                    Ok(()) => Msg::Knocked,
+                    Err(e) => Msg::Error(e.to_string()),
+                }
+            };
+            let _ = tx.unbounded_send(msg);
+        });
+        cx.notify();
     }
 
     /// Start a DM with `user` (a result was picked).
@@ -368,6 +460,7 @@ impl Render for CreateView {
             Mode::Space => ("Create a space", Some("Create")),
             Mode::Join => ("Join a room or space", Some("Join")),
             Mode::Dm => ("Start a conversation", Some("Message")),
+            Mode::Explore => ("Explore public rooms", None),
         };
         match self.mode {
             Mode::Menu => {
@@ -400,6 +493,14 @@ impl Render for CreateView {
                             "Start a conversation",
                             "Find someone by name or Matrix ID",
                             Mode::Dm,
+                            cx,
+                        ))
+                        .child(self.choice(
+                            "c-explore",
+                            "explore",
+                            "Explore public rooms",
+                            "Browse a server's room directory",
+                            Mode::Explore,
                             cx,
                         ))
                         .child(self.choice(
@@ -449,6 +550,59 @@ impl Render for CreateView {
                     body = body.child(p);
                 }
             }
+            Mode::Explore => {
+                body = body.child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(div().flex_1().child(field("dir-term", "Search", &self.directory)))
+                        .child(div().w(px(160.)).child(field(
+                            "dir-server",
+                            "Server (optional)",
+                            &self.directory_server,
+                        ))),
+                );
+                if self.rooms_loading && self.rooms.is_empty() {
+                    body = body.child(
+                        div()
+                            .flex()
+                            .justify_center()
+                            .py(px(16.))
+                            .child(LoadingIndicator::new("dir-loading", "Loading")),
+                    );
+                }
+                let n = self.rooms.len();
+                let mut list = div().id("dir-list").max_h(px(360.)).overflow_y_scroll().flex().flex_col().gap(px(2.));
+                for (i, r) in self.rooms.iter().enumerate() {
+                    let name = r.name.clone().or_else(|| r.alias.clone()).unwrap_or_else(|| r.room_id.clone());
+                    let mut sub = format!("{} members", r.members);
+                    if r.is_space {
+                        sub = format!("Space · {sub}");
+                    }
+                    if let Some(t) = &r.topic {
+                        sub = format!("{sub} · {}", t.lines().next().unwrap_or_default());
+                    }
+                    let room = r.clone();
+                    list = list.child(
+                        ListItem::new(SharedString::from(format!("dir-{}", r.room_id)), name.clone())
+                            .supporting(sub)
+                            .leading(ListLeading::Monogram(initials(&name)))
+                            .trailing_text(if r.open { "Join" } else { "Request to join" })
+                            .density(ListDensity::Compact)
+                            .segment(list_corners(i, n))
+                            .container(SURFACE_HI)
+                            .on_click(cx.listener(move |this, _, _, cx| this.join_public(room.clone(), cx))),
+                    );
+                }
+                if n > 0 {
+                    body = body.child(list);
+                } else if !self.rooms_loading {
+                    body = body.child(typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium).child("No rooms found."));
+                }
+                if let Some(p) = self.account_picker(cx) {
+                    body = body.child(p);
+                }
+            }
             Mode::Join => {
                 body = body.child(field("join-address", "Address or link", &self.address));
                 if let Some(p) = self.account_picker(cx) {
@@ -464,6 +618,15 @@ impl Render for CreateView {
                     .gap(px(16.))
                     .child(LoadingIndicator::new("create-loading", "Working"))
                     .child(typo(div().text_color(c(ON_VAR)), TypeRole::BodyLarge).child("Talking to the server…")),
+            );
+        }
+        if let Some(n) = &self.notice {
+            body = body.child(
+                typo(
+                    div().p(px(12.)).rounded(px(16.)).bg(c(PRIMARY_CONT)).text_color(c(ON_PRIMARY_CONT)),
+                    TypeRole::BodyMedium,
+                )
+                .child(n.clone()),
             );
         }
         if let Some(e) = &self.error {

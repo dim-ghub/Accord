@@ -44,7 +44,7 @@ pub use notifications::{
     NotificationRouter, NotificationSink,
 };
 pub use push::{PushConfig, PushPayload};
-pub use room_ops::UserSearchResult;
+pub use room_ops::{PublicRoom, UserSearchResult};
 pub use rooms::{
     message_body as rooms_message_body, Membership, MessagePreview, RoomKey, RoomNotificationMode, RoomSummary,
 };

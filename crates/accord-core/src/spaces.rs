@@ -60,6 +60,28 @@ impl Account {
         Ok(list.rooms().await.iter().map(|r| SpaceEntry::from_sdk(self, r)).collect())
     }
 
+    /// Add `child` to `space` (and point the child back at it). Needs permission in both.
+    pub async fn add_to_space(&self, space: &RoomId, child: &RoomId) -> Result<()> {
+        use matrix_sdk::ruma::events::space::{child::SpaceChildEventContent, parent::SpaceParentEventContent};
+        let via = vec![self
+            .client
+            .user_id()
+            .ok_or_else(|| crate::Error::Other("not signed in".into()))?
+            .server_name()
+            .to_owned()];
+        self.room(space)?.send_state_event_for_key(child, SpaceChildEventContent::new(via.clone())).await?;
+        // The back-reference is optional; ignore a refusal (no permission in the child).
+        let _ = self.room(child)?.send_state_event_for_key(space, SpaceParentEventContent::new(via)).await;
+        Ok(())
+    }
+
+    /// Remove `child` from `space` (an empty `m.space.child` removes the link).
+    pub async fn remove_from_space(&self, space: &RoomId, child: &RoomId) -> Result<()> {
+        let content = serde_json::json!({});
+        self.room(space)?.send_state_event_raw("m.space.child", child.as_str(), content).await?;
+        Ok(())
+    }
+
     /// Joined parent spaces of a room.
     pub async fn parent_spaces(&self, room: &RoomId) -> Vec<OwnedRoomId> {
         self.spaces().await.joined_parent_ids_of_child(room).await

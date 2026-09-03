@@ -20,7 +20,61 @@ pub struct UserSearchResult {
     pub avatar_url: Option<String>,
 }
 
+/// A room listed in a server's public room directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicRoom {
+    pub room_id: String,
+    pub alias: Option<String>,
+    pub name: Option<String>,
+    pub topic: Option<String>,
+    pub avatar_url: Option<String>,
+    pub members: u64,
+    pub is_space: bool,
+    /// Anyone can join; otherwise it has to be asked for (knock) or needs an invite.
+    pub open: bool,
+}
+
 impl Account {
+    /// Search a server's public room directory (this account's own server when `server` is None).
+    pub async fn search_public_rooms(&self, server: Option<&str>, term: &str, limit: u32) -> Result<Vec<PublicRoom>> {
+        use matrix_sdk::ruma::{
+            api::client::directory::get_public_rooms_filtered::v3::Request,
+            directory::Filter,
+            room::{JoinRuleKind, RoomType},
+            OwnedServerName,
+        };
+        let mut req = Request::new();
+        let mut filter = Filter::new();
+        filter.generic_search_term = Some(term.trim().to_owned()).filter(|t| !t.is_empty());
+        req.filter = filter;
+        req.limit = Some(limit.into());
+        req.server =
+            server.map(|s| s.parse::<OwnedServerName>()).transpose().map_err(|e| Error::Invalid(e.to_string()))?;
+        let res = self.client.public_rooms_filtered(req).await?;
+        Ok(res
+            .chunk
+            .into_iter()
+            .map(|r| PublicRoom {
+                room_id: r.room_id.to_string(),
+                alias: r.canonical_alias.map(|a| a.to_string()),
+                name: r.name,
+                topic: r.topic,
+                avatar_url: r.avatar_url.map(|u| u.to_string()),
+                members: u64::from(r.num_joined_members),
+                is_space: r.room_type == Some(RoomType::Space),
+                open: matches!(r.join_rule, JoinRuleKind::Public),
+            })
+            .collect())
+    }
+
+    /// Ask to join a room whose join rule is `knock`.
+    pub async fn knock(&self, room: &str, via: &[&str], reason: Option<&str>) -> Result<()> {
+        let id = OwnedRoomOrAliasId::try_from(room).map_err(|e| Error::Invalid(e.to_string()))?;
+        let via = via.iter().filter_map(|s| s.parse().ok()).collect::<Vec<_>>();
+        self.client.knock(id, reason.map(ToOwned::to_owned), via).await?;
+        Ok(())
+    }
+
     /// Read receipt on the latest event + clear the manual unread flag.
     pub fn mark_room_read<'a>(&'a self, room: &'a RoomId) -> futures_util::future::BoxFuture<'a, Result<()>> {
         async move {

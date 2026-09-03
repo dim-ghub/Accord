@@ -86,6 +86,9 @@ pub struct AppView {
     /// Ctrl+K quick switcher: its search field and highlighted result.
     quick: Option<(Entity<gpui_kit::component::input::InputState>, Subscription)>,
     quick_sel: usize,
+    /// When set, the quick switcher picks rooms to add to this space instead of opening them.
+    quick_target: Option<RoomKey>,
+    space_children: std::collections::HashMap<RoomKey, Vec<SpaceEntry>>,
     /// Bumped on every rail selection, so the panel's content plays its entrance.
     nav_gen: u64,
     login: Option<(Entity<LoginView>, Subscription)>,
@@ -207,6 +210,8 @@ impl AppView {
             focus,
             quick: None,
             quick_sel: 0,
+            quick_target: None,
+            space_children: Default::default(),
             nav_gen: 0,
             login: None,
             create: None,
@@ -291,7 +296,100 @@ impl AppView {
         }
         self.server = server;
         self.switcher_open = false;
+        if let Server::Space(k) = &self.server {
+            self.load_space_children(k.clone(), cx);
+        }
         self.refresh(cx);
+    }
+
+    /// Fetch a space's hierarchy (sub-spaces and rooms not joined yet).
+    fn load_space_children(&mut self, space: RoomKey, cx: &mut Context<Self>) {
+        let mgr = self.mgr.clone();
+        let key = space.clone();
+        let task = on_backend(&self.rt, async move { mgr.account(&key.account)?.space_children(&key.room).await });
+        cx.spawn(async move |this, cx| {
+            if let Some(Ok(children)) = task.await {
+                let _ = this.update(cx, |t, cx| {
+                    t.space_children.insert(space, children);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// A sub-space or a room of the space that this account has not joined, as a row.
+    fn space_child_row(&self, e: &SpaceEntry, corners: OuterCorners, cx: &mut Context<Self>) -> impl IntoElement {
+        let radius = |outer: bool| px(if outer { 16. } else { 4. });
+        let image = self.avatars.update(cx, |a, cx| a.get(e.key.account, e.avatar_url.as_deref(), cx));
+        let mut sub =
+            if e.is_space { format!("{} rooms", e.children_count) } else { format!("{} members", e.joined_members) };
+        if e.suggested {
+            sub = format!("Suggested · {sub}");
+        }
+        if let Some(t) = &e.topic {
+            sub = format!("{sub} · {}", t.lines().next().unwrap_or_default());
+        }
+        let key = e.key.clone();
+        let (joined, is_space) = (e.joined, e.is_space);
+        let row = div()
+            .id(SharedString::from(format!("child-{}", e.key)))
+            .w_full()
+            .px(px(12.))
+            .py(px(6.))
+            .min_h(px(56.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .bg(c(SURFACE_HI))
+            .rounded_tl(radius(corners[0]))
+            .rounded_tr(radius(corners[1]))
+            .rounded_br(radius(corners[2]))
+            .rounded_bl(radius(corners[3]))
+            .child(avatar_or_image(image, e.key.room.as_str(), &e.name, 40.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(typo(div().truncate(), TypeRole::BodyLarge).child(e.name.clone()))
+                    .child(typo(div().truncate().text_color(c(ON_VAR)), TypeRole::BodyMedium).child(sub)),
+            );
+        if joined && is_space {
+            row.cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| this.select_server(Server::Space(key.clone()), cx)))
+                .child(icon("chevron_right", 20., ON_VAR))
+                .into_any_element()
+        } else {
+            let (mgr, rt) = (self.mgr.clone(), self.rt.clone());
+            let via = self.space_via();
+            row.child(
+                MaterialButton::new(SharedString::from(format!("join-{key}")))
+                    .variant(ButtonVariant::Tonal)
+                    .child("Join")
+                    .on_click(move |_, _, _| {
+                        let (mgr, key, via) = (mgr.clone(), key.clone(), via.clone());
+                        rt.spawn(async move {
+                            if let Ok(a) = mgr.account(&key.account) {
+                                let via: Vec<&str> = via.iter().map(String::as_str).collect();
+                                if let Err(e) = a.join(key.room.as_str(), &via).await {
+                                    tracing::warn!("join failed: {e}");
+                                }
+                            }
+                        });
+                    }),
+            )
+            .into_any_element()
+        }
+    }
+
+    /// Servers to join a space's rooms through: the space's own server.
+    fn space_via(&self) -> Vec<String> {
+        match &self.server {
+            Server::Space(k) => k.room.server_name().map(|s| vec![s.to_string()]).unwrap_or_default(),
+            _ => Vec::new(),
+        }
     }
 
     fn open_room(&mut self, key: RoomKey, window: &mut Window, cx: &mut Context<Self>) {
@@ -380,8 +478,40 @@ impl AppView {
         cx.notify();
     }
 
+    /// A quick-switcher result was chosen: open it, or add it to the space being managed.
+    fn quick_pick(&mut self, key: RoomKey, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.quick_target.clone();
+        self.close_quick(window, cx);
+        match target {
+            None => self.wait_and_open(key, cx),
+            Some(space) => {
+                let mgr = self.mgr.clone();
+                let s2 = space.clone();
+                let task =
+                    on_backend(
+                        &self.rt,
+                        async move { mgr.account(&s2.account)?.add_to_space(&s2.room, &key.room).await },
+                    );
+                cx.spawn(async move |this, cx| {
+                    let res = task.await;
+                    let _ = this.update(cx, |t, cx| {
+                        t.toast = Some(match res {
+                            Some(Ok(())) => "Added to the space".into(),
+                            Some(Err(e)) => format!("Couldn't add it: {e}"),
+                            None => "Couldn't add it".into(),
+                        });
+                        t.load_space_children(space, cx);
+                        t.refresh(cx);
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
     fn close_quick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.quick = None;
+        self.quick_target = None;
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -420,10 +550,7 @@ impl AppView {
                     .segment(list_corners(i, n))
                     .container(SURFACE_HI)
                     .selected(i == self.quick_sel)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.close_quick(window, cx);
-                        this.wait_and_open(key.clone(), cx);
-                    })),
+                    .on_click(cx.listener(move |this, _, window, cx| this.quick_pick(key.clone(), window, cx))),
             );
         }
         let this = cx.entity().downgrade();
@@ -431,7 +558,11 @@ impl AppView {
             MaterialDialog::new("quick-switcher")
                 .modal(true)
                 .width(560.)
-                .headline("Jump to a conversation")
+                .headline(if self.quick_target.is_some() {
+                    "Add a room to this space"
+                } else {
+                    "Jump to a conversation"
+                })
                 .content(
                     div()
                         .px(px(24.))
@@ -1039,6 +1170,11 @@ impl AppView {
             format!("https://matrix.to/#/{}", r.canonical_alias.clone().unwrap_or_else(|| r.key.room.to_string()));
         let this = cx.entity().downgrade();
         let summary = r.clone();
+        // Viewing a space this room belongs to: it can be taken out of it.
+        let in_space = match &self.server {
+            Server::Space(k) if r.parent_spaces.contains(&k.room) => Some(k.clone()),
+            _ => None,
+        };
         move |_, _| {
             let act = |label: &str, ic: &str, action: RoomAction| {
                 let (mgr, rt, key) = (mgr.clone(), rt.clone(), key.clone());
@@ -1050,6 +1186,21 @@ impl AppView {
                 |label: &str, ic: &str, m: Option<Mode>| act(label, ic, RoomAction::Notify(m)).selected(mode == m);
             let link = link.clone();
             let (this, summary) = (this.clone(), summary.clone());
+            let remove = in_space.clone().map(|space| {
+                let (mgr, rt, child) = (mgr.clone(), rt.clone(), summary.key.clone());
+                MaterialMenuItem::new("Remove from space").leading(icon("playlist_remove", 20., ON_VAR)).on_click(
+                    move |_, _, _| {
+                        let (mgr, space, child) = (mgr.clone(), space.clone(), child.clone());
+                        rt.spawn(async move {
+                            if let Ok(a) = mgr.account(&space.account) {
+                                if let Err(e) = a.remove_from_space(&space.room, &child.room).await {
+                                    tracing::warn!("remove from space failed: {e}");
+                                }
+                            }
+                        });
+                    },
+                )
+            });
             MaterialMenu::new(SharedString::from(format!("room-menu-items-{key}")))
                 .width(260.)
                 .group(MenuGroup::new().items([
@@ -1075,7 +1226,7 @@ impl AppView {
                     notify("Mentions only", "alternate_email", Some(Mode::MentionsAndKeywordsOnly)),
                     notify("Mute", "notifications_off", Some(Mode::Mute)),
                 ]))
-                .group(MenuGroup::new().items(
+                .group(MenuGroup::new().items(remove.into_iter().chain(
                     [
                         MaterialMenuItem::new("Copy link").leading(icon("link", 20., ON_VAR)).on_click(
                             move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone())),
@@ -1090,7 +1241,7 @@ impl AppView {
                             },
                         ),
                     ],
-                ))
+                )))
         }
     }
 
@@ -1189,6 +1340,28 @@ impl AppView {
             }
             Server::Space(_) => {
                 list = list.child(self.room_group("Rooms", &rest, window, cx));
+                // The rest of the space's hierarchy.
+                if let Server::Space(k) = &self.server {
+                    if let Some(children) = self.space_children.get(k) {
+                        let subspaces: Vec<&SpaceEntry> =
+                            children.iter().filter(|e| e.is_space && e.key != *k).collect();
+                        let more: Vec<&SpaceEntry> = children.iter().filter(|e| !e.joined && !e.is_space).collect();
+                        for (title, entries) in [("Subspaces", subspaces), ("More rooms in this space", more)] {
+                            if entries.is_empty() {
+                                continue;
+                            }
+                            let n = entries.len();
+                            list = list.child(section_label(title)).child(
+                                div().flex().flex_col().gap(px(2.)).children(
+                                    entries
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, e)| self.space_child_row(e, list_corners(i, n), cx)),
+                                ),
+                            );
+                        }
+                    }
+                }
             }
         }
         list = list.child(self.room_group("Low priority", &low, window, cx));
@@ -1215,6 +1388,10 @@ impl AppView {
             .child(chip("f-rooms", "Rooms", RoomFilter::Rooms, weak.clone()))
             .child(chip("f-fav", "Favourites", RoomFilter::Favourites, weak));
 
+        let space_key = match &self.server {
+            Server::Space(k) => Some(k.clone()),
+            _ => None,
+        };
         let header = match banner {
             None => {
                 typo(div().px(px(20.)).pt(px(20.)).pb(px(4.)), TypeRole::HeadlineSmall).child(title).into_any_element()
@@ -1229,8 +1406,19 @@ impl AppView {
                 .flex()
                 .flex_col()
                 .justify_end()
+                .relative()
                 .child(div().text_size(px(20.)).font_weight(FontWeight::EXTRA_BOLD).child(title))
                 .child(div().text_size(px(12.)).text_color(hex(0xE8E4F0)).child(sub))
+                .when_some(space_key, |d, space| {
+                    d.child(div().absolute().top(px(8.)).right(px(8.)).child(
+                        IconButton::new("space-add-rooms", sym("playlist_add"), "Add existing rooms").on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.quick_target = Some(space.clone());
+                                this.open_quick(window, cx);
+                            }),
+                        ),
+                    ))
+                })
                 .into_any_element(),
         };
 
