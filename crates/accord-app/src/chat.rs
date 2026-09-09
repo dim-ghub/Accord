@@ -14,7 +14,10 @@ use gpui::{
     div, img, list, prelude::*, px, AnyElement, Context, Entity, FontWeight, Image, ImageFormat, ListAlignment,
     ListState, SharedString, Subscription, Window,
 };
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
+
+mod compose;
+use compose::{EmojiTarget, Suggestion};
 use tokio::runtime::Handle;
 
 use crate::{
@@ -71,6 +74,14 @@ enum Body {
     File { name: String, detail: String, source: MediaSource, icon: &'static str },
 }
 
+/// What the conversation asks of the window around it.
+pub enum ChatEvent {
+    /// Forward this message content: let the person pick a conversation on any account.
+    Forward(accord_core::matrix_sdk::ruma::events::room::message::RoomMessageEventContent),
+}
+
+impl gpui::EventEmitter<ChatEvent> for ChatView {}
+
 pub struct ChatView {
     avatars: Entity<AvatarStore>,
     mgr: Arc<AccountManager>,
@@ -81,7 +92,23 @@ pub struct ChatView {
     sources: Vec<Source>,
     rows: Vec<Row>,
     list: ListState,
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
+    /// When the last "typing" notice went out (None: not typing).
+    typing_sent: Option<std::time::Instant>,
+    /// Autocomplete for the token being typed, and the highlighted one.
+    suggestions: Vec<Suggestion>,
+    suggest_sel: usize,
+    /// Room members, for @-autocomplete.
+    members: Vec<accord_core::MemberInfo>,
+    /// A line under the composer: command help, errors.
+    composer_notice: Option<String>,
+    notice_tx: mpsc::UnboundedSender<String>,
+    /// Files being uploaded (names).
+    uploads: Vec<String>,
+    emoji_open: Option<EmojiTarget>,
+    emoji_query: Entity<InputState>,
+    emoji_group: usize,
+    emoji_tone: emojis::SkinTone,
     /// Which source the composer sends to (merged chats: newest by default).
     target: Option<usize>,
     images: HashMap<String, ImageSlot>,
@@ -157,15 +184,54 @@ impl ChatView {
                 None => format!("Message #{}", summary.name),
             }
         };
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
-            match ev {
-                InputEvent::PressEnter { secondary: false, shift: false } => this.send(window, cx),
-                // The send button appears once there is something to send.
-                InputEvent::Change => cx.notify(),
-                _ => {}
+        // Grows to 8 lines; Enter sends, Shift+Enter starts a new line. The room's draft is back.
+        let input =
+            cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).submit_on_enter(true).placeholder(placeholder));
+        if let Some(draft) = compose::take_draft(&key) {
+            input.update(cx, |s, cx| s.set_value(draft, window, cx));
+        }
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::PressEnter { secondary: false, shift: false } => {
+                if this.suggestions.is_empty() {
+                    this.send(window, cx)
+                } else {
+                    this.accept_suggestion(this.suggest_sel, window, cx)
+                }
             }
+            InputEvent::Change => this.on_text_changed(cx),
+            _ => {}
         });
+        let emoji_query = cx.new(|cx| InputState::new(window, cx));
+        let emoji_sub = cx.observe(&emoji_query, |_, _, cx| cx.notify());
+
+        // Errors from slash commands come back here.
+        let (notice_tx, mut notice_rx) = mpsc::unbounded::<String>();
+        cx.spawn(async move |this, cx| {
+            while let Some(n) = notice_rx.next().await {
+                if this
+                    .update(cx, |this, cx| {
+                        this.composer_notice = Some(n);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Members, for @-autocomplete.
+        {
+            let (mgr, key) = (mgr.clone(), key.clone());
+            let task = on_backend(&rt, async move { mgr.account(&key.account)?.members(&key.room).await });
+            cx.spawn(async move |this, cx| {
+                if let Some(Ok(members)) = task.await {
+                    let _ = this.update(cx, |this, _| this.members = members);
+                }
+            })
+            .detach();
+        }
 
         let (tx, mut rx) = mpsc::unbounded::<TimelineMsg>();
         for (ix, src) in sources.iter().enumerate() {
@@ -228,6 +294,17 @@ impl ChatView {
             rows: Vec::new(),
             list: ListState::new(0, ListAlignment::Bottom, px(600.)),
             input,
+            typing_sent: None,
+            suggestions: Vec::new(),
+            suggest_sel: 0,
+            members: Vec::new(),
+            composer_notice: None,
+            notice_tx,
+            uploads: Vec::new(),
+            emoji_open: None,
+            emoji_query,
+            emoji_group: 0,
+            emoji_tone: emojis::SkinTone::Default,
             target: None,
             images: HashMap::new(),
             reply_to: None,
@@ -240,7 +317,7 @@ impl ChatView {
             fetched_replies: Default::default(),
             error: None,
             avatars,
-            _subs: vec![sub, avatar_sub],
+            _subs: vec![sub, avatar_sub, emoji_sub],
         }
     }
 
@@ -309,6 +386,9 @@ impl ChatView {
         if text.trim().is_empty() {
             return;
         }
+        if self.editing.is_none() && self.run_command(text.trim(), window, cx) {
+            return;
+        }
         enum Action {
             Send,
             Reply(accord_core::matrix_sdk::ruma::OwnedEventId),
@@ -329,6 +409,7 @@ impl ChatView {
         let Some(tl) = src.timeline.clone() else { return };
         let key = src.key.clone();
         self.input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.after_send();
         cx.notify();
         let mgr = self.mgr.clone();
         self.rt.spawn(async move {
@@ -363,6 +444,16 @@ impl ChatView {
             s.focus(window, cx);
         });
         cx.notify();
+    }
+
+    /// Your newest message that can still be edited (for Up in an empty composer).
+    fn last_own_editable(&self) -> Option<(usize, EventTimelineItem)> {
+        self.rows.iter().rev().find_map(|row| match row {
+            Row::Event { src, item } => {
+                item.as_event().filter(|e| e.is_own() && e.is_editable()).map(|e| (*src, e.clone()))
+            }
+            _ => None,
+        })
     }
 
     fn cancel_compose_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -814,6 +905,43 @@ impl ChatView {
                         move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone())),
                     ));
             }
+            if let Some(msg) = ev.content().as_message() {
+                let content = accord_core::matrix_sdk::ruma::events::room::message::RoomMessageEventContent::new(
+                    msg.msgtype().clone(),
+                );
+                let this = this.clone();
+                menu = menu.item(MaterialMenuItem::new("Forward").leading(icon("forward", 20., ON_VAR)).on_click(
+                    move |_, _, cx| {
+                        let content = content.clone();
+                        let _ = this.update(cx, |_, cx| cx.emit(ChatEvent::Forward(content)));
+                    },
+                ));
+            }
+            if let Some(event_id) = ev.event_id() {
+                let link = format!("https://matrix.to/#/{}/{}", room.room, event_id);
+                menu =
+                    menu.item(MaterialMenuItem::new("Copy link").leading(icon("link", 20., ON_VAR)).on_click(
+                        move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone())),
+                    ));
+                if !own {
+                    let (mgr, rt, key, eid, this) =
+                        (self.mgr.clone(), self.rt.clone(), room.clone(), event_id.to_string(), this.clone());
+                    menu = menu.item(MaterialMenuItem::new("Report").leading(icon("flag", 20., ON_VAR)).on_click(
+                        move |_, _, cx| {
+                            let (mgr, key, eid) = (mgr.clone(), key.clone(), eid.clone());
+                            rt.spawn(async move {
+                                if let Ok(a) = mgr.account(&key.account) {
+                                    let _ = a.report(&key.room, &eid, None).await;
+                                }
+                            });
+                            let _ = this.update(cx, |this, cx| {
+                                this.composer_notice = Some("Reported to your server's admins.".into());
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
+            }
             if own && ev.is_editable() {
                 let (evc, this) = (ev.clone(), this.clone());
                 menu = menu.item(MaterialMenuItem::new("Edit").leading(icon("edit", 20., ON_VAR)).on_click(
@@ -894,11 +1022,14 @@ impl ChatView {
                         .child(r),
                 );
             }
-            pill = pill.child(IconButton::new(
-                SharedString::from(format!("pick-more-{key}")),
-                sym("add_reaction"),
-                "More reactions",
-            ));
+            let evc = ev.clone();
+            pill = pill.child(
+                IconButton::new(SharedString::from(format!("pick-more-{key}")), sym("add_reaction"), "More reactions")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.react_open = None;
+                        this.open_emoji(EmojiTarget::Reaction(src, Box::new(evc.clone())), window, cx);
+                    })),
+            );
             let pill = div()
                 .absolute()
                 .top(px(-28.))
@@ -908,7 +1039,7 @@ impl ChatView {
                     cx.notify();
                 }))
                 .child(pill);
-            enter(pill, SharedString::from(format!("picker-{key}")), 8.)
+            enter_overlay(pill, SharedString::from(format!("picker-{key}")), 8.)
         });
 
         // The bubble: own messages on the right in the primary container, others on the left on a
@@ -1285,10 +1416,94 @@ impl Render for ChatView {
             .px(px(4.))
             .rounded(px(24.))
             .bg(c(SURFACE_HI))
-            .child(IconButton::new("attach", sym("add_circle"), "Attach"))
+            .child(
+                IconButton::new("attach", sym("add_circle"), "Attach files")
+                    .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
+            )
             .children(target_chip)
-            .child(div().flex_1().child(Input::new(&self.input).appearance(false)));
-        let field = div().flex_1().min_w(px(0.)).flex().flex_col().children(banner).child(field);
+            .child(div().flex_1().py(px(8.)).child(Textarea::new(&self.input).appearance(false)))
+            .child(IconButton::new("emoji", sym("mood"), "Emoji").on_click(cx.listener(|this, _, window, cx| {
+                if this.emoji_open.is_some() {
+                    this.emoji_open = None;
+                    cx.notify();
+                } else {
+                    this.open_emoji(EmojiTarget::Composer, window, cx);
+                }
+            })));
+        // Files on their way up, and the composer's notice line.
+        let uploads = (!self.uploads.is_empty()).then(|| {
+            div().mx(px(12.)).mb(px(6.)).flex().flex_wrap().gap(px(6.)).children(self.uploads.iter().map(|name| {
+                div()
+                    .h(px(32.))
+                    .px(px(12.))
+                    .rounded_full()
+                    .bg(c(SURFACE_HIER))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(12.))
+                    .child(gpui_kit_material::prelude::LoadingIndicator::new(
+                        SharedString::from(format!("up-{name}")),
+                        "Uploading",
+                    ))
+                    .child(format!("Uploading {name}"))
+            }))
+        });
+        let notice = self
+            .composer_notice
+            .clone()
+            .map(|n| typo(div().mx(px(16.)).mb(px(6.)).text_color(c(ON_VAR)), TypeRole::BodySmall).child(n));
+        let field = div()
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            // Keys the composer handles before the text box: autocomplete navigation, Escape to
+            // leave reply/edit, Up to edit your last message, and pasting an image.
+            .capture_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                let k = &ev.keystroke;
+                let empty = this.input.read(cx).value().is_empty();
+                match k.key.as_str() {
+                    "up" | "down" if !this.suggestions.is_empty() => {
+                        let n = this.suggestions.len();
+                        this.suggest_sel =
+                            if k.key == "down" { (this.suggest_sel + 1) % n } else { (this.suggest_sel + n - 1) % n };
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "tab" if !this.suggestions.is_empty() => {
+                        this.accept_suggestion(this.suggest_sel, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        if !this.suggestions.is_empty() {
+                            this.suggestions.clear();
+                            cx.notify();
+                        } else if this.emoji_open.is_some() {
+                            this.emoji_open = None;
+                            cx.notify();
+                        } else if this.editing.is_some() || this.reply_to.is_some() {
+                            this.cancel_compose_mode(window, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    "up" if empty && this.editing.is_none() => {
+                        if let Some((src, item)) = this.last_own_editable() {
+                            this.start_edit(src, &item, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                    "v" if (k.modifiers.control || k.modifiers.platform) && this.paste_image(cx) => {
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .children(self.render_suggestions(cx))
+            .children(uploads)
+            .children(notice)
+            .children(banner)
+            .child(field);
 
         // Send: hidden while there is nothing to send, then a squircle slides in from the right,
         // outside the text box (default spatial for the slide, fast effects for the fade).
@@ -1350,6 +1565,20 @@ impl Render for ChatView {
                 )
         });
 
-        div().size_full().flex().flex_col().child(header).child(body).child(composer).children(confirm)
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            // Drop files anywhere on the conversation to send them.
+            .drag_over::<gpui::ExternalPaths>(|s, _, _, _| s.bg(c(SURFACE_HIER)))
+            .on_drop(
+                cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| this.send_files(paths.paths().to_vec(), cx)),
+            )
+            .child(header)
+            .child(body)
+            .child(composer)
+            .children(self.render_emoji_picker(cx))
+            .children(confirm)
     }
 }

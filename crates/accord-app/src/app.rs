@@ -28,7 +28,7 @@ use gpui_kit_material::{
 use crate::{
     avatars::{avatar_or_image, AvatarStore},
     bridge::on_backend,
-    chat::ChatView,
+    chat::{ChatEvent, ChatView},
     create::{CreateEvent, CreateView},
     login::{LoginEvent, LoginView},
     theme::*,
@@ -88,6 +88,9 @@ pub struct AppView {
     quick_sel: usize,
     /// When set, the quick switcher picks rooms to add to this space instead of opening them.
     quick_target: Option<RoomKey>,
+    /// When set, the quick switcher picks where to forward this message.
+    quick_forward: Option<accord_core::matrix_sdk::ruma::events::room::message::RoomMessageEventContent>,
+    chat_sub: Option<Subscription>,
     space_children: std::collections::HashMap<RoomKey, Vec<SpaceEntry>>,
     /// Bumped on every rail selection, so the panel's content plays its entrance.
     nav_gen: u64,
@@ -211,6 +214,8 @@ impl AppView {
             quick: None,
             quick_sel: 0,
             quick_target: None,
+            quick_forward: None,
+            chat_sub: None,
             space_children: Default::default(),
             nav_gen: 0,
             login: None,
@@ -400,7 +405,14 @@ impl AppView {
         self.mgr.notifications().set_focused_room(Some(key.clone()));
         let (mgr, rt) = (self.mgr.clone(), self.rt.clone());
         let avatars = self.avatars.clone();
-        self.chat = Some(cx.new(|cx| ChatView::new(mgr, rt, avatars, summary, window, cx)));
+        let chat = cx.new(|cx| ChatView::new(mgr, rt, avatars, summary, window, cx));
+        self.chat_sub = Some(cx.subscribe_in(&chat, window, |this, _, ev: &ChatEvent, window, cx| match ev {
+            ChatEvent::Forward(content) => {
+                this.quick_forward = Some(content.clone());
+                this.open_quick(window, cx);
+            }
+        }));
+        self.chat = Some(chat);
         self.room = Some(key);
         cx.notify();
     }
@@ -481,7 +493,26 @@ impl AppView {
     /// A quick-switcher result was chosen: open it, or add it to the space being managed.
     fn quick_pick(&mut self, key: RoomKey, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.quick_target.clone();
+        let forward = self.quick_forward.take();
         self.close_quick(window, cx);
+        if let Some(content) = forward {
+            let mgr = self.mgr.clone();
+            let k = key.clone();
+            let task = on_backend(&self.rt, async move { mgr.account(&k.account)?.forward(&k.room, content).await });
+            cx.spawn(async move |this, cx| {
+                let res = task.await;
+                let _ = this.update(cx, |t, cx| {
+                    t.toast = Some(match res {
+                        Some(Ok(())) => "Forwarded".into(),
+                        Some(Err(e)) => format!("Couldn't forward: {e}"),
+                        None => "Couldn't forward".into(),
+                    });
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
         match target {
             None => self.wait_and_open(key, cx),
             Some(space) => {
@@ -512,6 +543,7 @@ impl AppView {
     fn close_quick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.quick = None;
         self.quick_target = None;
+        self.quick_forward = None;
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -558,7 +590,9 @@ impl AppView {
             MaterialDialog::new("quick-switcher")
                 .modal(true)
                 .width(560.)
-                .headline(if self.quick_target.is_some() {
+                .headline(if self.quick_forward.is_some() {
+                    "Forward to…"
+                } else if self.quick_target.is_some() {
                     "Add a room to this space"
                 } else {
                     "Jump to a conversation"

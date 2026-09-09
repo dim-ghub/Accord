@@ -22,6 +22,7 @@ mod inbox;
 mod links;
 mod manager;
 pub mod media;
+mod members;
 mod notifications;
 mod push;
 mod room_ops;
@@ -39,6 +40,7 @@ pub use error::{Error, Result};
 pub use inbox::{AccountUnread, InboxFilter, NetworkSummary, RoomRead, UnifiedInbox, UnreadTotals};
 pub use links::{parse_matrix_link, MatrixLink};
 pub use manager::{AccountManager, BackendEvent};
+pub use members::{MemberInfo, RoomPermissions};
 pub use notifications::{
     DisplayNotification, IncomingNotification, NotificationKind, NotificationLine, NotificationResponse,
     NotificationRouter, NotificationSink,

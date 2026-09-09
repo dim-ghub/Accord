@@ -58,6 +58,25 @@ pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+/// Entrance for an absolutely positioned element (a popup or panel): the same fade and rise,
+/// with the rise done by a margin so the element keeps its own position.
+pub fn enter_overlay<E: IntoElement + Styled + 'static>(
+    el: E,
+    id: impl Into<ElementId>,
+    dy: f32,
+) -> AnimationElement<E> {
+    let spatial = motion::curve(MotionToken::DefaultSpatial);
+    let fade = motion::curve(MotionToken::FastEffects);
+    let total = spatial.duration().max(fade.duration()).max(Duration::from_millis(1));
+    let span = |d: Duration| (d.as_secs_f32() / total.as_secs_f32()).max(1e-3);
+    let (ts, tf) = (span(spatial.duration()), span(fade.duration()));
+    el.with_animation(id, Animation::new(total), move |el, t| {
+        let s = (spatial.ease())((t / ts).min(1.));
+        let f = (fade.ease())((t / tf).min(1.)).clamp(0., 1.);
+        el.opacity(f).mt(px(dy * (1. - s)))
+    })
+}
+
 /// Entrance: fade in on the fast-effects token while rising `dy` px into place on the
 /// default-spatial token. Plays once per `id`, so give each new piece of content a new id
 /// (e.g. include the room or space it shows).
