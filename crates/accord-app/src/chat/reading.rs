@@ -1,0 +1,694 @@
+//! Reading the timeline: link handling, spoilers, link previews, polls, state events,
+//! typing, read receipts, pinned messages, jumping around, the image viewer and search.
+
+use std::rc::Rc;
+
+use accord_core::{matrix_sdk_ui::timeline::EventTimelineItem, RoomKey, UrlPreview};
+use gpui::{div, img, prelude::*, px, AnyElement, Context, SharedString};
+use gpui_kit_material::tokens::typography::TypeRole;
+
+use super::{ChatEvent, ChatView, Row};
+use crate::{
+    bridge::on_backend,
+    richtext::{RenderCtx, TextAction},
+    theme::*,
+};
+
+impl ChatView {
+    /// How a message's text renders and where its clicks go.
+    pub(super) fn text_ctx(&self, key: &str, cx: &mut Context<Self>) -> RenderCtx {
+        let this = cx.entity().downgrade();
+        let msg_key = key.to_owned();
+        let avatars = self.avatars.clone();
+        let account = self.summary.key.account;
+        RenderCtx {
+            id: format!("msg-{key}"),
+            text_color: c(ON).into(),
+            link_color: c(PRIMARY).into(),
+            mention_bg: c(ColorRole::TERTIARY_CONTAINER).into(),
+            code_bg: c(SURFACE_HIER).into(),
+            revealed: self.revealed.get(key).cloned().unwrap_or_default(),
+            on_action: Rc::new(move |action, _window, cx| {
+                let msg_key = msg_key.clone();
+                let _ = this.update(cx, |this, cx| match action {
+                    TextAction::Link(url) => this.open_link(&url, cx),
+                    TextAction::Spoiler(n) => {
+                        let set = this.revealed.entry(msg_key).or_default();
+                        if !set.insert(n) {
+                            set.remove(&n);
+                        }
+                        cx.notify();
+                    }
+                });
+            }),
+            image: Rc::new(move |mxc, cx| avatars.update(cx, |a, cx| a.get(account, Some(mxc), cx))),
+        }
+    }
+
+    /// A clicked link: Matrix links open inside Accord, everything else in the browser.
+    pub(super) fn open_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        match accord_core::parse_matrix_link(url).filter(|_| url.contains("matrix.to") || url.starts_with("matrix:")) {
+            Some(link) => cx.emit(ChatEvent::OpenLink(link)),
+            None => cx.open_url(url),
+        }
+    }
+
+    /// The homeserver's preview card for a link (fetched once, then cached).
+    pub(super) fn url_preview(&mut self, url: &str, room: &RoomKey, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.previews_enabled {
+            return None;
+        }
+        match self.previews.get(url) {
+            Some(Some(p)) => {
+                let p = p.clone();
+                Some(self.render_preview(url, &p, room, cx))
+            }
+            Some(None) => None,
+            None => {
+                self.previews.insert(url.to_owned(), None);
+                let (mgr, account, u) = (self.mgr.clone(), room.account, url.to_owned());
+                let task = on_backend(&self.rt, async move { mgr.account(&account)?.url_preview(&u).await });
+                let url = url.to_owned();
+                cx.spawn(async move |this, cx| {
+                    if let Some(Ok(p)) = task.await {
+                        if p.title.is_some() || p.description.is_some() {
+                            let _ = this.update(cx, |this, cx| {
+                                this.previews.insert(url, Some(p));
+                                cx.notify();
+                            });
+                        }
+                    }
+                })
+                .detach();
+                None
+            }
+        }
+    }
+
+    fn render_preview(&self, url: &str, p: &UrlPreview, room: &RoomKey, cx: &mut Context<Self>) -> AnyElement {
+        let image = p.image.as_deref().and_then(|i| self.avatars.update(cx, |a, cx| a.get(room.account, Some(i), cx)));
+        let link = url.to_owned();
+        div()
+            .id(SharedString::from(format!("preview-{url}")))
+            .max_w(px(420.))
+            .rounded(px(16.))
+            .bg(c(SURFACE_HIER))
+            .overflow_hidden()
+            .flex()
+            .cursor_pointer()
+            .on_click(move |_, _, cx| cx.open_url(&link))
+            .when_some(image, |d, i| d.child(img(i).w(px(88.)).h(px(88.)).flex_none()))
+            .child(
+                div()
+                    .p(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .min_w(px(0.))
+                    .when_some(p.site.clone(), |d, s| {
+                        d.child(typo(div().text_color(c(ON_VAR)), TypeRole::LabelSmall).child(s))
+                    })
+                    .when_some(p.title.clone(), |d, t| d.child(typo(div(), TypeRole::TitleSmall).child(t)))
+                    .when_some(p.description.clone(), |d, t| {
+                        d.child(
+                            typo(div().text_color(c(ON_VAR)).max_h(px(54.)).overflow_hidden(), TypeRole::BodySmall)
+                                .child(t),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// A poll: each answer with its votes; click to vote while it is open.
+    pub(super) fn render_poll(
+        &mut self,
+        start_id: String,
+        result: accord_core::matrix_sdk_ui::timeline::PollResult,
+        own: bool,
+        room: &RoomKey,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let me = self.sources.iter().find(|s| s.key == *room).map(|s| s.own_user.clone()).unwrap_or_default();
+        let total: usize = result.votes.values().map(Vec::len).sum();
+        let ended = result.end_time.is_some();
+        let src = self.sources.iter().position(|s| s.key == *room).unwrap_or(0);
+        let mut col = div()
+            .w(px(320.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(typo(div(), TypeRole::TitleMedium).child(result.question.clone()));
+        for a in &result.answers {
+            let voters = result.votes.get(&a.id).map(Vec::as_slice).unwrap_or(&[]);
+            let mine = voters.iter().any(|u| u.as_str() == me);
+            let share = if total == 0 { 0. } else { voters.len() as f32 / total as f32 };
+            let (sid, aid) = (start_id.clone(), a.id.clone());
+            col = col.child(
+                div()
+                    .id(SharedString::from(format!("poll-{start_id}-{}", a.id)))
+                    .relative()
+                    .h(px(40.))
+                    .rounded(px(12.))
+                    .bg(c(SURFACE_HIER))
+                    .overflow_hidden()
+                    .when(!ended, |d| d.cursor_pointer())
+                    .when(mine, |d| d.border_2().border_color(c(PRIMARY)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if ended {
+                            return;
+                        }
+                        if let Some(tl) = this.sources[src].timeline.clone() {
+                            let (sid, aid) = (sid.clone(), aid.clone());
+                            this.rt.spawn(async move {
+                                let _ = tl.vote(&sid, vec![aid]).await;
+                            });
+                        }
+                        cx.notify();
+                    }))
+                    .child(div().absolute().top_0().bottom_0().left_0().w(gpui::relative(share)).bg(c(if mine {
+                        ColorRole::PRIMARY_CONTAINER
+                    } else {
+                        ColorRole::SECONDARY_CONTAINER
+                    })))
+                    .child(
+                        div()
+                            .relative()
+                            .size_full()
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(typo(div(), TypeRole::BodyMedium).child(a.text.clone()))
+                            .child(
+                                typo(div().text_color(c(ON_VAR)), TypeRole::LabelMedium)
+                                    .child(voters.len().to_string()),
+                            ),
+                    ),
+            );
+        }
+        let footer =
+            format!("{total} vote{}{}", if total == 1 { "" } else { "s" }, if ended { " · Ended" } else { "" });
+        col = col.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(typo(div().text_color(c(ON_VAR)), TypeRole::BodySmall).child(footer))
+                .when(own && !ended, |d| {
+                    let sid = start_id.clone();
+                    d.child(
+                        gpui_kit_material::prelude::MaterialButton::new(SharedString::from(format!("end-{start_id}")))
+                            .variant(gpui_kit_material::prelude::ButtonVariant::Text)
+                            .child("End poll")
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                if let Some(tl) = this.sources[src].timeline.clone() {
+                                    let sid = sid.clone();
+                                    this.rt.spawn(async move {
+                                        let _ = tl.end_poll(&sid).await;
+                                    });
+                                }
+                            })),
+                    )
+                }),
+        );
+        col.into_any_element()
+    }
+
+    /// Scroll so the message with `event_id` is in view (if it is loaded). Returns whether it was.
+    pub(super) fn jump_to_event(&mut self, event_id: &str, cx: &mut Context<Self>) -> bool {
+        let ix = self.rows.iter().position(|r| match r {
+            Row::Event { item, .. } => {
+                item.as_event().and_then(|e| e.event_id()).is_some_and(|e| e.as_str() == event_id)
+            }
+            _ => false,
+        });
+        match ix {
+            Some(ix) => {
+                self.list.scroll_to_reveal_item(ix);
+                self.flash = Some(event_id.to_owned());
+                cx.notify();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Scroll to the "New" marker.
+    pub(super) fn jump_to_unread(&mut self, cx: &mut Context<Self>) {
+        if let Some(ix) = self.rows.iter().position(|r| matches!(r, Row::NewMarker)) {
+            self.list.scroll_to_reveal_item(ix);
+            cx.notify();
+        }
+    }
+
+    /// Who has read up to this message (others only), for the receipts under it.
+    pub(super) fn receipts(&self, ev: &EventTimelineItem, src: usize) -> Vec<String> {
+        let own = &self.sources[src].own_user;
+        ev.read_receipts().keys().map(|u| u.to_string()).filter(|u| u != own).collect()
+    }
+
+    /// The little row of read-receipt avatars under a message.
+    pub(super) fn render_receipts(&self, users: &[String], key: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if users.is_empty() || !self.show_receipts {
+            return None;
+        }
+        let shown: Vec<&String> = users.iter().take(4).collect();
+        let more = users.len().saturating_sub(shown.len());
+        let names: Vec<String> = users
+            .iter()
+            .map(|u| {
+                self.members.iter().find(|m| m.user_id == *u).map(|m| m.name().to_owned()).unwrap_or_else(|| u.clone())
+            })
+            .collect();
+        let mut row = div().flex().items_center().gap(px(2.));
+        for u in shown {
+            let member = self.members.iter().find(|m| m.user_id == *u);
+            let name = member.map(|m| m.name().to_owned()).unwrap_or_else(|| u.clone());
+            let image = member
+                .and_then(|m| m.avatar_url.clone())
+                .and_then(|url| self.avatars.update(cx, |a, cx| a.get(self.summary.key.account, Some(&url), cx)));
+            row = row.child(crate::avatars::avatar_or_image(image, u, &name, 16.));
+        }
+        if more > 0 {
+            row = row.child(typo(div().text_color(c(ON_VAR)), TypeRole::LabelSmall).child(format!("+{more}")));
+        }
+        Some(
+            gpui_kit_material::prelude::MaterialTooltip::plain(
+                SharedString::from(format!("rr-{key}")),
+                format!("Read by {}", names.join(", ")),
+            )
+            .trigger(row.id(SharedString::from(format!("rr-row-{key}"))))
+            .into_any_element(),
+        )
+    }
+
+    /// "Alice and Bob are typing…" above the composer.
+    pub(super) fn render_typing(&self) -> Option<AnyElement> {
+        let names = &self.typing;
+        if names.is_empty() {
+            return None;
+        }
+        let text = match names.as_slice() {
+            [a] => format!("{a} is typing…"),
+            [a, b] => format!("{a} and {b} are typing…"),
+            [a, b, rest @ ..] => format!("{a}, {b} and {} others are typing…", rest.len()),
+            [] => return None,
+        };
+        Some(
+            enter(
+                typo(div().mx(px(16.)).mb(px(4.)).text_color(c(ON_VAR)), TypeRole::BodySmall).child(text),
+                "typing",
+                4.,
+            )
+            .into_any_element(),
+        )
+    }
+
+    /// The newest pinned message, as a banner under the header (click to jump to it).
+    pub(super) fn render_pinned(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let id = self.pinned.last()?.clone();
+        let text = self
+            .rows
+            .iter()
+            .find_map(|r| match r {
+                Row::Event { item, .. } => item
+                    .as_event()
+                    .filter(|e| e.event_id().is_some_and(|i| i.as_str() == id))
+                    .and_then(|e| e.content().as_message().map(|m| m.body().to_owned())),
+                _ => None,
+            })
+            .unwrap_or_else(|| "Pinned message".into());
+        let count = self.pinned.len();
+        Some(
+            div()
+                .id("pinned-banner")
+                .mx(px(12.))
+                .mt(px(6.))
+                .px(px(14.))
+                .py(px(8.))
+                .rounded(px(16.))
+                .bg(c(SURFACE_HI))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.jump_to_event(&id, cx) {
+                        this.composer_notice = Some("That message is further back than what is loaded.".into());
+                        cx.notify();
+                    }
+                }))
+                .child(icon("push_pin", 18., PRIMARY))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .child(typo(div().text_color(c(PRIMARY)), TypeRole::LabelMedium).child(if count > 1 {
+                            format!("Pinned message · {count}")
+                        } else {
+                            "Pinned message".into()
+                        }))
+                        .child(typo(div().truncate(), TypeRole::BodyMedium).child(text)),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Full-size image viewer over the conversation; click or Escape closes it.
+    pub(super) fn render_lightbox(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (image, name, source, room) = self.lightbox.clone()?;
+        Some(
+            enter_overlay(
+                div()
+                    .id("lightbox")
+                    .absolute()
+                    .inset_0()
+                    .bg(gpui::rgba(0x000000dd))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(12.))
+                    .p(px(24.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.lightbox = None;
+                        cx.notify();
+                    }))
+                    .child(img(image).max_w_full().max_h(gpui::relative(0.85)).object_fit(gpui::ObjectFit::Contain))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(
+                                gpui_kit_material::prelude::MaterialButton::new("lightbox-save")
+                                    .variant(gpui_kit_material::prelude::ButtonVariant::Tonal)
+                                    .icon(sym("download"))
+                                    .child("Save")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.save_file(name.clone(), source.clone(), room.clone());
+                                        cx.stop_propagation();
+                                    })),
+                            )
+                            .child(
+                                gpui_kit_material::prelude::MaterialButton::new("lightbox-close")
+                                    .variant(gpui_kit_material::prelude::ButtonVariant::Text)
+                                    .child("Close")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.lightbox = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+                "lightbox",
+                0.,
+            )
+            .into_any_element(),
+        )
+    }
+
+    /// A one-line description of a state event (joins, renames, …), or None to hide it.
+    pub(super) fn state_text(ev: &EventTimelineItem) -> Option<(&'static str, String)> {
+        use accord_core::matrix_sdk_ui::timeline::{
+            AnyOtherStateEventContentChange as S, MembershipChange as M, TimelineItemContent as C,
+        };
+        let who = match ev.sender_profile() {
+            accord_core::matrix_sdk_ui::timeline::TimelineDetails::Ready(p) => {
+                p.display_name.clone().unwrap_or_else(|| ev.sender().to_string())
+            }
+            _ => ev.sender().to_string(),
+        };
+        Some(match ev.content() {
+            C::MembershipChange(m) => {
+                let target = m.display_name().unwrap_or_else(|| m.user_id().localpart().to_owned());
+                match m.change()? {
+                    M::Joined | M::InvitationAccepted => ("login", format!("{target} joined")),
+                    M::Left => ("logout", format!("{target} left")),
+                    M::Invited => ("person_add", format!("{who} invited {target}")),
+                    M::Kicked => ("person_remove", format!("{who} removed {target}")),
+                    M::Banned | M::KickedAndBanned => ("block", format!("{who} banned {target}")),
+                    M::Unbanned => ("lock_open", format!("{who} unbanned {target}")),
+                    M::InvitationRejected => ("close", format!("{target} declined the invite")),
+                    M::InvitationRevoked => ("close", format!("{who} withdrew {target}'s invite")),
+                    M::Knocked => ("front_hand", format!("{target} asked to join")),
+                    _ => return None,
+                }
+            }
+            C::ProfileChange(p) => match (p.displayname_change(), p.avatar_url_change()) {
+                (Some(c), _) => match (&c.old, &c.new) {
+                    (Some(o), Some(n)) => ("badge", format!("{o} is now {n}")),
+                    (None, Some(n)) => ("badge", format!("{} set their name to {n}", p.user_id())),
+                    _ => ("badge", format!("{who} removed their name")),
+                },
+                (None, Some(_)) => ("account_circle", format!("{who} changed their picture")),
+                _ => return None,
+            },
+            C::OtherState(o) => match o.content() {
+                S::RoomName(_) => ("edit", format!("{who} renamed the room")),
+                S::RoomTopic(_) => ("subject", format!("{who} changed the topic")),
+                S::RoomAvatar(_) => ("image", format!("{who} changed the room picture")),
+                S::RoomEncryption(_) => ("lock", "Messages here are end-to-end encrypted".into()),
+                S::RoomCreate(_) => ("celebration", format!("{who} created the room")),
+                S::RoomPinnedEvents(_) => ("push_pin", format!("{who} changed the pinned messages")),
+                S::RoomJoinRules(_) => ("key", format!("{who} changed who can join")),
+                S::RoomHistoryVisibility(_) => ("history", format!("{who} changed who can read history")),
+                S::RoomPowerLevels(_) => ("shield_person", format!("{who} changed permissions")),
+                S::RoomCanonicalAlias(_) => ("alternate_email", format!("{who} changed the room's address")),
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+
+    /// A run of state events: the first line, and "and N more" that expands.
+    pub(super) fn render_states(
+        &mut self,
+        ix: usize,
+        items: &[std::sync::Arc<accord_core::matrix_sdk_ui::timeline::TimelineItem>],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let lines: Vec<(&'static str, String)> =
+            items.iter().filter_map(|i| i.as_event().and_then(Self::state_text)).collect();
+        let key = format!(
+            "states-{ix}-{}",
+            items.first().and_then(|i| i.as_event()).map(super::item_key).unwrap_or_default()
+        );
+        let expanded = self.expanded_states.contains(&key);
+        let shown: Vec<&(&str, String)> =
+            if expanded { lines.iter().collect() } else { lines.iter().take(1).collect() };
+        let more = lines.len().saturating_sub(1);
+        let k2 = key.clone();
+        div()
+            .w_full()
+            .px(px(24.))
+            .py(px(4.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(2.))
+            .children(shown.into_iter().map(|(ic, t)| {
+                typo(div().flex().items_center().gap(px(6.)).text_color(c(ON_VAR)), TypeRole::BodySmall)
+                    .child(icon(ic, 14., ON_VAR))
+                    .child(t.clone())
+            }))
+            .when(more > 0, |d| {
+                d.child(
+                    typo(
+                        div().id(SharedString::from(key.clone())).text_color(c(PRIMARY)).cursor_pointer().on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if !this.expanded_states.remove(&k2) {
+                                    this.expanded_states.insert(k2.clone());
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                        TypeRole::LabelMedium,
+                    )
+                    .child(if expanded {
+                        "Show less".to_owned()
+                    } else {
+                        format!("and {more} more")
+                    }),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+impl ChatView {
+    /// "View source" dialog with the event's JSON.
+    pub(super) fn render_source(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let json = self.source_view.clone()?;
+        let copy = json.clone();
+        Some(
+            gpui_kit_material::prelude::MaterialDialog::new("view-source")
+                .modal(true)
+                .width(640.)
+                .headline("Event source")
+                .content(
+                    div()
+                        .id("source-scroll")
+                        .mx(px(24.))
+                        .max_h(px(480.))
+                        .overflow_y_scroll()
+                        .p(px(12.))
+                        .rounded(px(12.))
+                        .bg(c(SURFACE_HIER))
+                        .font_family("monospace")
+                        .text_size(px(12.))
+                        .child(json),
+                )
+                .on_dismiss({
+                    let this = cx.entity().downgrade();
+                    move |_, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.source_view = None;
+                            cx.notify();
+                        });
+                    }
+                })
+                .action(
+                    gpui_kit_material::prelude::MaterialButton::new("source-copy")
+                        .variant(gpui_kit_material::prelude::ButtonVariant::Text)
+                        .child("Copy")
+                        .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()))),
+                )
+                .action(
+                    gpui_kit_material::prelude::MaterialButton::new("source-close")
+                        .variant(gpui_kit_material::prelude::ButtonVariant::Filled)
+                        .child("Close")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.source_view = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn open_search(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let field = cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx));
+        cx.subscribe(&field, |this: &mut Self, _, ev: &gpui_kit::component::input::InputEvent, cx| {
+            if let gpui_kit::component::input::InputEvent::PressEnter { .. } = ev {
+                this.run_search(cx);
+            }
+        })
+        .detach();
+        let f = field.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(60)).await;
+            let _ = cx.update(|window, cx| f.update(cx, |s, cx| s.focus(window, cx)));
+        })
+        .detach();
+        self.search = Some((field, Vec::new(), false));
+        cx.notify();
+    }
+
+    fn run_search(&mut self, cx: &mut Context<Self>) {
+        let Some((field, _, _)) = &self.search else { return };
+        let term = field.read(cx).value().trim().to_owned();
+        if term.is_empty() {
+            return;
+        }
+        if let Some(s) = &mut self.search {
+            s.2 = true;
+        }
+        let (mgr, key) = (self.mgr.clone(), self.sources[0].key.clone());
+        let task =
+            on_backend(&self.rt, async move { mgr.account(&key.account)?.search_messages(&key.room, &term).await });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(s) = &mut this.search {
+                    s.2 = false;
+                    match res {
+                        Some(Ok(hits)) => s.1 = hits,
+                        Some(Err(e)) => this.composer_notice = Some(format!("Search failed: {e}")),
+                        None => {}
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Message search dialog (server-side; the server cannot search encrypted rooms).
+    pub(super) fn render_search(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (field, hits, loading) = self.search.as_ref()?;
+        let n = hits.len();
+        let mut list = div().id("search-results").max_h(px(420.)).overflow_y_scroll().flex().flex_col().gap(px(2.));
+        for (i, h) in hits.iter().enumerate() {
+            let id = h.event_id.clone();
+            let who = self
+                .members
+                .iter()
+                .find(|m| m.user_id == h.sender)
+                .map(|m| m.name().to_owned())
+                .unwrap_or(h.sender.clone());
+            let when = chrono::DateTime::from_timestamp_millis(h.timestamp_ms as i64)
+                .map(|d| d.with_timezone(&chrono::Local).format("%e %b %Y, %H:%M").to_string())
+                .unwrap_or_default();
+            list = list.child(
+                gpui_kit_material::prelude::ListItem::new(SharedString::from(format!("hit-{i}")), h.body.clone())
+                    .supporting(format!("{who} · {when}"))
+                    .density(gpui_kit_material::prelude::ListDensity::Compact)
+                    .segment(gpui_kit_material::tokens::shape::list_corners(i, n))
+                    .container(SURFACE_HI)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.search = None;
+                        if !this.jump_to_event(&id, cx) {
+                            this.composer_notice = Some("That message is further back than what is loaded.".into());
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let encrypted = self.summary.is_encrypted;
+        Some(
+            gpui_kit_material::prelude::MaterialDialog::new("message-search")
+                .modal(true)
+                .width(560.)
+                .headline("Search messages")
+                .content(
+                    div()
+                        .px(px(24.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(
+                            gpui_kit_material::prelude::TextField::new("search-field", field)
+                                .outlined()
+                                .label("Search, then press Enter")
+                                .w_full(),
+                        )
+                        .when(encrypted, |d| {
+                            d.child(
+                                typo(div().text_color(c(ON_VAR)), TypeRole::BodySmall)
+                                    .child("This room is encrypted, so your server can't search it. Only messages it can read will show."),
+                            )
+                        })
+                        .when(*loading, |d| {
+                            d.child(gpui_kit_material::prelude::LoadingIndicator::new("search-loading", "Searching"))
+                        })
+                        .child(list),
+                )
+                .on_dismiss({
+                    let this = cx.entity().downgrade();
+                    move |_, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.search = None;
+                            cx.notify();
+                        });
+                    }
+                })
+                .into_any_element(),
+        )
+    }
+}
+
+/// What the image viewer shows: the picture, its file name, where to download it, its room.
+pub(super) type Lightbox =
+    (std::sync::Arc<gpui::Image>, String, accord_core::matrix_sdk::ruma::events::room::MediaSource, RoomKey);

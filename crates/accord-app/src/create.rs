@@ -178,6 +178,18 @@ impl CreateView {
         }
     }
 
+    /// Open straight on "Join" with a link or address filled in.
+    pub fn prefill_join(&mut self, address: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.address.update(cx, |s, cx| s.set_value(address, window, cx));
+        self.set_mode(Mode::Join, cx);
+    }
+
+    /// Open straight on "Start a conversation" with someone filled in.
+    pub fn prefill_dm(&mut self, user: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.people.update(cx, |s, cx| s.set_value(user, window, cx));
+        self.set_mode(Mode::Dm, cx);
+    }
+
     fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.mode = mode;
         self.error = None;

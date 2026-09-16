@@ -12,6 +12,7 @@ mod chat;
 mod create;
 mod demo;
 mod login;
+mod richtext;
 mod theme;
 
 use std::sync::Arc;

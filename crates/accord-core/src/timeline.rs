@@ -175,3 +175,176 @@ impl Account {
         self.timelines.lock().unwrap().remove(room);
     }
 }
+
+/// A message found by server-side search.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SearchHit {
+    pub event_id: String,
+    pub sender: String,
+    pub body: String,
+    pub timestamp_ms: u64,
+}
+
+/// OpenGraph-style preview of a link, from the homeserver.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UrlPreview {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub site: Option<String>,
+    /// `mxc://` URI of the preview image.
+    pub image: Option<String>,
+}
+
+impl RoomTimeline {
+    /// Pin or unpin a message for everyone in the room.
+    pub async fn set_pinned(&self, event_id: &str, pinned: bool) -> Result<()> {
+        let id = matrix_sdk::ruma::EventId::parse(event_id).map_err(|e| Error::Invalid(e.to_string()))?;
+        let room = self.inner.room();
+        if pinned {
+            room.pin_event(&id).await?;
+        } else {
+            room.unpin_event(&id).await?;
+        }
+        Ok(())
+    }
+
+    /// IDs of the pinned messages, oldest first.
+    pub fn pinned_ids(&self) -> Vec<String> {
+        self.inner.room().pinned_event_ids().unwrap_or_default().iter().map(|e| e.to_string()).collect()
+    }
+
+    /// Vote in a poll (`answers` are answer IDs; one for a single-choice poll).
+    pub async fn vote(&self, poll_start: &str, answers: Vec<String>) -> Result<()> {
+        use matrix_sdk::ruma::events::poll::unstable_response::UnstablePollResponseEventContent;
+        let id = matrix_sdk::ruma::OwnedEventId::try_from(poll_start).map_err(|e| Error::Invalid(e.to_string()))?;
+        self.inner.send(UnstablePollResponseEventContent::new(answers, id).into()).await?;
+        Ok(())
+    }
+
+    /// End a poll you started.
+    pub async fn end_poll(&self, poll_start: &str) -> Result<()> {
+        use matrix_sdk::ruma::events::poll::unstable_end::UnstablePollEndEventContent;
+        let id = matrix_sdk::ruma::OwnedEventId::try_from(poll_start).map_err(|e| Error::Invalid(e.to_string()))?;
+        self.inner.send(UnstablePollEndEventContent::new("The poll has ended", id).into()).await?;
+        Ok(())
+    }
+
+    /// Create a poll (single choice unless `max_selections` > 1).
+    pub async fn send_poll(&self, question: &str, answers: &[String], max_selections: u32) -> Result<()> {
+        use matrix_sdk::ruma::events::poll::{
+            start::PollKind,
+            unstable_start::{
+                NewUnstablePollStartEventContent, UnstablePollAnswer, UnstablePollAnswers,
+                UnstablePollStartContentBlock,
+            },
+        };
+        let answers: Vec<UnstablePollAnswer> =
+            answers.iter().enumerate().map(|(i, a)| UnstablePollAnswer::new(format!("a{i}"), a.clone())).collect();
+        let answers = UnstablePollAnswers::try_from(answers).map_err(|_| Error::Invalid("2 to 20 answers".into()))?;
+        let mut block = UnstablePollStartContentBlock::new(question.to_owned(), answers);
+        block.kind = PollKind::Disclosed;
+        block.max_selections = max_selections.max(1).into();
+        let content = NewUnstablePollStartEventContent::new(block);
+        self.inner
+            .send(matrix_sdk::ruma::events::AnyMessageLikeEventContent::UnstablePollStart(content.into()))
+            .await?;
+        Ok(())
+    }
+
+    /// Share a location (`geo:` URI built from latitude and longitude).
+    pub async fn send_location(&self, latitude: f64, longitude: f64, description: &str) -> Result<()> {
+        self.inner
+            .send_location(description.to_owned(), format!("geo:{latitude},{longitude}"), None, None, None, None)
+            .await?;
+        Ok(())
+    }
+
+    /// Retry a message that failed to send, or give up on it.
+    pub async fn retry_send(&self, id: &TimelineEventItemId) -> Result<()> {
+        self.inner.retry_send(id, matrix_sdk_ui::timeline::SendTarget::Event).await?;
+        Ok(())
+    }
+
+    pub async fn abort_send(&self, id: &TimelineEventItemId) -> Result<()> {
+        self.inner.abort_send(id, matrix_sdk_ui::timeline::SendTarget::Event).await?;
+        Ok(())
+    }
+
+    /// Mark everything read with a public or private read receipt.
+    pub async fn mark_read_with(&self, private: bool) -> Result<bool> {
+        let kind = if private { ReceiptType::ReadPrivate } else { ReceiptType::Read };
+        Ok(self.inner.mark_as_read(kind).await?)
+    }
+}
+
+impl Account {
+    /// A timeline of one thread (its root and replies). Messages sent on it go to the thread.
+    pub async fn thread_timeline(&self, room: &RoomId, root: &str) -> Result<RoomTimeline> {
+        use matrix_sdk_ui::timeline::TimelineFocus;
+        let id = OwnedEventId::try_from(root).map_err(|e| Error::Invalid(e.to_string()))?;
+        let r = self.room(room)?;
+        let tl = r.timeline_builder().with_focus(TimelineFocus::Thread { thread_id: id }).build().await?;
+        Ok(RoomTimeline { key: self.key(room), inner: Arc::new(tl) })
+    }
+
+    /// Who is typing in `room` (display names, excluding this account), as it changes.
+    pub fn typing_stream(&self, room: &RoomId) -> Result<impl futures_util::Stream<Item = Vec<String>> + use<>> {
+        let r = self.room(room)?;
+        let (guard, mut rx) = r.subscribe_to_typing_notifications();
+        Ok(async_stream::stream! {
+            let _guard = guard;
+            while let Ok(users) = rx.recv().await {
+                let mut names = Vec::new();
+                for u in users {
+                    let name = match r.get_member_no_sync(&u).await {
+                        Ok(Some(m)) => m.name().to_owned(),
+                        _ => u.localpart().to_owned(),
+                    };
+                    names.push(name);
+                }
+                yield names;
+            }
+        })
+    }
+
+    /// Server-side message search in one room (unencrypted rooms only; the server cannot read
+    /// encrypted messages).
+    pub async fn search_messages(&self, room: &RoomId, term: &str) -> Result<Vec<SearchHit>> {
+        use matrix_sdk::ruma::api::client::search::search_events::v3::{Categories, Criteria, Request};
+        let mut criteria = Criteria::new(term.to_owned());
+        criteria.filter.rooms = Some(vec![room.to_owned()]);
+        let mut categories = Categories::new();
+        categories.room_events = Some(criteria);
+        let res = self.client.send(Request::new(categories)).await?;
+        let mut out = Vec::new();
+        for hit in res.search_categories.room_events.results {
+            let Some(raw) = hit.result else { continue };
+            let v: serde_json::Value = match raw.deserialize_as() {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            out.push(SearchHit {
+                event_id: v["event_id"].as_str().unwrap_or_default().to_owned(),
+                sender: v["sender"].as_str().unwrap_or_default().to_owned(),
+                body: v["content"]["body"].as_str().unwrap_or_default().to_owned(),
+                timestamp_ms: v["origin_server_ts"].as_u64().unwrap_or_default(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// The homeserver's preview of a web link.
+    pub async fn url_preview(&self, url: &str) -> Result<UrlPreview> {
+        use matrix_sdk::ruma::api::client::authenticated_media::get_media_preview::v1::Request;
+        let res = self.client.send(Request::new(url.to_owned())).await?;
+        let Some(data) = res.data else { return Ok(UrlPreview::default()) };
+        let v: serde_json::Value = serde_json::from_str(data.get()).unwrap_or_default();
+        let s = |k: &str| v[k].as_str().map(ToOwned::to_owned).filter(|s| !s.is_empty());
+        Ok(UrlPreview {
+            title: s("og:title"),
+            description: s("og:description"),
+            site: s("og:site_name"),
+            image: s("og:image").filter(|i| i.starts_with("mxc://")),
+        })
+    }
+}

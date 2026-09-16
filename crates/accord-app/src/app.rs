@@ -91,6 +91,10 @@ pub struct AppView {
     /// When set, the quick switcher picks where to forward this message.
     quick_forward: Option<accord_core::matrix_sdk::ruma::events::room::message::RoomMessageEventContent>,
     chat_sub: Option<Subscription>,
+    /// A thread open beside the conversation.
+    thread: Option<(Entity<ChatView>, Subscription)>,
+    /// The room whose info panel is open.
+    info_open: Option<RoomKey>,
     space_children: std::collections::HashMap<RoomKey, Vec<SpaceEntry>>,
     /// Bumped on every rail selection, so the panel's content plays its entrance.
     nav_gen: u64,
@@ -216,6 +220,8 @@ impl AppView {
             quick_target: None,
             quick_forward: None,
             chat_sub: None,
+            thread: None,
+            info_open: None,
             space_children: Default::default(),
             nav_gen: 0,
             login: None,
@@ -405,13 +411,11 @@ impl AppView {
         self.mgr.notifications().set_focused_room(Some(key.clone()));
         let (mgr, rt) = (self.mgr.clone(), self.rt.clone());
         let avatars = self.avatars.clone();
-        let chat = cx.new(|cx| ChatView::new(mgr, rt, avatars, summary, window, cx));
-        self.chat_sub = Some(cx.subscribe_in(&chat, window, |this, _, ev: &ChatEvent, window, cx| match ev {
-            ChatEvent::Forward(content) => {
-                this.quick_forward = Some(content.clone());
-                this.open_quick(window, cx);
-            }
-        }));
+        let chat = cx.new(|cx| ChatView::new(mgr, rt, avatars, summary, None, window, cx));
+        self.chat_sub = Some(
+            cx.subscribe_in(&chat, window, |this, _, ev: &ChatEvent, window, cx| this.on_chat_event(ev, window, cx)),
+        );
+        self.thread = None;
         self.chat = Some(chat);
         self.room = Some(key);
         cx.notify();
@@ -619,6 +623,88 @@ impl AppView {
                     let _ = this.update(cx, |this, cx| this.close_quick(window, cx));
                 }),
         )
+    }
+
+    fn on_chat_event(&mut self, ev: &ChatEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            ChatEvent::Forward(content) => {
+                self.quick_forward = Some((**content).clone());
+                self.open_quick(window, cx);
+            }
+            ChatEvent::OpenLink(link) => self.open_matrix_link(link.clone(), window, cx),
+            ChatEvent::OpenThread(key, root) => {
+                let Some(summary) = self.mgr.inbox().get(key) else { return };
+                let (mgr, rt, avatars, root) = (self.mgr.clone(), self.rt.clone(), self.avatars.clone(), root.clone());
+                let view = cx.new(|cx| ChatView::new(mgr, rt, avatars, summary, Some(root), window, cx));
+                let sub = cx.subscribe_in(&view, window, |this, _, ev: &ChatEvent, window, cx| {
+                    this.on_chat_event(ev, window, cx)
+                });
+                self.thread = Some((view, sub));
+                cx.notify();
+            }
+            ChatEvent::CloseThread => {
+                self.thread = None;
+                cx.notify();
+            }
+            ChatEvent::ToggleInfo(key) => {
+                self.info_open = if self.info_open.as_ref() == Some(key) { None } else { Some(key.clone()) };
+                cx.notify();
+            }
+        }
+    }
+
+    /// A Matrix link: open the room (and message) if it is joined on some account, otherwise
+    /// offer to join it; a person's link offers a conversation with them.
+    fn open_matrix_link(&mut self, link: accord_core::MatrixLink, window: &mut Window, cx: &mut Context<Self>) {
+        use accord_core::MatrixLink;
+        if let MatrixLink::User(user) = &link {
+            self.open_create(window, cx);
+            if let Some((v, _)) = &self.create {
+                let user = user.clone();
+                v.update(cx, |v, cx| v.prefill_dm(user, window, cx));
+            }
+            return;
+        }
+        let Some(room) = link.room().map(ToOwned::to_owned) else { return };
+        let found = self
+            .mgr
+            .inbox()
+            .snapshot(&InboxFilter { include_spaces: true, ..Default::default() })
+            .into_iter()
+            .find(|r| r.key.room.as_str() == room || r.canonical_alias.as_deref() == Some(room.as_str()));
+        match found {
+            Some(r) => {
+                self.wait_and_open(r.key.clone(), cx);
+                if let MatrixLink::Event { event, .. } = &link {
+                    // Once the room is open, bring the message into view.
+                    let event = event.clone();
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_millis(800)).await;
+                        let _ = this.update(cx, |t, cx| {
+                            if let Some(chat) = &t.chat {
+                                chat.update(cx, |c, cx| c.reveal_event(&event, cx));
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            None => {
+                let text = match &link {
+                    MatrixLink::Room { room, via } | MatrixLink::Event { room, via, .. } if !via.is_empty() => {
+                        format!(
+                            "https://matrix.to/#/{room}?{}",
+                            via.iter().map(|v| format!("via={v}")).collect::<Vec<_>>().join("&")
+                        )
+                    }
+                    _ => room,
+                };
+                self.open_create(window, cx);
+                if let Some((v, _)) = &self.create {
+                    v.update(cx, |v, cx| v.prefill_join(text, window, cx));
+                }
+            }
+        }
     }
 
     /// The rail's "+": create a room or space (inside the space being viewed, if any), or join one.
@@ -1933,6 +2019,19 @@ impl Render for AppView {
             .child(self.render_rail(window, cx))
             .child(self.render_panel(window, cx))
             .child(main)
+            .when_some(self.thread.as_ref().map(|(v, _)| v.clone()), |d, v| {
+                d.child(
+                    div()
+                        .w(px(420.))
+                        .flex_none()
+                        .my(px(8.))
+                        .mr(px(8.))
+                        .rounded(px(28.))
+                        .bg(c(BG))
+                        .overflow_hidden()
+                        .child(enter(div().size_full().child(v), "thread-panel", 12.)),
+                )
+            })
             .when_some(self.login.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(v))
             .when_some(self.create.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(v))
             .when_some(self.verify.as_ref(), |d, v| d.child(self.render_verify(v, cx)))

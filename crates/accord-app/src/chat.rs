@@ -17,6 +17,7 @@ use gpui::{
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 
 mod compose;
+mod reading;
 use compose::{EmojiTarget, Suggestion};
 use tokio::runtime::Handle;
 
@@ -56,7 +57,12 @@ struct Source {
 enum Row {
     Date(String),
     NewMarker,
-    Event { src: usize, item: Arc<TimelineItem> },
+    Event {
+        src: usize,
+        item: Arc<TimelineItem>,
+    },
+    /// Consecutive state events (joins, renames, …), shown collapsed.
+    States(Vec<Arc<TimelineItem>>),
 }
 
 enum ImageSlot {
@@ -67,17 +73,51 @@ enum ImageSlot {
 
 /// What to draw for one message's body.
 enum Body {
-    Text(String, bool),
+    /// Formatted (or linkified plain) text; edited; a bot notice.
+    Text {
+        blocks: Vec<crate::richtext::Block>,
+        edited: bool,
+        notice: bool,
+    },
+    Poll {
+        start_id: String,
+        result: accord_core::matrix_sdk_ui::timeline::PollResult,
+        own: bool,
+    },
+    Location {
+        text: String,
+        uri: String,
+    },
     Undecryptable,
     Deleted,
-    Image { key: String, source: MediaSource, thumb: Option<MediaSource>, w: f32, h: f32, caption: Option<String> },
-    File { name: String, detail: String, source: MediaSource, icon: &'static str },
+    Image {
+        key: String,
+        source: MediaSource,
+        thumb: Option<MediaSource>,
+        w: f32,
+        h: f32,
+        caption: Option<String>,
+    },
+    File {
+        name: String,
+        detail: String,
+        source: MediaSource,
+        icon: &'static str,
+    },
 }
 
 /// What the conversation asks of the window around it.
 pub enum ChatEvent {
     /// Forward this message content: let the person pick a conversation on any account.
-    Forward(accord_core::matrix_sdk::ruma::events::room::message::RoomMessageEventContent),
+    Forward(Box<accord_core::matrix_sdk::ruma::events::room::message::RoomMessageEventContent>),
+    /// A Matrix link (room, message or person) was clicked.
+    OpenLink(accord_core::MatrixLink),
+    /// Open a thread beside the conversation (room, root event).
+    OpenThread(RoomKey, String),
+    /// This is a thread panel and it should close.
+    CloseThread,
+    /// Show or hide the room info panel.
+    ToggleInfo(RoomKey),
 }
 
 impl gpui::EventEmitter<ChatEvent> for ChatView {}
@@ -109,6 +149,27 @@ pub struct ChatView {
     emoji_query: Entity<InputState>,
     emoji_group: usize,
     emoji_tone: emojis::SkinTone,
+    /// Spoilers revealed, per message.
+    revealed: HashMap<String, std::collections::HashSet<usize>>,
+    /// Link previews (None while loading or when there is none).
+    previews: HashMap<String, Option<accord_core::UrlPreview>>,
+    previews_enabled: bool,
+    show_receipts: bool,
+    /// A message to highlight briefly after jumping to it.
+    flash: Option<String>,
+    /// Who is typing (display names).
+    typing: Vec<String>,
+    /// Pinned message IDs.
+    pinned: Vec<String>,
+    lightbox: Option<reading::Lightbox>,
+    /// Runs of state events the person expanded.
+    expanded_states: std::collections::HashSet<String>,
+    /// The thread this view shows, if it is a thread panel.
+    thread_root: Option<String>,
+    /// "View source": the event's JSON.
+    source_view: Option<String>,
+    /// Message search: the field, the results, and whether a search is running.
+    search: Option<(Entity<InputState>, Vec<accord_core::SearchHit>, bool)>,
     /// Which source the composer sends to (merged chats: newest by default).
     target: Option<usize>,
     images: HashMap<String, ImageSlot>,
@@ -138,6 +199,7 @@ impl ChatView {
         rt: Handle,
         avatars: Entity<AvatarStore>,
         summary: RoomSummary,
+        thread_root: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -175,7 +237,9 @@ impl ChatView {
                 .collect()
         };
 
-        let placeholder = if !summary.merged_networks.is_empty() {
+        let placeholder = if thread_root.is_some() {
+            "Reply in thread".to_owned()
+        } else if !summary.merged_networks.is_empty() {
             format!("Message {}", summary.name)
         } else {
             match &summary.bridge {
@@ -221,6 +285,36 @@ impl ChatView {
         })
         .detach();
 
+        // Who is typing (not in thread panels).
+        if thread_root.is_none() {
+            let (mgr, key) = (mgr.clone(), key.clone());
+            let (ttx, mut trx) = mpsc::unbounded::<Vec<String>>();
+            rt.spawn(async move {
+                let Ok(a) = mgr.account(&key.account) else { return };
+                let Ok(stream) = a.typing_stream(&key.room) else { return };
+                futures::pin_mut!(stream);
+                while let Some(names) = stream.next().await {
+                    if ttx.unbounded_send(names).is_err() {
+                        break;
+                    }
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                while let Some(names) = trx.next().await {
+                    if this
+                        .update(cx, |this, cx| {
+                            this.typing = names;
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
         // Members, for @-autocomplete.
         {
             let (mgr, key) = (mgr.clone(), key.clone());
@@ -236,10 +330,14 @@ impl ChatView {
         let (tx, mut rx) = mpsc::unbounded::<TimelineMsg>();
         for (ix, src) in sources.iter().enumerate() {
             let (mgr, key, tx) = (mgr.clone(), src.key.clone(), tx.clone());
+            let thread = thread_root.clone();
             rt.spawn(async move {
                 let run = async {
                     let account = mgr.account(&key.account)?;
-                    let tl = account.timeline(&key.room).await?;
+                    let tl = match &thread {
+                        Some(root) => account.thread_timeline(&key.room, root).await?,
+                        None => account.timeline(&key.room).await?,
+                    };
                     let _ = tx.unbounded_send(TimelineMsg::Ready(ix, tl.clone()));
                     let (items, stream) = tl.subscribe().await;
                     let _ = tx.unbounded_send(TimelineMsg::Reset(ix, items));
@@ -305,6 +403,18 @@ impl ChatView {
             emoji_query,
             emoji_group: 0,
             emoji_tone: emojis::SkinTone::Default,
+            revealed: HashMap::new(),
+            previews: HashMap::new(),
+            previews_enabled: true,
+            show_receipts: true,
+            flash: None,
+            typing: Vec::new(),
+            pinned: Vec::new(),
+            lightbox: None,
+            expanded_states: Default::default(),
+            thread_root,
+            source_view: None,
+            search: None,
             target: None,
             images: HashMap::new(),
             reply_to: None,
@@ -341,6 +451,12 @@ impl ChatView {
                     }
                 } else if item.as_event().is_some_and(shown) {
                     rows.push(Row::Event { src: 0, item: item.clone() });
+                } else if item.as_event().and_then(Self::state_text).is_some() {
+                    // Consecutive state events collapse into one row.
+                    match rows.last_mut() {
+                        Some(Row::States(run)) => run.push(item.clone()),
+                        _ => rows.push(Row::States(vec![item.clone()])),
+                    }
                 }
             }
         } else {
@@ -365,6 +481,9 @@ impl ChatView {
         }
         self.rows = rows;
         self.list.reset(self.rows.len());
+        if let Some(tl) = &self.sources[0].timeline {
+            self.pinned = tl.pinned_ids();
+        }
     }
 
     /// The source the composer sends to: chosen, else the most recently active.
@@ -446,6 +565,11 @@ impl ChatView {
         cx.notify();
     }
 
+    /// Jump to a message by ID (from a link); returns whether it is loaded.
+    pub fn reveal_event(&mut self, event_id: &str, cx: &mut Context<Self>) -> bool {
+        self.jump_to_event(event_id, cx)
+    }
+
     /// Your newest message that can still be edited (for Up in an empty composer).
     fn last_own_editable(&self) -> Option<(usize, EventTimelineItem)> {
         self.rows.iter().rev().find_map(|row| match row {
@@ -477,7 +601,7 @@ impl ChatView {
     }
 
     /// Quote shown above a reply. Fetches the replied-to event once if it isn't loaded.
-    fn render_reply_quote(&mut self, src: usize, ev: &EventTimelineItem) -> Option<AnyElement> {
+    fn render_reply_quote(&mut self, src: usize, ev: &EventTimelineItem, cx: &mut Context<Self>) -> Option<AnyElement> {
         let details = ev.content().in_reply_to()?;
         let (who, text) = match &details.event {
             TimelineDetails::Ready(e) => {
@@ -510,8 +634,18 @@ impl ChatView {
             }
             _ => ("…".to_owned(), "Loading reply".to_owned()),
         };
+        // Clicking the quote jumps to the original message.
+        let target = details.event_id.to_string();
         Some(
             div()
+                .id(SharedString::from(format!("quote-{}-{target}", item_key(ev))))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.jump_to_event(&target, cx) {
+                        this.composer_notice = Some("The original message is further back than what is loaded.".into());
+                        cx.notify();
+                    }
+                }))
                 .flex()
                 .items_center()
                 .gap(px(6.))
@@ -605,8 +739,32 @@ impl ChatView {
         if content.is_unable_to_decrypt() {
             return Some(Body::Undecryptable);
         }
-        let m = content.as_message()?;
         let key = ev.event_id().map(|e| e.to_string()).unwrap_or_else(|| format!("{:?}", ev.identifier()));
+        if let Some(poll) = content.as_poll() {
+            return Some(Body::Poll {
+                start_id: ev.event_id().map(|e| e.to_string()).unwrap_or_default(),
+                result: poll.results(),
+                own: ev.is_own(),
+            });
+        }
+        if let Some(sticker) = content.as_sticker() {
+            let c = sticker.content();
+            let source = match &c.source {
+                accord_core::matrix_sdk::ruma::events::sticker::StickerMediaSource::Plain(u) => {
+                    MediaSource::Plain(u.clone())
+                }
+                accord_core::matrix_sdk::ruma::events::sticker::StickerMediaSource::Encrypted(f) => {
+                    MediaSource::Encrypted(f.clone())
+                }
+                _ => return None,
+            };
+            let (w, h) = (
+                c.info.width.map(|w| u64::from(w) as f32).unwrap_or(160.).min(200.),
+                c.info.height.map(|h| u64::from(h) as f32).unwrap_or(160.).min(200.),
+            );
+            return Some(Body::Image { key, source, thumb: None, w, h, caption: None });
+        }
+        let m = content.as_message()?;
         Some(match m.msgtype() {
             MessageType::Image(i) => {
                 let (w, h) = i
@@ -661,30 +819,82 @@ impl ChatView {
                 source: a.source.clone(),
                 icon: "audio-lines",
             },
-            other => Body::Text(
-                match other {
-                    MessageType::Emote(e) => format!("* {}", e.body),
-                    _ => m.body().to_owned(),
-                },
-                m.is_edited(),
-            ),
+            MessageType::Location(l) => Body::Location { text: l.body.clone(), uri: l.geo_uri.clone() },
+            other => {
+                use accord_core::matrix_sdk::ruma::events::room::message::MessageFormat;
+                let (plain, formatted, notice) = match other {
+                    MessageType::Text(t) => (t.body.clone(), t.formatted.clone(), false),
+                    MessageType::Notice(n) => (n.body.clone(), n.formatted.clone(), true),
+                    MessageType::Emote(e) => (format!("* {}", e.body), None, false),
+                    _ => (m.body().to_owned(), None, false),
+                };
+                let blocks = match formatted.filter(|f| f.format == MessageFormat::Html) {
+                    Some(f) => crate::richtext::parse_html(&f.body),
+                    None => crate::richtext::parse_plain(&plain),
+                };
+                Body::Text { blocks, edited: m.is_edited(), notice }
+            }
         })
     }
 
-    fn render_body(&mut self, body: Body, room: &RoomKey, local: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_body(
+        &mut self,
+        body: Body,
+        room: &RoomKey,
+        local: bool,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match body {
-            Body::Text(t, edited) => div()
-                .flex()
-                .flex_wrap()
-                .items_end()
-                .gap(px(6.))
-                .text_size(px(15.))
-                .line_height(px(22.))
-                .text_color(c(ON))
-                .when(local, |d| d.opacity(0.6))
-                .child(t)
-                .when(edited, |d| d.child(div().text_size(px(11.)).text_color(c(ON_MUTED)).child("(edited)")))
-                .into_any_element(),
+            Body::Text { blocks, edited, notice } => {
+                let preview = crate::richtext::web_links(&blocks)
+                    .into_iter()
+                    .next()
+                    .and_then(|url| self.url_preview(&url, room, cx));
+                let ctx = self.text_ctx(key, cx);
+                let text = crate::richtext::render(&blocks, &ctx, window, cx);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .when(local, |d| d.opacity(0.6))
+                    .when(notice, |d| d.opacity(0.85))
+                    .child(text)
+                    .when(edited, |d| d.child(div().text_size(px(11.)).text_color(c(ON_MUTED)).child("(edited)")))
+                    .children(preview)
+                    .into_any_element()
+            }
+            Body::Poll { start_id, result, own } => self.render_poll(start_id, result, own, room, cx),
+            Body::Location { text, uri } => {
+                let coords = uri.trim_start_matches("geo:").split(';').next().unwrap_or_default().to_owned();
+                let (lat, lon) = coords.split_once(',').unwrap_or(("0", "0"));
+                let url = format!("https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=15/{lat}/{lon}");
+                div()
+                    .id(SharedString::from(format!("loc-{key}")))
+                    .w(px(280.))
+                    .p(px(12.))
+                    .rounded(px(16.))
+                    .bg(c(SURFACE_HIER))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| cx.open_url(&url))
+                    .child(icon("location_on", 28., PRIMARY))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w(px(0.))
+                            .child(typo(div().truncate(), TypeRole::TitleSmall).child(text))
+                            .child(
+                                typo(div().text_color(c(ON_VAR)), TypeRole::BodySmall)
+                                    .child(format!("{coords} · Open map")),
+                            ),
+                    )
+                    .into_any_element()
+            }
             Body::Deleted => div()
                 .flex()
                 .items_center()
@@ -704,10 +914,28 @@ impl ChatView {
             Body::Image { key, source, thumb, w, h, caption } => {
                 let scale = (420. / w).min(320. / h).min(1.);
                 let (dw, dh) = ((w * scale).max(80.), (h * scale).max(60.));
+                let full = source.clone();
                 self.load_image(key.clone(), source, thumb, room.clone(), cx);
-                let frame = div().w(px(dw)).h(px(dh)).rounded(px(18.)).overflow_hidden().bg(c(SURFACE_HI));
+                let frame = div()
+                    .id(SharedString::from(format!("img-{key}")))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .rounded(px(18.))
+                    .overflow_hidden()
+                    .bg(c(SURFACE_HI));
                 let frame = match self.images.get(&key) {
-                    Some(ImageSlot::Ready(image)) => frame.child(img(image.clone()).w(px(dw)).h(px(dh))),
+                    Some(ImageSlot::Ready(image)) => {
+                        // Click opens the full-size viewer.
+                        let (image2, room2, name) =
+                            (image.clone(), room.clone(), caption.clone().unwrap_or_else(|| "image".into()));
+                        frame
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.lightbox = Some((image2.clone(), name.clone(), full.clone(), room2.clone()));
+                                cx.notify();
+                            }))
+                            .child(img(image.clone()).w(px(dw)).h(px(dh)))
+                    }
                     Some(ImageSlot::Failed) => frame
                         .flex()
                         .items_center()
@@ -820,6 +1048,7 @@ impl ChatView {
         let (src, item) = match row {
             Row::Date(d) => return divider(d, false).into_any_element(),
             Row::NewMarker => return divider("New".into(), true).into_any_element(),
+            Row::States(items) => return self.render_states(ix, &items, cx),
             Row::Event { src, item } => (src, item),
         };
         let Some(ev) = item.as_event() else { return div().into_any_element() };
@@ -842,10 +1071,13 @@ impl ChatView {
         let name_color = sender_color(&sender);
         let room = self.sources[src].key.clone();
         let network = self.sources[src].network.clone().filter(|_| self.sources.len() > 1);
-        let quote = self.render_reply_quote(src, ev);
+        let quote = self.render_reply_quote(src, ev, cx);
         let deleted = matches!(body, Body::Deleted);
         let media = matches!(body, Body::Image { .. } | Body::File { .. });
-        let body = self.render_body(body, &room, ev.is_local_echo(), cx);
+        let mentions = matches!(&body, Body::Text { blocks, .. }
+            if !own && crate::richtext::mentions_me(blocks, &self.sources[src].own_user, ev.content().as_message().map(|m| m.body()).unwrap_or_default()));
+        let item_key_str = item_key(ev);
+        let body = self.render_body(body, &room, ev.is_local_echo(), &item_key_str, window, cx);
         let reactions = self.render_reactions(src, ix, ev, cx);
 
         // Google-Messages-style toolbar beside the bubble: react, reply and more. It shows while
@@ -913,7 +1145,49 @@ impl ChatView {
                 menu = menu.item(MaterialMenuItem::new("Forward").leading(icon("forward", 20., ON_VAR)).on_click(
                     move |_, _, cx| {
                         let content = content.clone();
-                        let _ = this.update(cx, |_, cx| cx.emit(ChatEvent::Forward(content)));
+                        let _ = this.update(cx, |_, cx| cx.emit(ChatEvent::Forward(Box::new(content))));
+                    },
+                ));
+            }
+            if let Some(event_id) = ev.event_id().filter(|_| self.thread_root.is_none()) {
+                let (this, room2, eid) = (this.clone(), room.clone(), event_id.to_string());
+                menu =
+                    menu.item(MaterialMenuItem::new("Reply in thread").leading(icon("forum", 20., ON_VAR)).on_click(
+                        move |_, _, cx| {
+                            let (room2, eid) = (room2.clone(), eid.clone());
+                            let _ = this.update(cx, |_, cx| cx.emit(ChatEvent::OpenThread(room2, eid)));
+                        },
+                    ));
+                let pinned = self.pinned.iter().any(|p| p == event_id.as_str());
+                let (tl, eid) = (self.sources[src].timeline.clone(), event_id.to_string());
+                let rt = self.rt.clone();
+                menu = menu.item(
+                    MaterialMenuItem::new(if pinned { "Unpin" } else { "Pin" })
+                        .leading(icon("push_pin", 20., ON_VAR))
+                        .on_click(move |_, _, _| {
+                            if let Some(tl) = tl.clone() {
+                                let eid = eid.clone();
+                                rt.spawn(async move {
+                                    if let Err(e) = tl.set_pinned(&eid, !pinned).await {
+                                        tracing::warn!("pin failed: {e}");
+                                    }
+                                });
+                            }
+                        }),
+                );
+            }
+            if let Some(json) = ev.original_json().or(ev.latest_json()).map(|j| j.json().get().to_owned()) {
+                let this = this.clone();
+                menu = menu.item(MaterialMenuItem::new("View source").leading(icon("code", 20., ON_VAR)).on_click(
+                    move |_, _, cx| {
+                        let pretty = serde_json::from_str::<serde_json::Value>(&json)
+                            .ok()
+                            .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                            .unwrap_or_else(|| json.clone());
+                        let _ = this.update(cx, |this, cx| {
+                            this.source_view = Some(pretty);
+                            cx.notify();
+                        });
                     },
                 ));
             }
@@ -1063,6 +1337,13 @@ impl ChatView {
                 (_, true) => d.px(px(14.)).py(px(8.)).border_1().border_color(c(OUTLINE)),
                 _ => d.px(px(14.)).py(px(8.)).bg(c(if own { PRIMARY_CONT } else { SURFACE_HI })),
             })
+            // Mentions of you get an outline; a message you jumped to flashes.
+            .when(mentions, |d| d.border_2().border_color(c(ColorRole::TERTIARY)))
+            .when(
+                self.flash.as_deref() == Some(key.as_str())
+                    || self.flash.as_deref() == ev.event_id().map(|e| e.as_str()),
+                |d| d.border_2().border_color(c(PRIMARY)),
+            )
             .children(quote)
             .child(body);
         let bubble = div()
@@ -1075,6 +1356,75 @@ impl ChatView {
         // Time under the last bubble of a group, on the sender's side.
         let time_el = (!grouped_next)
             .then(|| div().px(px(4.)).pt(px(2.)).text_size(px(11.)).text_color(c(ON_VAR)).child(time.clone()));
+        // Thread replies under this message.
+        let thread = ev.content().thread_summary().filter(|_| self.thread_root.is_none()).and_then(|t| {
+            let root = ev.event_id()?.to_string();
+            let room2 = room.clone();
+            Some(
+                div()
+                    .id(SharedString::from(format!("thread-{root}")))
+                    .mt(px(4.))
+                    .px(px(12.))
+                    .py(px(4.))
+                    .rounded_full()
+                    .bg(c(SURFACE_HIER))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(c(SELECTED)))
+                    .on_click(
+                        cx.listener(move |_, _, _, cx| cx.emit(ChatEvent::OpenThread(room2.clone(), root.clone()))),
+                    )
+                    .child(icon("forum", 14., PRIMARY))
+                    .child(typo(div().text_color(c(PRIMARY)), TypeRole::LabelMedium).child(match t.num_replies {
+                        1 => "1 reply".to_owned(),
+                        n => format!("{n} replies"),
+                    })),
+            )
+        });
+        // A message that failed to send: retry or give up.
+        let failed =
+            matches!(ev.send_state(), Some(accord_core::matrix_sdk_ui::timeline::EventSendState::SendingFailed { .. }))
+                .then(|| {
+                    let (tl1, tl2) = (self.sources[src].timeline.clone(), self.sources[src].timeline.clone());
+                    let (id1, id2) = (ev.identifier(), ev.identifier());
+                    let (rt1, rt2) = (self.rt.clone(), self.rt.clone());
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .mt(px(2.))
+                        .child(typo(div().text_color(c(DANGER)), TypeRole::LabelMedium).child("Couldn't send"))
+                        .child(
+                            MaterialButton::new(SharedString::from(format!("retry-{key}")))
+                                .variant(ButtonVariant::Text)
+                                .child("Retry")
+                                .on_click(move |_, _, _| {
+                                    if let Some(tl) = tl1.clone() {
+                                        let id = id1.clone();
+                                        rt1.spawn(async move {
+                                            let _ = tl.retry_send(&id).await;
+                                        });
+                                    }
+                                }),
+                        )
+                        .child(
+                            MaterialButton::new(SharedString::from(format!("abort-{key}")))
+                                .variant(ButtonVariant::Text)
+                                .child("Delete")
+                                .on_click(move |_, _, _| {
+                                    if let Some(tl) = tl2.clone() {
+                                        let id = id2.clone();
+                                        rt2.spawn(async move {
+                                            let _ = tl.abort_send(&id).await;
+                                        });
+                                    }
+                                }),
+                        )
+                });
+        let receipts = self.receipts(ev, src);
+        let receipts = self.render_receipts(&receipts, &key, cx);
         let column = div()
             .flex()
             .flex_col()
@@ -1116,7 +1466,10 @@ impl ChatView {
             })
             .child(bubble)
             .children(reactions)
-            .children(time_el);
+            .children(thread)
+            .children(failed)
+            .children(time_el)
+            .children(receipts);
         let hover_key = key.clone();
         let row = div()
             .id(group.clone())
@@ -1264,6 +1617,7 @@ impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (account, url) = (self.summary.key.account, self.summary.avatar_url.clone());
         let header_image = self.avatars.update(cx, |a, cx| a.get(account, url.as_deref(), cx));
+        let has_unread_marker = self.rows.iter().any(|r| matches!(r, Row::NewMarker));
         let s = &self.summary;
         let merged = !s.merged_networks.is_empty();
         let mut subtitle: Vec<String> = Vec::new();
@@ -1301,9 +1655,9 @@ impl Render for ChatView {
                     .flex_col()
                     .flex_1()
                     .min_w(px(0.))
-                    .child(
-                        div().text_size(px(17.)).font_weight(FontWeight::EXTRA_BOLD).truncate().child(s.name.clone()),
-                    )
+                    .child(div().text_size(px(17.)).font_weight(FontWeight::EXTRA_BOLD).truncate().child(
+                        if self.thread_root.is_some() { format!("Thread · {}", s.name) } else { s.name.clone() },
+                    ))
                     .child(
                         div()
                             .flex()
@@ -1317,7 +1671,35 @@ impl Render for ChatView {
             )
             .when_some(s.topic.clone().filter(|_| !merged), |d, t| {
                 d.child(div().max_w(px(360.)).text_size(px(13.)).text_color(c(ON_VAR)).truncate().child(t))
+            })
+            .when(has_unread_marker, |d| {
+                d.child(
+                    MaterialTooltip::plain("jump-unread-tip", "Jump to first unread").trigger(
+                        IconButton::new("jump-unread", sym("mark_chat_unread"), "Jump to first unread")
+                            .on_click(cx.listener(|this, _, _, cx| this.jump_to_unread(cx))),
+                    ),
+                )
+            })
+            .child(
+                MaterialTooltip::plain("search-tip", "Search messages").trigger(
+                    IconButton::new("search", sym("search"), "Search messages")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx))),
+                ),
+            )
+            .when(self.thread_root.is_none(), |d| {
+                d.child(MaterialTooltip::plain("info-tip", "Room info").trigger(
+                    IconButton::new("room-info", sym("info"), "Room info").on_click(
+                        cx.listener(|this, _, _, cx| cx.emit(ChatEvent::ToggleInfo(this.summary.key.clone()))),
+                    ),
+                ))
+            })
+            .when(self.thread_root.is_some(), |d| {
+                d.child(
+                    IconButton::new("close-thread", sym("close"), "Close thread")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatEvent::CloseThread))),
+                )
             });
+        let has_pinned = self.thread_root.is_none();
 
         let body = if let Some(e) = &self.error {
             div()
@@ -1499,6 +1881,7 @@ impl Render for ChatView {
                     _ => {}
                 }
             }))
+            .children(self.render_typing())
             .children(self.render_suggestions(cx))
             .children(uploads)
             .children(notice)
@@ -1576,9 +1959,13 @@ impl Render for ChatView {
                 cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| this.send_files(paths.paths().to_vec(), cx)),
             )
             .child(header)
+            .children(has_pinned.then(|| self.render_pinned(cx)).flatten())
             .child(body)
             .child(composer)
             .children(self.render_emoji_picker(cx))
             .children(confirm)
+            .children(self.render_source(cx))
+            .children(self.render_search(cx))
+            .children(self.render_lightbox(cx))
     }
 }
