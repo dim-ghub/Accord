@@ -205,3 +205,95 @@ impl Account {
         Ok(())
     }
 }
+
+/// A room's settings as the settings screen shows them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomSettings {
+    pub name: String,
+    pub topic: String,
+    /// "invite", "public", "knock", "restricted" (space members) or "private".
+    pub join_rule: String,
+    /// "shared", "invited", "joined" or "world_readable".
+    pub history: String,
+    pub encrypted: bool,
+    pub canonical_alias: Option<String>,
+    /// Listed in the server's public room directory.
+    pub published: bool,
+    pub room_version: Option<String>,
+}
+
+impl Account {
+    pub async fn room_settings(&self, room: &RoomId) -> Result<RoomSettings> {
+        use matrix_sdk::ruma::api::client::room::Visibility;
+        let r = self.room(room)?;
+        let published = matches!(r.privacy_settings().get_room_visibility().await, Ok(Visibility::Public));
+        Ok(RoomSettings {
+            name: r.name().unwrap_or_default(),
+            topic: r.topic().unwrap_or_default(),
+            join_rule: r.join_rule().map(|j| j.as_str().to_owned()).unwrap_or_else(|| "invite".into()),
+            history: r.history_visibility_or_default().to_string(),
+            encrypted: r.encryption_state().is_encrypted(),
+            canonical_alias: r.canonical_alias().map(|a| a.to_string()),
+            published,
+            room_version: r.version().map(|v| v.to_string()),
+        })
+    }
+
+    /// Who can join: "invite", "public" or "knock".
+    pub async fn set_join_rule(&self, room: &RoomId, rule: &str) -> Result<()> {
+        use matrix_sdk::ruma::events::room::join_rules::JoinRule;
+        let rule = match rule {
+            "public" => JoinRule::Public,
+            "knock" => JoinRule::Knock,
+            _ => JoinRule::Invite,
+        };
+        self.room(room)?.privacy_settings().update_join_rule(rule).await?;
+        Ok(())
+    }
+
+    /// Who can read history: "shared", "invited", "joined" or "world_readable".
+    pub async fn set_history_visibility(&self, room: &RoomId, value: &str) -> Result<()> {
+        use matrix_sdk::ruma::events::room::history_visibility::HistoryVisibility;
+        let v = match value {
+            "invited" => HistoryVisibility::Invited,
+            "joined" => HistoryVisibility::Joined,
+            "world_readable" => HistoryVisibility::WorldReadable,
+            _ => HistoryVisibility::Shared,
+        };
+        self.room(room)?.privacy_settings().update_room_history_visibility(v).await?;
+        Ok(())
+    }
+
+    /// Give the room an address on this account's server (`#name:server`) and make it the main
+    /// one.
+    pub async fn set_room_address(&self, room: &RoomId, localpart: &str) -> Result<String> {
+        use matrix_sdk::ruma::RoomAliasId;
+        let server =
+            self.client.user_id().ok_or_else(|| Error::Other("not signed in".into()))?.server_name().to_owned();
+        let alias = RoomAliasId::parse(format!("#{}:{server}", localpart.trim().trim_start_matches('#')))
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        let r = self.room(room)?;
+        let settings = r.privacy_settings();
+        if !settings.publish_room_alias_in_room_directory(&alias).await? {
+            return Err(Error::Invalid("that address is taken".into()));
+        }
+        settings.update_canonical_alias(Some(alias.clone()), r.alt_aliases()).await?;
+        Ok(alias.to_string())
+    }
+
+    /// List or unlist the room in the server's public directory.
+    pub async fn set_published(&self, room: &RoomId, published: bool) -> Result<()> {
+        use matrix_sdk::ruma::api::client::room::Visibility;
+        let v = if published { Visibility::Public } else { Visibility::Private };
+        self.room(room)?.privacy_settings().update_room_visibility(v).await?;
+        Ok(())
+    }
+
+    /// Upgrade the room to a newer room version (the old room points to the new one).
+    pub async fn upgrade_room(&self, room: &RoomId, version: &str) -> Result<()> {
+        use matrix_sdk::ruma::{api::client::room::upgrade_room::v3::Request, RoomVersionId};
+        let v = RoomVersionId::try_from(version).map_err(|e| Error::Invalid(e.to_string()))?;
+        self.client.send(Request::new(room.to_owned(), v)).await?;
+        Ok(())
+    }
+}

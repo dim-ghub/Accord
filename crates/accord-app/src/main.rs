@@ -11,6 +11,7 @@ mod bridge;
 mod chat;
 mod create;
 mod demo;
+mod info;
 mod login;
 mod richtext;
 mod theme;

@@ -40,7 +40,7 @@ pub use error::{Error, Result};
 pub use inbox::{AccountUnread, InboxFilter, NetworkSummary, RoomRead, UnifiedInbox, UnreadTotals};
 pub use links::{parse_matrix_link, MatrixLink};
 pub use manager::{AccountManager, BackendEvent};
-pub use members::{MemberInfo, RoomPermissions};
+pub use members::{MemberInfo, RoomPermissions, RoomSettings};
 pub use notifications::{
     DisplayNotification, IncomingNotification, NotificationKind, NotificationLine, NotificationResponse,
     NotificationRouter, NotificationSink,

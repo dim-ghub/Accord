@@ -1,0 +1,833 @@
+//! The room info panel beside a conversation: members (and a person's details with
+//! moderation), the room's settings, and banned users.
+
+use std::sync::Arc;
+
+use accord_core::{AccountManager, MemberInfo, RoomKey, RoomPermissions, RoomSettings, RoomSummary};
+use gpui::{div, prelude::*, px, AnyElement, Context, Entity, EventEmitter, SharedString, Window};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit_material::{
+    prelude::*,
+    tokens::{shape::list_corners, typography::TypeRole},
+};
+use tokio::runtime::Handle;
+
+use crate::{
+    avatars::{avatar_or_image, AvatarStore},
+    bridge::on_backend,
+    theme::*,
+};
+
+pub enum InfoEvent {
+    Close,
+    /// Open (or start) a DM with this user on this account.
+    Message(RoomKey, String),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Members,
+    Settings,
+    Banned,
+}
+
+pub struct RoomInfoView {
+    mgr: Arc<AccountManager>,
+    rt: Handle,
+    avatars: Entity<AvatarStore>,
+    summary: RoomSummary,
+    tab: Tab,
+    members: Vec<MemberInfo>,
+    banned: Vec<MemberInfo>,
+    perms: RoomPermissions,
+    settings: Option<RoomSettings>,
+    filter: Entity<InputState>,
+    selected: Option<MemberInfo>,
+    name: Entity<InputState>,
+    topic: Entity<InputState>,
+    address: Entity<InputState>,
+    invite: Entity<InputState>,
+    upgrade_to: Entity<InputState>,
+    notice: Option<String>,
+    confirm: Option<(String, Confirmed)>,
+    /// An action confirmed in the dialog, run on the next frame.
+    pending: Option<PendingAct>,
+    pending_done: &'static str,
+}
+
+/// What runs when the person confirms.
+type Confirmed = Box<dyn Fn(&mut RoomInfoView, &mut Context<RoomInfoView>)>;
+
+type PendingAct = Box<
+    dyn FnOnce(Arc<accord_core::Account>, RoomKey) -> futures::future::BoxFuture<'static, accord_core::Result<()>>
+        + Send,
+>;
+
+impl EventEmitter<InfoEvent> for RoomInfoView {}
+
+impl RoomInfoView {
+    pub fn new(
+        mgr: Arc<AccountManager>,
+        rt: Handle,
+        avatars: Entity<AvatarStore>,
+        summary: RoomSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&avatars, |_, _, cx| cx.notify()).detach();
+        let filter = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe(&filter, |_: &mut Self, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        let mut this = Self {
+            mgr,
+            rt,
+            avatars,
+            summary,
+            tab: Tab::Members,
+            members: Vec::new(),
+            banned: Vec::new(),
+            perms: RoomPermissions::default(),
+            settings: None,
+            filter,
+            selected: None,
+            name: cx.new(|cx| InputState::new(window, cx)),
+            topic: cx.new(|cx| InputState::new(window, cx)),
+            address: cx.new(|cx| InputState::new(window, cx)),
+            invite: cx.new(|cx| InputState::new(window, cx)),
+            upgrade_to: cx.new(|cx| InputState::new(window, cx).default_value("11")),
+            notice: None,
+            confirm: None,
+            pending: None,
+            pending_done: "",
+        };
+        this.reload(window, cx);
+        this
+    }
+
+    pub fn room(&self) -> &RoomKey {
+        &self.summary.key
+    }
+
+    /// Fetch members, bans, permissions and settings.
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (mgr, key) = (self.mgr.clone(), self.summary.key.clone());
+        let task = on_backend(&self.rt, async move {
+            let a = mgr.account(&key.account)?;
+            Ok::<_, accord_core::Error>((
+                a.members(&key.room).await?,
+                a.banned(&key.room).await.unwrap_or_default(),
+                a.permissions(&key.room).await.unwrap_or_default(),
+                a.room_settings(&key.room).await.ok(),
+            ))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(Ok((members, banned, perms, settings))) = task.await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if let Some(s) = &settings {
+                        this.name.update(cx, |i, cx| i.set_value(s.name.clone(), window, cx));
+                        this.topic.update(cx, |i, cx| i.set_value(s.topic.clone(), window, cx));
+                    }
+                    this.members = members;
+                    this.banned = banned;
+                    this.perms = perms;
+                    this.settings = settings;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Run an account call, then show its outcome and reload.
+    fn act<F>(&mut self, done: &'static str, window: &mut Window, cx: &mut Context<Self>, f: F)
+    where
+        F: FnOnce(Arc<accord_core::Account>, RoomKey) -> futures::future::BoxFuture<'static, accord_core::Result<()>>
+            + Send
+            + 'static,
+    {
+        let (mgr, key) = (self.mgr.clone(), self.summary.key.clone());
+        let task = on_backend(&self.rt, async move { f(mgr.account(&key.account)?, key).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.notice = Some(match res {
+                    Some(Ok(())) => done.to_owned(),
+                    Some(Err(e)) => format!("Couldn't do that: {e}"),
+                    None => "Couldn't do that".into(),
+                });
+                this.reload(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn ask(&mut self, question: String, then: impl Fn(&mut Self, &mut Context<Self>) + 'static) {
+        self.confirm = Some((question, Box::new(then)));
+    }
+
+    // ---- members ---------------------------------------------------------------------------
+
+    fn member_row(&self, m: &MemberInfo, corners: OuterCorners, cx: &mut Context<Self>) -> impl IntoElement {
+        let image = self.avatars.update(cx, |a, cx| a.get(self.summary.key.account, m.avatar_url.as_deref(), cx));
+        let r = |o: bool| px(if o { 16. } else { 4. });
+        let pick = m.clone();
+        div()
+            .id(SharedString::from(format!("member-{}", m.user_id)))
+            .px(px(12.))
+            .py(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .bg(c(SURFACE_HI))
+            .rounded_tl(r(corners[0]))
+            .rounded_tr(r(corners[1]))
+            .rounded_br(r(corners[2]))
+            .rounded_bl(r(corners[3]))
+            .cursor_pointer()
+            .hover(|d| d.bg(c(SURFACE_HIER)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.selected = Some(pick.clone());
+                cx.notify();
+            }))
+            .child(avatar_or_image(image, &m.user_id, m.name(), 36.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(typo(div().truncate(), TypeRole::BodyLarge).child(m.name().to_owned()))
+                    .child(typo(div().truncate().text_color(c(ON_VAR)), TypeRole::BodySmall).child(
+                        if m.membership == "invite" { format!("Invited · {}", m.user_id) } else { m.user_id.clone() },
+                    )),
+            )
+            .when_some(m.role(), |d, role| {
+                d.child(
+                    typo(
+                        div().px(px(8.)).py(px(2.)).rounded_full().bg(c(ColorRole::SECONDARY_CONTAINER)),
+                        TypeRole::LabelSmall,
+                    )
+                    .text_color(c(ColorRole::ON_SECONDARY_CONTAINER))
+                    .child(role),
+                )
+            })
+    }
+
+    fn render_members(&self, cx: &mut Context<Self>) -> AnyElement {
+        let q = self.filter.read(cx).value().trim().to_lowercase();
+        let shown: Vec<&MemberInfo> = self
+            .members
+            .iter()
+            .filter(|m| q.is_empty() || m.name().to_lowercase().contains(&q) || m.user_id.to_lowercase().contains(&q))
+            .collect();
+        let n = shown.len();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .when(self.perms.invite, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div().flex_1().child(
+                                TextField::new("invite-field", &self.invite)
+                                    .outlined()
+                                    .label("Invite @name:server")
+                                    .w_full(),
+                            ),
+                        )
+                        .child(
+                            MaterialButton::new("invite-go").variant(ButtonVariant::Tonal).child("Invite").on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    let user = this.invite.read(cx).value().trim().to_owned();
+                                    if !user.starts_with('@') {
+                                        this.notice = Some("Type a full ID, like @name:server".into());
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.invite.update(cx, |s, cx| s.set_value("", window, cx));
+                                    this.act("Invited", window, cx, move |a, k| {
+                                        Box::pin(async move { a.invite(&k.room, &user).await })
+                                    });
+                                }),
+                            ),
+                        ),
+                )
+            })
+            .child(
+                TextField::new("member-filter", &self.filter)
+                    .outlined()
+                    .label(format!("Search {} members", self.members.len()))
+                    .w_full(),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children(shown.iter().enumerate().map(|(i, m)| self.member_row(m, list_corners(i, n), cx))),
+            )
+            .into_any_element()
+    }
+
+    /// One person: profile, message, ignore, and (with permission) role, remove and ban.
+    fn render_person(&self, m: &MemberInfo, cx: &mut Context<Self>) -> AnyElement {
+        let image = self.avatars.update(cx, |a, cx| a.get(self.summary.key.account, m.avatar_url.as_deref(), cx));
+        let me =
+            self.mgr.account(&self.summary.key.account).ok().and_then(|a| a.client().user_id().map(|u| u.to_string()));
+        let is_me = me.as_deref() == Some(m.user_id.as_str());
+        let user = m.user_id.clone();
+        let mut actions = div().flex().flex_wrap().gap(px(8.));
+        if !is_me {
+            let (key, u) = (self.summary.key.clone(), user.clone());
+            actions = actions.child(
+                MaterialButton::new("person-message")
+                    .variant(ButtonVariant::Filled)
+                    .icon(sym("chat"))
+                    .child("Message")
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(InfoEvent::Message(key.clone(), u.clone())))),
+            );
+            let (u, ignored) = (user.clone(), m.is_ignored);
+            actions = actions.child(
+                MaterialButton::new("person-ignore")
+                    .variant(ButtonVariant::Tonal)
+                    .icon(sym(if ignored { "visibility" } else { "visibility_off" }))
+                    .child(if ignored { "Stop ignoring" } else { "Ignore" })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let u = u.clone();
+                        if ignored {
+                            this.act("No longer ignored", window, cx, move |a, _| {
+                                Box::pin(async move { a.unignore_user(&u).await })
+                            });
+                        } else {
+                            this.act("Ignored: you won't see their messages", window, cx, move |a, _| {
+                                Box::pin(async move { a.ignore_user(&u).await })
+                            });
+                        }
+                    })),
+            );
+        }
+        let mut moderation = div().flex().flex_col().gap(px(8.));
+        if self.perms.change_power_levels && !is_me {
+            let level = m.power_level.unwrap_or(100);
+            let selected = if level >= 100 {
+                "admin"
+            } else if level >= 50 {
+                "mod"
+            } else {
+                "member"
+            };
+            let u = user.clone();
+            let this = cx.entity().downgrade();
+            moderation =
+                moderation.child(typo(div().text_color(c(PRIMARY)), TypeRole::TitleSmall).child("Role")).child(
+                    ConnectedButtonGroup::new("role-group", "Role")
+                        .options([("member", "Member"), ("mod", "Moderator"), ("admin", "Admin")])
+                        .selected(selected)
+                        .full_width()
+                        .on_change(move |value, window, cx| {
+                            let level = match value.as_ref() {
+                                "admin" => 100,
+                                "mod" => 50,
+                                _ => 0,
+                            };
+                            let u = u.clone();
+                            let _ = this.update(cx, |this, cx| {
+                                this.act("Role changed", window, cx, move |a, k| {
+                                    Box::pin(async move { a.set_power_level(&k.room, &u, level).await })
+                                });
+                            });
+                        }),
+                );
+        }
+        if !is_me && (self.perms.kick || self.perms.ban) {
+            let mut row = div().flex().gap(px(8.));
+            if self.perms.kick {
+                let u = user.clone();
+                row = row.child(
+                    MaterialButton::new("person-kick").variant(ButtonVariant::Outlined).child("Remove").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            let u = u.clone();
+                            this.ask(format!("Remove {u} from the room?"), move |this, cx| {
+                                let u = u.clone();
+                                this.pending = Some(Box::new(move |a, k| {
+                                    Box::pin(async move { a.kick(&k.room, &u, None).await })
+                                }));
+                                this.pending_done = "Removed";
+                                cx.notify();
+                            });
+                            cx.notify();
+                        }),
+                    ),
+                );
+            }
+            if self.perms.ban {
+                let u = user.clone();
+                row = row.child(
+                    MaterialButton::new("person-ban").variant(ButtonVariant::Outlined).child("Ban").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            let u = u.clone();
+                            this.ask(format!("Ban {u}? They won't be able to rejoin."), move |this, cx| {
+                                let u = u.clone();
+                                this.pending =
+                                    Some(Box::new(move |a, k| Box::pin(async move { a.ban(&k.room, &u, None).await })));
+                                this.pending_done = "Banned";
+                                cx.notify();
+                            });
+                            cx.notify();
+                        }),
+                    ),
+                );
+            }
+            moderation = moderation
+                .child(typo(div().text_color(c(PRIMARY)), TypeRole::TitleSmall).child("Moderation"))
+                .child(row);
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(
+                MaterialButton::new("person-back")
+                    .variant(ButtonVariant::Text)
+                    .icon(sym("arrow_back"))
+                    .child("Members")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.selected = None;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(avatar_or_image(image, &m.user_id, m.name(), 88.))
+                    .child(typo(div(), TypeRole::HeadlineSmall).child(m.name().to_owned()))
+                    .child(typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium).child(m.user_id.clone()))
+                    .when_some(m.role(), |d, r| {
+                        d.child(typo(div().text_color(c(PRIMARY)), TypeRole::LabelLarge).child(r))
+                    }),
+            )
+            .child(actions)
+            .child(moderation)
+            .into_any_element()
+    }
+
+    // ---- settings --------------------------------------------------------------------------
+
+    fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(s) = self.settings.clone() else {
+            return div()
+                .flex()
+                .justify_center()
+                .py(px(24.))
+                .child(LoadingIndicator::new("settings-loading", "Loading"))
+                .into_any_element();
+        };
+        let can = self.perms.change_settings;
+        let can_pl = self.perms.change_power_levels;
+        let heading = |t: &str| typo(div().pt(px(8.)).text_color(c(PRIMARY)), TypeRole::TitleSmall).child(t.to_owned());
+        let this = cx.entity().downgrade();
+        let mut col = div().flex().flex_col().gap(px(12.));
+
+        // Name, topic, picture.
+        col = col
+            .child(heading("Room"))
+            .child(TextField::new("set-name", &self.name).outlined().label("Name").disabled(!can).w_full())
+            .child(TextField::new("set-topic", &self.topic).outlined().label("Topic").disabled(!can).w_full());
+        if can {
+            col = col.child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(MaterialButton::new("set-save").variant(ButtonVariant::Filled).child("Save").on_click(
+                        cx.listener(|this, _, window, cx| {
+                            let name = this.name.read(cx).value().to_string();
+                            let topic = this.topic.read(cx).value().to_string();
+                            this.act("Saved", window, cx, move |a, k| {
+                                Box::pin(async move {
+                                    a.set_room_name(&k.room, &name).await?;
+                                    a.set_room_topic(&k.room, &topic).await
+                                })
+                            });
+                        }),
+                    ))
+                    .child(
+                        MaterialButton::new("set-avatar")
+                            .variant(ButtonVariant::Tonal)
+                            .icon(sym("image"))
+                            .child("Change picture")
+                            .on_click(cx.listener(|this, _, window, cx| this.pick_avatar(window, cx))),
+                    ),
+            );
+        }
+
+        // Who can join, and who can read history.
+        let this1 = this.clone();
+        col = col.child(heading("Who can join")).child(
+            ConnectedButtonGroup::new("join-rule", "Who can join")
+                .options([("invite", "Invite only"), ("knock", "Ask to join"), ("public", "Anyone")])
+                .selected(match s.join_rule.as_str() {
+                    "public" => "public",
+                    "knock" => "knock",
+                    _ => "invite",
+                })
+                .full_width()
+                .on_change(move |v, window, cx| {
+                    if !can {
+                        return;
+                    }
+                    let v = v.to_string();
+                    let _ = this1.update(cx, |this, cx| {
+                        this.act("Updated who can join", window, cx, move |a, k| {
+                            Box::pin(async move { a.set_join_rule(&k.room, &v).await })
+                        });
+                    });
+                }),
+        );
+        let this2 = this.clone();
+        col = col.child(heading("Who can read history")).child(
+            ConnectedButtonGroup::new("history", "Who can read history")
+                .options([
+                    ("joined", "Since joining"),
+                    ("invited", "Since invited"),
+                    ("shared", "Members"),
+                    ("world_readable", "Anyone"),
+                ])
+                .selected(s.history.clone())
+                .full_width()
+                .on_change(move |v, window, cx| {
+                    if !can {
+                        return;
+                    }
+                    let v = v.to_string();
+                    let _ = this2.update(cx, |this, cx| {
+                        this.act("Updated who can read history", window, cx, move |a, k| {
+                            Box::pin(async move { a.set_history_visibility(&k.room, &v).await })
+                        });
+                    });
+                }),
+        );
+
+        // Encryption (one way).
+        col = col.child(heading("Encryption")).child(if s.encrypted {
+            typo(div().flex().items_center().gap(px(8.)), TypeRole::BodyMedium)
+                .child(icon("lock", 18., OK))
+                .child("Messages are end-to-end encrypted.")
+                .into_any_element()
+        } else if can {
+            MaterialButton::new("enable-e2ee")
+                .variant(ButtonVariant::Tonal)
+                .icon(sym("lock"))
+                .child("Turn on encryption")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ask("Turn on end-to-end encryption? It can't be turned off again.".into(), |this, cx| {
+                        this.pending =
+                            Some(Box::new(|a, k| Box::pin(async move { a.enable_encryption(&k.room).await })));
+                        this.pending_done = "Encryption is on";
+                        cx.notify();
+                    });
+                    cx.notify();
+                }))
+                .into_any_element()
+        } else {
+            typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium).child("Not encrypted.").into_any_element()
+        });
+
+        // Address and directory listing.
+        col = col.child(heading("Address")).child(
+            typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium)
+                .child(s.canonical_alias.clone().unwrap_or_else(|| "No address yet".into())),
+        );
+        if can {
+            col = col
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div().flex_1().child(
+                                TextField::new("set-address", &self.address)
+                                    .outlined()
+                                    .label("New address (#name)")
+                                    .w_full(),
+                            ),
+                        )
+                        .child(
+                            MaterialButton::new("set-address-go").variant(ButtonVariant::Tonal).child("Set").on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    let local = this.address.read(cx).value().trim().to_owned();
+                                    if local.is_empty() {
+                                        return;
+                                    }
+                                    this.act("Address set", window, cx, move |a, k| {
+                                        Box::pin(async move { a.set_room_address(&k.room, &local).await.map(|_| ()) })
+                                    });
+                                }),
+                            ),
+                        ),
+                )
+                .child(
+                    ListItem::new("publish", "List in the public directory")
+                        .supporting("People can find it when they explore your server")
+                        .trailing(ListTrailing::Switch(s.published))
+                        .container(SURFACE_HI)
+                        .on_click({
+                            let this = this.clone();
+                            let on = !s.published;
+                            move |_, window, cx| {
+                                let _ = this.update(cx, |this, cx| {
+                                    this.act(if on { "Listed" } else { "Unlisted" }, window, cx, move |a, k| {
+                                        Box::pin(async move { a.set_published(&k.room, on).await })
+                                    });
+                                });
+                            }
+                        }),
+                );
+        }
+
+        // Notifications for this room.
+        use accord_core::RoomNotificationMode as Mode;
+        let mode = match self.summary.notification_mode {
+            None => "default",
+            Some(Mode::AllMessages) => "all",
+            Some(Mode::MentionsAndKeywordsOnly) => "mentions",
+            Some(Mode::Mute) => "mute",
+        };
+        let this3 = this.clone();
+        col = col.child(heading("Notifications")).child(
+            ConnectedButtonGroup::new("notify-mode", "Notifications")
+                .options([("default", "Default"), ("all", "All"), ("mentions", "Mentions"), ("mute", "Mute")])
+                .selected(mode)
+                .full_width()
+                .on_change(move |v, window, cx| {
+                    let m = match v.as_ref() {
+                        "all" => Some(Mode::AllMessages),
+                        "mentions" => Some(Mode::MentionsAndKeywordsOnly),
+                        "mute" => Some(Mode::Mute),
+                        _ => None,
+                    };
+                    let _ = this3.update(cx, |this, cx| {
+                        this.summary.notification_mode = m;
+                        this.act("Notifications updated", window, cx, move |a, k| {
+                            Box::pin(async move { a.set_notification_mode(&k.room, m).await })
+                        });
+                    });
+                }),
+        );
+
+        // Room version upgrade.
+        if can_pl {
+            col = col
+                .child(heading("Room version"))
+                .child(
+                    typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium)
+                        .child(format!("Version {}", s.room_version.clone().unwrap_or_else(|| "?".into()))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().w(px(120.)).child(TextField::new("upgrade-to", &self.upgrade_to).outlined().label("Upgrade to")))
+                        .child(MaterialButton::new("upgrade-go").variant(ButtonVariant::Outlined).child("Upgrade").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                let v = this.upgrade_to.read(cx).value().trim().to_owned();
+                                this.ask(
+                                    format!("Upgrade to room version {v}? Everyone will be moved to a new room; the old one is closed."),
+                                    move |this, cx| {
+                                        let v = v.clone();
+                                        this.pending = Some(Box::new(move |a, k| Box::pin(async move { a.upgrade_room(&k.room, &v).await })));
+                                        this.pending_done = "Upgraded";
+                                        cx.notify();
+                                    },
+                                );
+                                cx.notify();
+                            }),
+                        )),
+                );
+        }
+        col.into_any_element()
+    }
+
+    fn pick_avatar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Use as room picture".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(mut paths))) = rx.await {
+                if let Some(path) = paths.pop() {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.act("Picture changed", window, cx, move |a, k| {
+                            Box::pin(async move { a.set_room_avatar(&k.room, &path).await })
+                        });
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn render_banned(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.banned.is_empty() {
+            return typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium)
+                .child("Nobody is banned.")
+                .into_any_element();
+        }
+        let n = self.banned.len();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .children(self.banned.iter().enumerate().map(|(i, m)| {
+                let u = m.user_id.clone();
+                let mut item = ListItem::new(SharedString::from(format!("banned-{}", m.user_id)), m.name().to_owned())
+                    .supporting(m.user_id.clone())
+                    .leading(ListLeading::Monogram(initials(m.name())))
+                    .density(ListDensity::Compact)
+                    .segment(list_corners(i, n))
+                    .container(SURFACE_HI);
+                if self.perms.ban {
+                    item = item.trailing_text("Unban").on_click(cx.listener(move |this, _, window, cx| {
+                        let u = u.clone();
+                        this.act("Unbanned", window, cx, move |a, k| {
+                            Box::pin(async move { a.unban(&k.room, &u).await })
+                        });
+                    }));
+                }
+                item
+            }))
+            .into_any_element()
+    }
+}
+
+impl Render for RoomInfoView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A confirmed action runs now.
+        if let Some(f) = self.pending.take() {
+            let done = self.pending_done;
+            self.act(done, window, cx, f);
+        }
+        let s = &self.summary;
+        let image = self.avatars.update(cx, |a, cx| a.get(s.key.account, s.avatar_url.as_deref(), cx));
+        let mut sub = vec![format!("{} members", s.joined_members)];
+        if s.is_encrypted {
+            sub.push("Encrypted".into());
+        }
+        let header = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.))
+            .pt(px(8.))
+            .child(avatar_or_image(image, s.key.room.as_str(), &s.name, 72.))
+            .child(typo(div(), TypeRole::TitleLarge).child(s.name.clone()))
+            .child(typo(div().text_color(c(ON_VAR)), TypeRole::BodySmall).child(sub.join(" · ")))
+            .when_some(s.topic.clone(), |d, t| {
+                d.child(typo(div().text_color(c(ON_VAR)).px(px(8.)), TypeRole::BodyMedium).child(t))
+            });
+        let this = cx.entity().downgrade();
+        let tabs = ConnectedButtonGroup::new("info-tabs", "Room info")
+            .options([("members", "Members"), ("settings", "Settings"), ("banned", "Banned")])
+            .selected(match self.tab {
+                Tab::Members => "members",
+                Tab::Settings => "settings",
+                Tab::Banned => "banned",
+            })
+            .full_width()
+            .on_change(move |v, _, cx| {
+                let tab = match v.as_ref() {
+                    "settings" => Tab::Settings,
+                    "banned" => Tab::Banned,
+                    _ => Tab::Members,
+                };
+                let _ = this.update(cx, |this, cx| {
+                    this.tab = tab;
+                    this.selected = None;
+                    cx.notify();
+                });
+            });
+        let body = match (&self.selected, self.tab) {
+            (Some(m), _) => {
+                let m = m.clone();
+                self.render_person(&m, cx)
+            }
+            (None, Tab::Members) => self.render_members(cx),
+            (None, Tab::Settings) => self.render_settings(cx),
+            (None, Tab::Banned) => self.render_banned(cx),
+        };
+        let confirm = self.confirm.as_ref().map(|(q, _)| {
+            MaterialDialog::new("info-confirm")
+                .modal(true)
+                .width(380.)
+                .headline("Are you sure?")
+                .supporting_text(q.clone())
+                .action(MaterialButton::new("confirm-no").variant(ButtonVariant::Text).child("Cancel").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.confirm = None;
+                        cx.notify();
+                    }),
+                ))
+                .action(MaterialButton::new("confirm-yes").variant(ButtonVariant::Filled).child("Continue").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if let Some((_, f)) = this.confirm.take() {
+                            f(this, cx);
+                        }
+                        cx.notify();
+                    }),
+                ))
+        });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(64.))
+                    .flex_none()
+                    .px(px(16.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .bg(c(ColorRole::SURFACE_CONTAINER_LOW))
+                    .rounded_t(px(28.))
+                    .child(typo(div(), TypeRole::TitleMedium).child("Room info"))
+                    .child(
+                        IconButton::new("info-close", sym("close"), "Close")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(InfoEvent::Close))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("info-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .px(px(16.))
+                    .pb(px(16.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .child(header)
+                    .child(tabs)
+                    .children(
+                        self.notice.clone().map(|n| typo(div().text_color(c(ON_VAR)), TypeRole::BodySmall).child(n)),
+                    )
+                    .child(body),
+            )
+            .children(confirm)
+    }
+}

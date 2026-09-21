@@ -30,6 +30,7 @@ use crate::{
     bridge::on_backend,
     chat::{ChatEvent, ChatView},
     create::{CreateEvent, CreateView},
+    info::{InfoEvent, RoomInfoView},
     login::{LoginEvent, LoginView},
     theme::*,
 };
@@ -94,7 +95,7 @@ pub struct AppView {
     /// A thread open beside the conversation.
     thread: Option<(Entity<ChatView>, Subscription)>,
     /// The room whose info panel is open.
-    info_open: Option<RoomKey>,
+    info: Option<(Entity<RoomInfoView>, Subscription)>,
     space_children: std::collections::HashMap<RoomKey, Vec<SpaceEntry>>,
     /// Bumped on every rail selection, so the panel's content plays its entrance.
     nav_gen: u64,
@@ -221,7 +222,7 @@ impl AppView {
             quick_forward: None,
             chat_sub: None,
             thread: None,
-            info_open: None,
+            info: None,
             space_children: Default::default(),
             nav_gen: 0,
             login: None,
@@ -647,7 +648,32 @@ impl AppView {
                 cx.notify();
             }
             ChatEvent::ToggleInfo(key) => {
-                self.info_open = if self.info_open.as_ref() == Some(key) { None } else { Some(key.clone()) };
+                if self.info.as_ref().is_some_and(|(v, _)| v.read(cx).room() == key) {
+                    self.info = None;
+                } else if let Some(summary) = self.mgr.inbox().get(key) {
+                    let (mgr, rt, avatars) = (self.mgr.clone(), self.rt.clone(), self.avatars.clone());
+                    let view = cx.new(|cx| RoomInfoView::new(mgr, rt, avatars, summary, window, cx));
+                    let sub = cx.subscribe(&view, |this, _, ev: &InfoEvent, cx| match ev {
+                        InfoEvent::Close => {
+                            this.info = None;
+                            cx.notify();
+                        }
+                        InfoEvent::Message(key, user) => {
+                            let (mgr, key, user) = (this.mgr.clone(), key.clone(), user.clone());
+                            let task = on_backend(&this.rt, async move {
+                                let id = mgr.account(&key.account)?.open_dm(&user).await?;
+                                Ok::<_, accord_core::Error>(RoomKey::new(key.account, id))
+                            });
+                            cx.spawn(async move |this, cx| {
+                                if let Some(Ok(k)) = task.await {
+                                    let _ = this.update(cx, |t, cx| t.wait_and_open(k, cx));
+                                }
+                            })
+                            .detach();
+                        }
+                    });
+                    self.info = Some((view, sub));
+                }
                 cx.notify();
             }
         }
@@ -2019,6 +2045,19 @@ impl Render for AppView {
             .child(self.render_rail(window, cx))
             .child(self.render_panel(window, cx))
             .child(main)
+            .when_some(self.info.as_ref().map(|(v, _)| v.clone()), |d, v| {
+                d.child(
+                    div()
+                        .w(px(380.))
+                        .flex_none()
+                        .my(px(8.))
+                        .mr(px(8.))
+                        .rounded(px(28.))
+                        .bg(c(BG))
+                        .overflow_hidden()
+                        .child(enter(div().size_full().child(v), "info-panel", 12.)),
+                )
+            })
             .when_some(self.thread.as_ref().map(|(v, _)| v.clone()), |d, v| {
                 d.child(
                     div()
