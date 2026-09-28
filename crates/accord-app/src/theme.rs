@@ -20,9 +20,9 @@ use gpui_kit_material::{
 /// Accord's brand seed (violet). Material derives every role from it.
 pub const SEED: u32 = 0x7B61FF;
 
-pub fn scheme(dark: bool) -> gpui_kit_material::color::Scheme {
-    // TonalSpot keeps the seed's hue (Expressive rotates it away from violet).
-    SeedScheme::new(SEED).variant(Variant::TonalSpot).dark(dark).scheme()
+/// The Material scheme for an accent seed. TonalSpot keeps the seed's hue (Expressive rotates it).
+pub fn scheme_for(seed: u32, dark: bool) -> gpui_kit_material::color::Scheme {
+    SeedScheme::new(seed).variant(Variant::TonalSpot).dark(dark).scheme()
 }
 
 // ---- motion ------------------------------------------------------------------------------------
@@ -131,8 +131,17 @@ pub fn typo<E: Styled>(el: E, role: TypeRole) -> E {
     el.text_size(s.font_size).line_height(s.line_height).font_weight(gpui::FontWeight(s.font_weight as f32))
 }
 
-/// Network brand colours: (container, on-container).
+/// Network brand colours: (container, on-container). In the light theme, a pale tint of the
+/// brand colour with dark text.
 pub fn network_colors(protocol: &str) -> (u32, u32) {
+    if !gpui_kit_material::theme::is_dark() {
+        let (accent, _) = network_accent(protocol);
+        let mixc = |a: u32, b: u32, t: f32| -> u32 {
+            let ch = |s: u32| (((a >> s) & 0xFF) as f32 * (1. - t) + ((b >> s) & 0xFF) as f32 * t) as u32;
+            (ch(16) << 16) | (ch(8) << 8) | ch(0)
+        };
+        return (mixc(accent, 0xFFFFFF, 0.75), mixc(accent, 0x000000, 0.55));
+    }
     match protocol {
         "whatsapp" => (0x1B3A27, 0x7EE2A4),
         "telegram" => (0x12324A, 0x9ED9FF),

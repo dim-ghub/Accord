@@ -113,6 +113,7 @@ dependencies = [
  "gpui-kit-material",
  "gpui-pre-platform",
  "open",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

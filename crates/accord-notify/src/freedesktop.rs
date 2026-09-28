@@ -78,8 +78,10 @@ impl FreedesktopSink {
         if self.inline_reply {
             notif.action(ACTION_REPLY, "Reply");
         }
-        if !n.sound {
+        if !n.sound || !crate::sounds_enabled() {
             notif.hint(Hint::SuppressSound(true));
+        } else {
+            notif.hint(Hint::SoundName("message-new-instant".into()));
         }
         if let Some(id) = self.handles.lock().unwrap().get(&n.key) {
             notif.id(*id);

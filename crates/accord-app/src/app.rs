@@ -32,6 +32,7 @@ use crate::{
     create::{CreateEvent, CreateView},
     info::{InfoEvent, RoomInfoView},
     login::{LoginEvent, LoginView},
+    settings::{SettingsEvent, SettingsView},
     theme::*,
 };
 
@@ -96,6 +97,7 @@ pub struct AppView {
     thread: Option<(Entity<ChatView>, Subscription)>,
     /// The room whose info panel is open.
     info: Option<(Entity<RoomInfoView>, Subscription)>,
+    settings: Option<(Entity<SettingsView>, Subscription)>,
     space_children: std::collections::HashMap<RoomKey, Vec<SpaceEntry>>,
     /// Bumped on every rail selection, so the panel's content plays its entrance.
     nav_gen: u64,
@@ -223,6 +225,7 @@ impl AppView {
             chat_sub: None,
             thread: None,
             info: None,
+            settings: None,
             space_children: Default::default(),
             nav_gen: 0,
             login: None,
@@ -731,6 +734,31 @@ impl AppView {
                 }
             }
         }
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_some() {
+            self.settings = None;
+            cx.notify();
+            return;
+        }
+        let account = self.panel_account().map(|a| a.meta.id);
+        let (mgr, rt) = (self.mgr.clone(), self.rt.clone());
+        let view = cx.new(|cx| SettingsView::new(mgr, rt, account, window, cx));
+        let sub = cx.subscribe_in(&view, window, |this, _, ev: &SettingsEvent, window, cx| match ev {
+            SettingsEvent::Close => {
+                this.settings = None;
+                this.refresh(cx);
+            }
+            SettingsEvent::AddAccount => this.open_login(None, window, cx),
+            SettingsEvent::Verify(id) => {
+                this.start_verification(*id, None);
+                cx.notify();
+            }
+        });
+        self.switcher_open = false;
+        self.settings = Some((view, sub));
+        cx.notify();
     }
 
     /// The rail's "+": create a room or space (inside the space being viewed, if any), or join one.
@@ -1726,8 +1754,10 @@ impl AppView {
                         cx.notify();
                     })),
             )
-            // Settings: not built yet.
-            .child(IconButton::new("settings", sym("settings"), "Settings"));
+            .child(
+                IconButton::new("settings", sym("settings"), "Settings")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+            );
 
         shell()
             .child(
@@ -2074,6 +2104,20 @@ impl Render for AppView {
             .when_some(self.login.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(v))
             .when_some(self.create.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(v))
             .when_some(self.verify.as_ref(), |d, v| d.child(self.render_verify(v, cx)))
+            // Settings covers everything right of the rail.
+            .when_some(self.settings.as_ref().map(|(v, _)| v.clone()), |d, v| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(8.))
+                        .bottom(px(8.))
+                        .left(px(76.))
+                        .right(px(8.))
+                        .rounded(px(28.))
+                        .overflow_hidden()
+                        .child(enter_overlay(div().size_full().child(v), "settings-page", 16.)),
+                )
+            })
             .children(self.closing.iter().cloned())
             .children(self.render_quick(cx))
             .when_some(self.confirm_leave.clone(), |d, r| {

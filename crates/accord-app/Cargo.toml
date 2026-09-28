@@ -18,6 +18,7 @@ gpui-kit = "0.11"
 gpui-base = "=0.11.0"
 emojis = "0.9"
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 # Material 3 Expressive components over GPUI Kit (https://material.mizore.blog).
 # Default features would switch Kit to the gpui-fast backend; stay on upstream GPUI.
 gpui-kit-material = { version = "0.3", default-features = false, features = ["full", "serde", "embedded-symbols"] }

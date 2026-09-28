@@ -108,7 +108,9 @@ impl ChatView {
     pub(super) fn on_text_changed(&mut self, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().to_string();
         save_draft(&self.summary.key, &text);
-        self.update_typing(!text.trim().is_empty());
+        if crate::prefs::Prefs::get(cx).send_typing {
+            self.update_typing(!text.trim().is_empty());
+        }
         self.update_suggestions(&text, cx);
         cx.notify();
     }

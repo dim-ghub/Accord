@@ -153,8 +153,8 @@ pub struct ChatView {
     revealed: HashMap<String, std::collections::HashSet<usize>>,
     /// Link previews (None while loading or when there is none).
     previews: HashMap<String, Option<accord_core::UrlPreview>>,
-    previews_enabled: bool,
-    show_receipts: bool,
+    /// Images the person asked to load (when automatic loading is off).
+    load_requested: std::collections::HashSet<String>,
     /// A message to highlight briefly after jumping to it.
     flash: Option<String>,
     /// Who is typing (display names).
@@ -331,6 +331,7 @@ impl ChatView {
         for (ix, src) in sources.iter().enumerate() {
             let (mgr, key, tx) = (mgr.clone(), src.key.clone(), tx.clone());
             let thread = thread_root.clone();
+            let private_receipts = crate::prefs::Prefs::get(cx).private_receipts;
             rt.spawn(async move {
                 let run = async {
                     let account = mgr.account(&key.account)?;
@@ -341,7 +342,11 @@ impl ChatView {
                     let _ = tx.unbounded_send(TimelineMsg::Ready(ix, tl.clone()));
                     let (items, stream) = tl.subscribe().await;
                     let _ = tx.unbounded_send(TimelineMsg::Reset(ix, items));
-                    let _ = account.mark_room_read(&key.room).await;
+                    if private_receipts {
+                        let _ = tl.mark_read_with(true).await;
+                    } else {
+                        let _ = account.mark_room_read(&key.room).await;
+                    }
                     let tl2 = tl.clone();
                     tokio::spawn(async move {
                         let _ = tl2.paginate_back(50).await;
@@ -405,8 +410,7 @@ impl ChatView {
             emoji_tone: emojis::SkinTone::Default,
             revealed: HashMap::new(),
             previews: HashMap::new(),
-            previews_enabled: true,
-            show_receipts: true,
+            load_requested: Default::default(),
             flash: None,
             typing: Vec::new(),
             pinned: Vec::new(),
@@ -531,6 +535,7 @@ impl ChatView {
         self.after_send();
         cx.notify();
         let mgr = self.mgr.clone();
+        let private_receipts = crate::prefs::Prefs::get(cx).private_receipts;
         self.rt.spawn(async move {
             let res = match action {
                 Action::Send => tl.send_text(&text).await,
@@ -540,7 +545,9 @@ impl ChatView {
             if let Err(e) = res {
                 tracing::warn!("send failed: {e}");
             }
-            if let Ok(a) = mgr.account(&key.account) {
+            if private_receipts {
+                let _ = tl.mark_read_with(true).await;
+            } else if let Ok(a) = mgr.account(&key.account) {
                 let _ = a.mark_room_read(&key.room).await;
             }
         });
@@ -915,6 +922,31 @@ impl ChatView {
                 let scale = (420. / w).min(320. / h).min(1.);
                 let (dw, dh) = ((w * scale).max(80.), (h * scale).max(60.));
                 let full = source.clone();
+                if !crate::prefs::Prefs::get(cx).autoload_images
+                    && !self.load_requested.contains(&key)
+                    && !self.images.contains_key(&key)
+                {
+                    // Automatic loading is off: a placeholder to click.
+                    let k = key.clone();
+                    return div()
+                        .id(SharedString::from(format!("load-{key}")))
+                        .w(px(dw))
+                        .h(px(dh.min(160.)))
+                        .rounded(px(18.))
+                        .bg(c(SURFACE_HIER))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.load_requested.insert(k.clone());
+                            cx.notify();
+                        }))
+                        .child(icon("image", 20., ON_VAR))
+                        .child(typo(div().text_color(c(ON_VAR)), TypeRole::LabelLarge).child("Load image"))
+                        .into_any_element();
+                }
                 self.load_image(key.clone(), source, thumb, room.clone(), cx);
                 let frame = div()
                     .id(SharedString::from(format!("img-{key}")))
@@ -1067,7 +1099,9 @@ impl ChatView {
         // one name and avatar, bubbles joined by tighter corners.
         let grouped = self.grouped_with_prev(ix);
         let grouped_next = self.grouped_with_prev(ix + 1);
-        let own = ev.is_own();
+        // `own` decides the side; in the compact layout everyone is on the left without bubbles.
+        let compact = crate::prefs::Prefs::get(cx).layout == crate::prefs::Layout::Compact;
+        let own = ev.is_own() && !compact;
         let name_color = sender_color(&sender);
         let room = self.sources[src].key.clone();
         let network = self.sources[src].network.clone().filter(|_| self.sources.len() > 1);
@@ -1075,7 +1109,7 @@ impl ChatView {
         let deleted = matches!(body, Body::Deleted);
         let media = matches!(body, Body::Image { .. } | Body::File { .. });
         let mentions = matches!(&body, Body::Text { blocks, .. }
-            if !own && crate::richtext::mentions_me(blocks, &self.sources[src].own_user, ev.content().as_message().map(|m| m.body()).unwrap_or_default()));
+            if !ev.is_own() && crate::richtext::mentions_me(blocks, &self.sources[src].own_user, ev.content().as_message().map(|m| m.body()).unwrap_or_default()));
         let item_key_str = item_key(ev);
         let body = self.render_body(body, &room, ev.is_local_echo(), &item_key_str, window, cx);
         let reactions = self.render_reactions(src, ix, ev, cx);
@@ -1197,7 +1231,7 @@ impl ChatView {
                     menu.item(MaterialMenuItem::new("Copy link").leading(icon("link", 20., ON_VAR)).on_click(
                         move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone())),
                     ));
-                if !own {
+                if !ev.is_own() {
                     let (mgr, rt, key, eid, this) =
                         (self.mgr.clone(), self.rt.clone(), room.clone(), event_id.to_string(), this.clone());
                     menu = menu.item(MaterialMenuItem::new("Report").leading(icon("flag", 20., ON_VAR)).on_click(
@@ -1216,7 +1250,7 @@ impl ChatView {
                     ));
                 }
             }
-            if own && ev.is_editable() {
+            if ev.is_own() && ev.is_editable() {
                 let (evc, this) = (ev.clone(), this.clone());
                 menu = menu.item(MaterialMenuItem::new("Edit").leading(icon("edit", 20., ON_VAR)).on_click(
                     move |_, window, cx| {
@@ -1224,7 +1258,7 @@ impl ChatView {
                     },
                 ));
             }
-            if own {
+            if ev.is_own() {
                 let (evc, this) = (ev.clone(), this.clone());
                 menu = menu.item(MaterialMenuItem::new("Delete").leading(icon("delete", 20., ON_VAR)).on_click(
                     move |_, _, cx| {
@@ -1335,6 +1369,7 @@ impl ChatView {
             .map(|d| match (media, deleted) {
                 (true, _) => d,
                 (_, true) => d.px(px(14.)).py(px(8.)).border_1().border_color(c(OUTLINE)),
+                _ if compact => d.px(px(4.)).py(px(2.)),
                 _ => d.px(px(14.)).py(px(8.)).bg(c(if own { PRIMARY_CONT } else { SURFACE_HI })),
             })
             // Mentions of you get an outline; a message you jumped to flashes.

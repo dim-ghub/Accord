@@ -55,7 +55,7 @@ impl ChatView {
 
     /// The homeserver's preview card for a link (fetched once, then cached).
     pub(super) fn url_preview(&mut self, url: &str, room: &RoomKey, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.previews_enabled {
+        if !crate::prefs::Prefs::get(cx).url_previews {
             return None;
         }
         match self.previews.get(url) {
@@ -249,7 +249,7 @@ impl ChatView {
 
     /// The little row of read-receipt avatars under a message.
     pub(super) fn render_receipts(&self, users: &[String], key: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if users.is_empty() || !self.show_receipts {
+        if users.is_empty() || !crate::prefs::Prefs::get(cx).show_receipts {
             return None;
         }
         let shown: Vec<&String> = users.iter().take(4).collect();

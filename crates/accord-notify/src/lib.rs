@@ -74,3 +74,14 @@ pub async fn pump_responses(manager: std::sync::Arc<accord_core::AccountManager>
         }
     }
 }
+
+static SOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Play a sound with notifications (the app's "Notification sounds" setting).
+pub fn set_sounds(on: bool) {
+    SOUNDS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn sounds_enabled() -> bool {
+    SOUNDS.load(std::sync::atomic::Ordering::Relaxed)
+}

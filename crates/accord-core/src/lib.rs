@@ -29,6 +29,7 @@ mod room_ops;
 mod rooms;
 mod runtime;
 mod session;
+mod settings;
 mod spaces;
 mod timeline;
 
@@ -51,6 +52,7 @@ pub use rooms::{
     message_body as rooms_message_body, Membership, MessagePreview, RoomKey, RoomNotificationMode, RoomSummary,
 };
 pub use runtime::Backend;
+pub use settings::DeviceInfo;
 pub use spaces::SpaceEntry;
 pub use timeline::{RoomTimeline, SearchHit, UrlPreview};
 

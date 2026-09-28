@@ -13,7 +13,9 @@ mod create;
 mod demo;
 mod info;
 mod login;
+mod prefs;
 mod richtext;
+mod settings;
 mod theme;
 
 use std::sync::Arc;
@@ -54,6 +56,8 @@ fn main() -> anyhow::Result<()> {
     let secrets: Arc<dyn SecretStore> =
         if demo { Arc::new(accord_store::MemorySecretStore::default()) } else { secret_store(&paths)? };
 
+    let prefs = prefs::Prefs::load(&paths.data);
+    accord_notify::set_sounds(prefs.notification_sounds);
     let backend = Backend::start(BackendConfig::new(paths, secrets))?;
     let mgr = backend.manager().clone();
     let rt = backend.handle();
@@ -72,9 +76,12 @@ fn main() -> anyhow::Result<()> {
     gpui_platform::application().with_assets(gpui_kit_material::icons::Assets::new()).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         gpui_kit_material::init(cx);
-        // Material 3 Expressive, dark, generated from Accord's seed colour.
-        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
-        gpui_kit_material::theme::init_component_theme(theme::scheme(true), 1.0, cx);
+        // Material 3 Expressive, generated from the chosen accent; dark, light or the system's.
+        let dark = prefs.dark(cx);
+        let mode = if dark { gpui_kit::component::ThemeMode::Dark } else { gpui_kit::component::ThemeMode::Light };
+        gpui_kit::component::Theme::change(mode, None, cx);
+        gpui_kit_material::theme::init_component_theme(theme::scheme_for(prefs.accent, dark), prefs.text_scale, cx);
+        cx.set_global(prefs.clone());
         let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
         gpui_kit::open_window(
             WindowOptions {
