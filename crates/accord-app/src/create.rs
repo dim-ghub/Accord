@@ -19,6 +19,8 @@ pub enum CreateEvent {
         key: RoomKey,
         space: bool,
     },
+    /// Sign in to a network through the Beeper bridge for this protocol.
+    Connect(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -29,6 +31,7 @@ enum Mode {
     Join,
     Dm,
     Explore,
+    Connect,
 }
 
 enum Msg {
@@ -268,7 +271,7 @@ impl CreateView {
                     };
                     account.open_dm(&user).await.map(|id| (id, false))
                 }
-                Mode::Menu | Mode::Explore => return,
+                Mode::Menu | Mode::Explore | Mode::Connect => return,
             };
             let _ = tx.unbounded_send(match res {
                 Ok((id, space)) => Msg::Done(RoomKey::new(account_id, id), space),
@@ -473,6 +476,7 @@ impl Render for CreateView {
             Mode::Join => ("Join a room or space", Some("Join")),
             Mode::Dm => ("Start a conversation", Some("Message")),
             Mode::Explore => ("Explore public rooms", None),
+            Mode::Connect => ("Connect a network", None),
         };
         match self.mode {
             Mode::Menu => {
@@ -515,6 +519,16 @@ impl Render for CreateView {
                             Mode::Explore,
                             cx,
                         ))
+                        .when(self.accounts.iter().any(|a| a.meta.kind == accord_core::AccountKind::Beeper), |d| {
+                            d.child(self.choice(
+                                "c-connect",
+                                "hub",
+                                "Connect a network",
+                                "WhatsApp, Telegram, Signal and more, through Beeper",
+                                Mode::Connect,
+                                cx,
+                            ))
+                        })
                         .child(self.choice(
                             "c-join",
                             "travel_explore",
@@ -561,6 +575,41 @@ impl Render for CreateView {
                 if let Some(p) = self.account_picker(cx) {
                     body = body.child(p);
                 }
+            }
+            Mode::Connect => {
+                const NETWORKS: [(&str, &str); 10] = [
+                    ("whatsapp", "WhatsApp"),
+                    ("telegram", "Telegram"),
+                    ("signal", "Signal"),
+                    ("gmessages", "Google Messages"),
+                    ("discord", "Discord"),
+                    ("instagram", "Instagram"),
+                    ("facebook", "Facebook Messenger"),
+                    ("slack", "Slack"),
+                    ("linkedin", "LinkedIn"),
+                    ("twitter", "X (Twitter)"),
+                ];
+                body = body.child(
+                    typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium)
+                        .child("Accord opens a chat with the network's bridge bot and asks it to sign you in. Follow its steps there (scan a QR code or enter a code)."),
+                );
+                let n = NETWORKS.len();
+                let mut list = div().flex().flex_col().gap(px(2.));
+                for (i, (proto, name)) in NETWORKS.iter().enumerate() {
+                    let proto = proto.to_string();
+                    list = list.child(
+                        ListItem::new(SharedString::from(format!("net-{proto}")), *name)
+                            .leading(ListLeading::Monogram(SharedString::from(
+                                name.chars().next().unwrap_or('?').to_string(),
+                            )))
+                            .trailing(ListTrailing::Icon(sym("chevron_right")))
+                            .density(ListDensity::Compact)
+                            .segment(list_corners(i, n))
+                            .container(SURFACE_HI)
+                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(CreateEvent::Connect(proto.clone())))),
+                    );
+                }
+                body = body.child(list);
             }
             Mode::Explore => {
                 body = body.child(

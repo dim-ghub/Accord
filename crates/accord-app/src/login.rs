@@ -47,6 +47,8 @@ pub struct LoginView {
     user: Entity<InputState>,
     pass: Entity<InputState>,
     tx: mpsc::UnboundedSender<Msg>,
+    /// The next browser sign-in opens on "create account".
+    register: bool,
     /// False while the dialog plays its close motion.
     open: bool,
 }
@@ -102,6 +104,7 @@ impl LoginView {
             user: cx.new(|cx| InputState::new(window, cx)),
             pass: cx.new(|cx| InputState::new(window, cx).masked(true)),
             tx,
+            register: false,
             open: true,
         };
         if let Some(id) = reauth {
@@ -113,6 +116,7 @@ impl LoginView {
     /// Discover the server (or start re-auth) and move to the right step.
     fn begin(&mut self, server: Option<String>, reauth: Option<AccountId>) {
         self.step = Step::Working("Contacting the server…".into());
+        let register = std::mem::take(&mut self.register);
         let (mgr, pending, tx) = (self.mgr.clone(), self.pending.clone(), self.tx.clone());
         self.rt.spawn(async move {
             let res = match (reauth, server) {
@@ -129,7 +133,7 @@ impl LoginView {
                     } else if m.oauth {
                         // Start the browser flow immediately.
                         let _ = tx.unbounded_send(Msg::Step(Step::Browser("Opening your browser…".into())));
-                        Self::run_oauth(mgr, pending, tx).await;
+                        Self::run_oauth(mgr, pending, tx, register).await;
                         return;
                     } else if m.password {
                         Step::Password
@@ -151,13 +155,14 @@ impl LoginView {
         mgr: Arc<AccountManager>,
         pending: Arc<Mutex<Option<PendingLogin>>>,
         tx: mpsc::UnboundedSender<Msg>,
+        register: bool,
     ) {
         let run = async {
             let (redirect, waiter) = accord_core::loopback_redirect().await?;
             let url = {
                 let guard = pending.lock().await;
                 let p = guard.as_ref().ok_or_else(|| accord_core::Error::Other("login expired".into()))?;
-                p.oauth_start(redirect).await?
+                p.oauth_start_with(redirect, register).await?
             };
             let _ = open::that_detached(url.as_str());
             let _ = tx.unbounded_send(Msg::Step(Step::Browser(url.to_string())));
@@ -325,7 +330,20 @@ impl Render for LoginView {
                                 "Sign in with your browser",
                                 "matrix.org",
                                 cx,
-                            )),
+                            ))
+                            .child(
+                                ListItem::new("mxorg-new", "Create a matrix.org account")
+                                    .supporting("Sign up in your browser")
+                                    .leading(ListLeading::Icon(sym("person_add")))
+                                    .trailing(ListTrailing::Icon(sym("chevron_right")))
+                                    .container(ColorRole::SURFACE_CONTAINER_HIGH)
+                                    .expressive(true)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.register = true;
+                                        this.begin(Some("matrix.org".into()), None);
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     .child(field("server", "Other homeserver", &self.server));
                 actions.push(

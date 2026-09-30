@@ -98,6 +98,8 @@ pub struct AppView {
     /// The room whose info panel is open.
     info: Option<(Entity<RoomInfoView>, Subscription)>,
     settings: Option<(Entity<SettingsView>, Subscription)>,
+    /// Beeper bridge states by protocol.
+    bridge_states: std::collections::HashMap<String, accord_core::BridgeStatus>,
     space_children: std::collections::HashMap<RoomKey, Vec<SpaceEntry>>,
     /// Bumped on every rail selection, so the panel's content plays its entrance.
     nav_gen: u64,
@@ -168,6 +170,39 @@ impl AppView {
         })
         .detach();
 
+        // Beeper bridge connection states, every minute.
+        cx.spawn(async move |this, cx| loop {
+            let Ok(task) = this.update(cx, |t, _| {
+                let mgr = t.mgr.clone();
+                on_backend(&t.rt, async move {
+                    let mut out = Vec::new();
+                    for a in mgr.accounts() {
+                        if a.is_beeper() {
+                            if let Ok(states) = a.bridge_states().await {
+                                out.extend(states);
+                            }
+                        }
+                    }
+                    out
+                })
+            }) else {
+                break;
+            };
+            if let Some(states) = task.await {
+                if this
+                    .update(cx, |t, cx| {
+                        t.bridge_states = states.into_iter().map(|s| (s.protocol.clone(), s)).collect();
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            cx.background_executor().timer(Duration::from_secs(60)).await;
+        })
+        .detach();
+
         // Verification prompts from backend tasks.
         let (verify_tx, mut verify_rx) = mpsc::unbounded::<VerifyMsg>();
         cx.spawn(async move |this, cx| {
@@ -226,6 +261,7 @@ impl AppView {
             thread: None,
             info: None,
             settings: None,
+            bridge_states: Default::default(),
             space_children: Default::default(),
             nav_gen: 0,
             login: None,
@@ -259,10 +295,14 @@ impl AppView {
         let beeper: Vec<AccountId> =
             self.accounts.iter().filter(|a| a.meta.kind == AccountKind::Beeper).map(|a| a.meta.id).collect();
         self.bridges = if self.demo { inbox.bridges(&inbox_accounts(inbox)) } else { inbox.bridges(&beeper) };
+        // The Archived chip lists archived chats instead of the rest.
+        let archived = self.filter == RoomFilter::Archived;
         let filter = match &self.server {
-            Server::Home => InboxFilter { home: true, accounts: self.filter_accounts(), ..Default::default() },
-            Server::Bridge(p) => InboxFilter { network: Some(p.clone()), ..Default::default() },
-            Server::Space(k) => InboxFilter { space: Some(k.clone()), ..Default::default() },
+            Server::Home => {
+                InboxFilter { home: true, accounts: self.filter_accounts(), archived, ..Default::default() }
+            }
+            Server::Bridge(p) => InboxFilter { network: Some(p.clone()), archived, ..Default::default() },
+            Server::Space(k) => InboxFilter { space: Some(k.clone()), archived, ..Default::default() },
         };
         self.rooms = inbox.snapshot(&filter);
         self.totals = inbox.totals();
@@ -736,6 +776,36 @@ impl AppView {
         }
     }
 
+    /// Sign in to a network through its Beeper bridge bot: opens the bot's chat (it asks for a
+    /// QR scan or a code there).
+    fn connect_network(&mut self, protocol: String, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.accounts.iter().find(|a| a.meta.kind == AccountKind::Beeper).map(|a| a.meta.id) else {
+            self.toast = Some("Add your Beeper account first".into());
+            cx.notify();
+            return;
+        };
+        let mgr = self.mgr.clone();
+        let task = on_backend(&self.rt, async move {
+            let room = mgr.account(&id)?.connect_network(&protocol).await?;
+            Ok::<_, accord_core::Error>(RoomKey::new(id, room))
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |t, cx| match res {
+                Some(Ok(key)) => {
+                    t.toast = Some("Follow the bridge bot's steps in this chat".into());
+                    t.wait_and_open(key, cx);
+                }
+                Some(Err(e)) => {
+                    t.toast = Some(format!("Couldn't reach the bridge: {e}"));
+                    cx.notify();
+                }
+                None => {}
+            });
+        })
+        .detach();
+    }
+
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.is_some() {
             self.settings = None;
@@ -770,7 +840,16 @@ impl AppView {
         };
         let (mgr, rt, preferred) = (self.mgr.clone(), self.rt.clone(), self.rail_filter);
         let view = cx.new(|cx| CreateView::new(mgr, rt, preferred, parent, window, cx));
-        let sub = cx.subscribe(&view, |this, _, ev: &CreateEvent, cx| {
+        let sub = cx.subscribe_in(&view, window, |this, _, ev: &CreateEvent, window, cx| {
+            if let CreateEvent::Connect(proto) = ev {
+                let proto = proto.clone();
+                if let Some((v, _)) = this.create.take() {
+                    v.update(cx, |v, cx| v.close(cx));
+                    this.retire(v.into(), cx);
+                }
+                this.connect_network(proto, window, cx);
+                return;
+            }
             if let Some((v, _)) = this.create.take() {
                 v.update(cx, |v, cx| v.close(cx));
                 this.retire(v.into(), cx);
@@ -1084,6 +1163,7 @@ impl AppView {
                 .find(|a| a.meta.kind == AccountKind::Beeper)
                 .map(|a| a.meta.color & 0xFFFFFF)
                 .unwrap_or(0x9C8CFF);
+            let beeper_account = self.accounts.iter().find(|a| a.meta.kind == AccountKind::Beeper).map(|a| a.meta.id);
             // Pinned bridges: always shown, always in this spot, between two dividers.
             let mut tray = div().flex_none().flex().flex_col().items_center().gap(px(10.));
             for n in &self.bridges {
@@ -1091,16 +1171,30 @@ impl AppView {
                 let (rest, sel) = (network_colors(&n.protocol), network_accent(&n.protocol));
                 let colors = ((hex(rest.0), hex(rest.1)), (hex(sel.0), hex(sel.1)));
                 let proto = n.protocol.clone();
+                // The network's own icon, and a red "!" while it is disconnected.
+                let image =
+                    beeper_account.and_then(|id| self.avatars.update(cx, |a, cx| a.get(id, n.avatar.as_deref(), cx)));
+                let broken = self.bridge_states.get(&n.protocol).is_some_and(|s| !s.ok());
+                let label = match self.bridge_states.get(&n.protocol) {
+                    Some(s) if !s.ok() => {
+                        format!("{} · {}", n.name, s.message.clone().unwrap_or_else(|| "disconnected".into()))
+                    }
+                    _ => n.name.clone(),
+                };
                 tray = tray.child(self.rail_button(
                     format!("rail-bridge-{}", n.protocol).into(),
-                    n.name.clone().into(),
+                    label.into(),
                     colors,
                     None,
                     selected,
                     Some(beeper_color),
-                    (n.unread_rooms > 0).then(|| (n.unread_rooms.to_string(), false)),
+                    if broken {
+                        Some(("!".to_owned(), true))
+                    } else {
+                        (n.unread_rooms > 0).then(|| (n.unread_rooms.to_string(), false))
+                    },
                     div().child(network_letter(&n.protocol, &n.name)).into_any_element(),
-                    None,
+                    image,
                     move |this, _, cx| this.select_server(Server::Bridge(proto.clone()), cx),
                     window,
                     cx,
@@ -1339,6 +1433,9 @@ impl AppView {
         use accord_core::RoomNotificationMode as Mode;
         let (mgr, rt, key) = (self.mgr.clone(), self.rt.clone(), r.key.clone());
         let (unread, favourite, low) = (r.has_unread(), r.is_favourite, r.is_low_priority);
+        // Archiving is Beeper's (synced with its other apps).
+        let beeper = self.accounts.iter().any(|a| a.meta.id == r.key.account && a.meta.kind == AccountKind::Beeper);
+        let archived = r.is_archived;
         let mode = r.notification_mode;
         let link =
             format!("https://matrix.to/#/{}", r.canonical_alias.clone().unwrap_or_else(|| r.key.room.to_string()));
@@ -1377,23 +1474,35 @@ impl AppView {
             });
             MaterialMenu::new(SharedString::from(format!("room-menu-items-{key}")))
                 .width(260.)
-                .group(MenuGroup::new().items([
-                    if unread {
-                        act("Mark as read", "mark_chat_read", RoomAction::MarkRead)
-                    } else {
-                        act("Mark as unread", "mark_chat_unread", RoomAction::MarkUnread)
-                    },
-                    if favourite {
-                        act("Remove from favourites", "star", RoomAction::Favourite(false))
-                    } else {
-                        act("Favourite", "star", RoomAction::Favourite(true))
-                    },
-                    if low {
-                        act("Remove from low priority", "low_priority", RoomAction::LowPriority(false))
-                    } else {
-                        act("Low priority", "low_priority", RoomAction::LowPriority(true))
-                    },
-                ]))
+                .group(
+                    MenuGroup::new().items(
+                        [
+                            if unread {
+                                act("Mark as read", "mark_chat_read", RoomAction::MarkRead)
+                            } else {
+                                act("Mark as unread", "mark_chat_unread", RoomAction::MarkUnread)
+                            },
+                            if favourite {
+                                act("Remove from favourites", "star", RoomAction::Favourite(false))
+                            } else {
+                                act("Favourite", "star", RoomAction::Favourite(true))
+                            },
+                            if low {
+                                act("Remove from low priority", "low_priority", RoomAction::LowPriority(false))
+                            } else {
+                                act("Low priority", "low_priority", RoomAction::LowPriority(true))
+                            },
+                        ]
+                        .into_iter()
+                        .chain(beeper.then(|| {
+                            if archived {
+                                act("Unarchive", "unarchive", RoomAction::Archive(false))
+                            } else {
+                                act("Archive", "archive", RoomAction::Archive(true))
+                            }
+                        })),
+                    ),
+                )
                 .group(MenuGroup::new().label("Notifications").items([
                     notify("Default", "notifications", None),
                     notify("All messages", "notifications_active", Some(Mode::AllMessages)),
@@ -1446,7 +1555,12 @@ impl AppView {
                 let name =
                     self.bridges.iter().find(|n| &n.protocol == p).map(|n| n.name.clone()).unwrap_or_else(|| p.clone());
                 let (bg, _) = network_accent(p);
-                (name.clone(), Some((bg, 0x1A2E2A, "via Beeper · connected".into())))
+                let state = match self.bridge_states.get(p) {
+                    Some(s) if s.ok() => "connected".to_owned(),
+                    Some(s) => s.message.clone().unwrap_or_else(|| s.state.to_lowercase().replace('_', " ")),
+                    None => "connected".to_owned(),
+                };
+                (name.clone(), Some((bg, 0x1A2E2A, format!("via Beeper · {state}"))))
             }
             Server::Space(k) => {
                 let s = self.spaces.iter().find(|s| &s.key == k);
@@ -1475,6 +1589,7 @@ impl AppView {
                 RoomFilter::People => r.is_dm,
                 RoomFilter::Rooms => !r.is_dm,
                 RoomFilter::Favourites => r.is_favourite,
+                RoomFilter::Archived => true,
             })
             .collect();
         let (invites, joined): (Vec<&RoomSummary>, Vec<&RoomSummary>) =
@@ -1544,7 +1659,7 @@ impl AppView {
             FilterChip::new(id, label).selected(filter == f).on_toggle(move |on, _, cx| {
                 let _ = this.update(cx, |this, cx| {
                     this.filter = if *on { f } else { RoomFilter::All };
-                    cx.notify();
+                    this.refresh(cx);
                 });
             })
         };
@@ -1560,8 +1675,15 @@ impl AppView {
             .child(chip("f-unread", "Unread", RoomFilter::Unread, weak.clone()))
             .child(chip("f-people", "People", RoomFilter::People, weak.clone()))
             .child(chip("f-rooms", "Rooms", RoomFilter::Rooms, weak.clone()))
-            .child(chip("f-fav", "Favourites", RoomFilter::Favourites, weak));
+            .child(chip("f-fav", "Favourites", RoomFilter::Favourites, weak.clone()))
+            .when(self.accounts.iter().any(|a| a.meta.kind == AccountKind::Beeper), |d| {
+                d.child(chip("f-archived", "Archived", RoomFilter::Archived, weak))
+            });
 
+        let reconnect = match &self.server {
+            Server::Bridge(p) if self.bridge_states.get(p).is_some_and(|s| !s.ok()) => Some(p.clone()),
+            _ => None,
+        };
         let space_key = match &self.server {
             Server::Space(k) => Some(k.clone()),
             _ => None,
@@ -1583,6 +1705,19 @@ impl AppView {
                 .relative()
                 .child(div().text_size(px(20.)).font_weight(FontWeight::EXTRA_BOLD).child(title))
                 .child(div().text_size(px(12.)).text_color(hex(0xE8E4F0)).child(sub))
+                .when_some(reconnect, |d, proto| {
+                    d.child(
+                        div().absolute().top(px(8.)).right(px(8.)).child(
+                            MaterialButton::new("bridge-reconnect")
+                                .variant(ButtonVariant::Filled)
+                                .icon(sym("sync"))
+                                .child("Reconnect")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.connect_network(proto.clone(), window, cx)
+                                })),
+                        ),
+                    )
+                })
                 .when_some(space_key, |d, space| {
                     d.child(div().absolute().top(px(8.)).right(px(8.)).child(
                         IconButton::new("space-add-rooms", sym("playlist_add"), "Add existing rooms").on_click(
@@ -1980,6 +2115,7 @@ enum RoomFilter {
     People,
     Rooms,
     Favourites,
+    Archived,
 }
 
 /// A one-shot room action, run on the account that owns the room.
@@ -1993,6 +2129,7 @@ enum RoomAction {
     Leave,
     Accept,
     Decline,
+    Archive(bool),
 }
 
 fn run_room_action(mgr: &Arc<AccountManager>, rt: &Handle, key: RoomKey, action: RoomAction) {
@@ -2009,6 +2146,7 @@ fn run_room_action(mgr: &Arc<AccountManager>, rt: &Handle, key: RoomKey, action:
             RoomAction::Leave => a.leave(room).await,
             RoomAction::Accept => a.accept_invite(room).await,
             RoomAction::Decline => a.decline_invite(room).await,
+            RoomAction::Archive(on) => a.set_archived(room, on).await,
         };
         if let Err(e) = result {
             tracing::warn!("room action failed: {e}");

@@ -18,6 +18,19 @@ use crate::{
     theme::*,
 };
 
+/// "1 hour", "1 day", "1 week", …
+pub fn fmt_duration(ms: u64) -> String {
+    let s = ms / 1000;
+    let (n, unit) = match s {
+        s if s >= 604_800 && s % 604_800 == 0 => (s / 604_800, "week"),
+        s if s >= 86_400 => (s / 86_400, "day"),
+        s if s >= 3_600 => (s / 3_600, "hour"),
+        s if s >= 60 => (s / 60, "minute"),
+        s => (s, "second"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
 pub enum InfoEvent {
     Close,
     /// Open (or start) a DM with this user on this account.
@@ -594,6 +607,38 @@ impl RoomInfoView {
                             }
                         }),
                 );
+        }
+
+        // Beeper: disappearing messages (the bridge applies them on the network).
+        if self.summary.bridge.is_some() && can {
+            const HOUR: u64 = 3_600_000;
+            let current = match self.summary.disappearing_ms {
+                None => "off",
+                Some(ms) if ms <= HOUR => "hour",
+                Some(ms) if ms <= 24 * HOUR => "day",
+                Some(_) => "week",
+            };
+            let this4 = this.clone();
+            col = col.child(heading("Disappearing messages")).child(
+                ConnectedButtonGroup::new("disappearing", "Disappearing messages")
+                    .options([("off", "Off"), ("hour", "1 hour"), ("day", "1 day"), ("week", "1 week")])
+                    .selected(current)
+                    .full_width()
+                    .on_change(move |v, window, cx| {
+                        let ms = match v.as_ref() {
+                            "hour" => Some(HOUR),
+                            "day" => Some(24 * HOUR),
+                            "week" => Some(7 * 24 * HOUR),
+                            _ => None,
+                        };
+                        let _ = this4.update(cx, |this, cx| {
+                            this.summary.disappearing_ms = ms;
+                            this.act("Updated", window, cx, move |a, k| {
+                                Box::pin(async move { a.set_disappearing(&k.room, ms).await })
+                            });
+                        });
+                    }),
+            );
         }
 
         // Notifications for this room.

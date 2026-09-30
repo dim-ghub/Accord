@@ -242,17 +242,26 @@ impl PendingLogin {
     /// [`loopback_redirect`] (Linux) or the app's private-use scheme, e.g.
     /// `dev.accord.app:/oauth/callback` (Android, delivered via an intent filter).
     pub async fn oauth_start(&self, redirect_uri: Url) -> Result<Url> {
+        self.oauth_start_with(redirect_uri, false).await
+    }
+
+    /// Like [`Self::oauth_start`]; with `register`, the server's page opens on "create account".
+    pub async fn oauth_start_with(&self, redirect_uri: Url, register: bool) -> Result<Url> {
+        use matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata::v1::Prompt as OAuthPrompt;
         if !self.methods.oauth {
             return Err(Error::Unsupported("OAuth 2.0 login"));
         }
         let registration = self.client_metadata(&redirect_uri).into();
-        let data = self
-            .client
-            .oauth()
-            .login(redirect_uri, self.reauth_device.as_deref().map(Into::into), Some(registration), None)
-            .build()
-            .await?;
-        Ok(data.url)
+        let mut builder = self.client.oauth().login(
+            redirect_uri,
+            self.reauth_device.as_deref().map(Into::into),
+            Some(registration),
+            None,
+        );
+        if register {
+            builder = builder.prompt(vec![OAuthPrompt::Create]);
+        }
+        Ok(builder.build().await?.url)
     }
 
     /// `callback` is the full redirect URL (or just its query string).

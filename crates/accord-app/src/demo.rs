@@ -54,6 +54,9 @@ fn room(
         merged_members: vec![],
         merged_networks: vec![],
         parent_spaces: vec![],
+        is_note_to_self: false,
+        is_archived: false,
+        disappearing_ms: None,
         shared_with: vec![],
     }
 }

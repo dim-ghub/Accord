@@ -106,6 +106,18 @@ pub struct Account {
     spaces: tokio::sync::OnceCell<SpaceService>,
     profile: Mutex<(Option<String>, Option<String>)>,
     pub(crate) timelines: Mutex<HashMap<OwnedRoomId, Arc<matrix_sdk_ui::timeline::Timeline>>>,
+    /// Beeper delivery reports (`com.beeper.message_send_status`) by the message they are about.
+    send_status: Mutex<HashMap<String, MessageSendStatus>>,
+}
+
+/// Whether a bridged message reached the other network.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MessageSendStatus {
+    /// `SUCCESS`, `PENDING`, `FAIL_RETRIABLE` or `FAIL_PERMANENT`.
+    pub status: String,
+    pub message: Option<String>,
+    /// The network says it was delivered (and read, when it reports that).
+    pub delivered: bool,
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -113,6 +125,11 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 impl Account {
+    /// What the bridge said about delivering this message to its network, if anything.
+    pub fn send_status(&self, event_id: &str) -> Option<MessageSendStatus> {
+        self.send_status.lock().unwrap().get(event_id).cloned()
+    }
+
     pub(crate) fn new(meta: AccountMeta, client: Client, shared: Arc<Shared>) -> Arc<Self> {
         let bridges = std::fs::read(Self::bridge_cache_path_for(&shared, &meta.id))
             .ok()
@@ -141,6 +158,7 @@ impl Account {
             spaces: Default::default(),
             profile: Default::default(),
             timelines: Default::default(),
+            send_status: Default::default(),
         })
     }
 
@@ -471,6 +489,29 @@ impl Account {
                 }
             }
         });
+
+        // Beeper delivery reports, kept per message for the timeline.
+        let me = Arc::downgrade(self);
+        self.client.add_event_handler(
+            move |raw: matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncMessageLikeEvent>| {
+                let me = me.clone();
+                async move {
+                    let Some(me) = me.upgrade() else { return };
+                    let Ok(v) = raw.deserialize_as::<serde_json::Value>() else { return };
+                    if v.get("type").and_then(|t| t.as_str()) != Some("com.beeper.message_send_status") {
+                        return;
+                    }
+                    let c = &v["content"];
+                    let Some(target) = c.pointer("/m.relates_to/event_id").and_then(|e| e.as_str()) else { return };
+                    let status = MessageSendStatus {
+                        status: c["status"].as_str().unwrap_or("SUCCESS").to_owned(),
+                        message: c["message"].as_str().or(c["reason"].as_str()).map(ToOwned::to_owned),
+                        delivered: c["delivered_to_users"].as_array().is_some_and(|a| !a.is_empty()),
+                    };
+                    me.send_status.lock().unwrap().insert(target.to_owned(), status);
+                }
+            },
+        );
 
         // Verification requests (to-device and in-room).
         let me = Arc::downgrade(self);

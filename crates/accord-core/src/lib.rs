@@ -33,8 +33,9 @@ mod settings;
 mod spaces;
 mod timeline;
 
-pub use account::{Account, AccountState, AccountSummary, SyncMode};
+pub use account::{Account, AccountState, AccountSummary, MessageSendStatus, SyncMode};
 pub use auth::{loopback_redirect, IdentityProvider, LoginMethods, PendingLogin};
+pub use beeper::BridgeStatus;
 pub use config::{BackendConfig, OAuthClientConfig, SyncPreference};
 pub use encryption::{EncryptionStatus, RecoveryStatus, SasEmoji, VerificationOutcome};
 pub use error::{Error, Result};

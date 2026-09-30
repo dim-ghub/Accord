@@ -131,6 +131,12 @@ pub struct RoomSummary {
     pub merged_networks: Vec<BridgeInfo>,
     /// Direct parent spaces (as known by this account).
     pub parent_spaces: Vec<OwnedRoomId>,
+    /// Beeper's "Note to self".
+    pub is_note_to_self: bool,
+    /// Archived in Beeper (hidden until something new arrives).
+    pub is_archived: bool,
+    /// Beeper disappearing-messages timer, in milliseconds.
+    pub disappearing_ms: Option<u64>,
     /// Other accounts that are also in this exact room.
     pub shared_with: Vec<AccountId>,
 }
@@ -213,18 +219,11 @@ pub(crate) async fn local_bridge_info(room: &Room) -> Option<BridgeInfo> {
 pub const BEEPER_UNION_TYPE: &str = "com.beeper.union";
 
 /// Well-known local parts of Beeper's own rooms on `beeper.local`.
-const BEEPER_SYSTEM_ROOMS: &[&str] = &[
-    "reminders",
-    "removed-messages",
-    "updates",
-    "bookmarks",
-    "blasts",
-    "transcriptions",
-    "help",
-    "transactions",
-    "note-to-self",
-    "notes",
-];
+const BEEPER_SYSTEM_ROOMS: &[&str] =
+    &["reminders", "removed-messages", "updates", "bookmarks", "blasts", "transcriptions", "help", "transactions"];
+
+/// Beeper's "Note to self" chat: shown as a real chat, unlike its other own rooms.
+const BEEPER_NOTE_ROOMS: &[&str] = &["note-to-self", "notes"];
 
 fn raw_state_json(raw: &matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState) -> Option<serde_json::Value> {
     let json = match raw {
@@ -238,8 +237,6 @@ async fn has_state(room: &Room, ty: &str) -> bool {
     room.get_state_events(StateEventType::from(ty)).await.is_ok_and(|v| !v.is_empty())
 }
 
-/// Beeper marks the rooms it manages with `com.beeper.managed` and the note-to-self room with
-/// `com.beeper.rooms.note_to_self`; several also have fixed IDs on `beeper.local`.
 /// A DM that is not listed in `m.direct`. Beeper (and some other clients) do not always record
 /// their DMs there, so a private two-person room counts too: exactly two active members (joined
 /// or invited), not a space, and no published address.
@@ -247,13 +244,39 @@ fn looks_like_dm(room: &Room) -> bool {
     !room.is_space() && room.canonical_alias().is_none() && room.active_members_count() == 2
 }
 
+/// Beeper marks the rooms it manages with `com.beeper.managed`; several also have fixed IDs on
+/// `beeper.local`. "Note to self" is excluded: it is a chat.
 pub(crate) async fn is_beeper_system_room(room: &Room) -> bool {
-    let id = room.room_id().as_str();
-    let fixed = id
-        .strip_prefix('!')
-        .and_then(|r| r.strip_suffix(":beeper.local"))
-        .is_some_and(|local| BEEPER_SYSTEM_ROOMS.contains(&local));
-    fixed || has_state(room, "com.beeper.managed").await || has_state(room, "com.beeper.rooms.note_to_self").await
+    if is_note_to_self(room).await {
+        return false;
+    }
+    let fixed = beeper_local(room).is_some_and(|local| BEEPER_SYSTEM_ROOMS.contains(&local));
+    fixed || has_state(room, "com.beeper.managed").await
+}
+
+fn beeper_local(room: &Room) -> Option<&str> {
+    room.room_id().as_str().strip_prefix('!').and_then(|r| r.strip_suffix(":beeper.local"))
+}
+
+pub(crate) async fn is_note_to_self(room: &Room) -> bool {
+    beeper_local(room).is_some_and(|l| BEEPER_NOTE_ROOMS.contains(&l))
+        || has_state(room, "com.beeper.rooms.note_to_self").await
+}
+
+/// Beeper's archive marker (`com.beeper.inbox.done` room account data): the chat is archived
+/// until something newer than `at_ts` arrives.
+async fn archived_at(room: &Room) -> Option<u64> {
+    use matrix_sdk::ruma::events::RoomAccountDataEventType;
+    let raw = room.account_data(RoomAccountDataEventType::from("com.beeper.inbox.done")).await.ok()??;
+    let v: serde_json::Value = raw.deserialize_as().ok()?;
+    v.get("content")?.get("at_ts")?.as_u64().filter(|t| *t > 0)
+}
+
+/// Beeper's disappearing-messages timer (`com.beeper.disappearing_timer` state), in ms.
+async fn disappearing_ms(room: &Room) -> Option<u64> {
+    let events = room.get_state_events(StateEventType::from("com.beeper.disappearing_timer")).await.ok()?;
+    let v = events.iter().find_map(raw_state_json)?;
+    v.get("content")?.get("timer")?.as_u64().filter(|t| *t > 0)
 }
 
 /// Member chats of a merged chat: its `m.space.child` entries with a non-empty `via`,
@@ -345,6 +368,10 @@ pub(crate) async fn compute_summary(account: AccountId, room: &Room, extras: Sum
         .max()
         .unwrap_or(0);
 
+    let note_to_self = extras.beeper && is_note_to_self(room).await;
+    let name = if note_to_self { "Note to self".to_owned() } else { name };
+    // Archived until something newer than the archive mark arrives.
+    let archived = extras.beeper && archived_at(room).await.is_some_and(|at| at >= last_activity_ms);
     RoomSummary {
         key: RoomKey::new(account, room.room_id().to_owned()),
         name,
@@ -352,7 +379,7 @@ pub(crate) async fn compute_summary(account: AccountId, room: &Room, extras: Sum
         avatar_url: room.avatar_url().map(|u| u.to_string()),
         canonical_alias: room.canonical_alias().map(|a| a.to_string()),
         membership: room.state().into(),
-        is_dm: room.is_direct().await.unwrap_or(false) || looks_like_dm(room),
+        is_dm: note_to_self || room.is_direct().await.unwrap_or(false) || looks_like_dm(room),
         is_space: room.is_space(),
         is_encrypted: room.encryption_state().is_encrypted(),
         is_favourite: room.is_favourite(),
@@ -376,5 +403,8 @@ pub(crate) async fn compute_summary(account: AccountId, room: &Room, extras: Sum
         merged_networks: Vec::new(),
         parent_spaces: extras.parent_spaces,
         shared_with: Vec::new(),
+        is_note_to_self: note_to_self,
+        is_archived: archived,
+        disappearing_ms: if extras.beeper { disappearing_ms(room).await } else { None },
     }
 }

@@ -1388,9 +1388,34 @@ impl ChatView {
             .child(bubble)
             .when(fade > 0.01, |d| d.child(bar))
             .children(picker);
-        // Time under the last bubble of a group, on the sender's side.
-        let time_el = (!grouped_next)
-            .then(|| div().px(px(4.)).pt(px(2.)).text_size(px(11.)).text_color(c(ON_VAR)).child(time.clone()));
+        // Your bridged messages: what the network said about delivering them (Beeper).
+        let delivery = (ev.is_own() && self.summary.bridge.is_some()
+            || !self.summary.merged_networks.is_empty() && ev.is_own())
+        .then(|| ev.event_id().and_then(|id| self.mgr.account(&room.account).ok()?.send_status(id.as_str())))
+        .flatten();
+        let failed_delivery = delivery.as_ref().is_some_and(|d| d.status.starts_with("FAIL"));
+        let delivery_text = delivery.map(|d| match d.status.as_str() {
+            s if s.starts_with("FAIL") => {
+                format!("Not delivered{}", d.message.map(|m| format!(": {m}")).unwrap_or_default())
+            }
+            "PENDING" => "Sending…".to_owned(),
+            _ if d.delivered => "Delivered".to_owned(),
+            _ => "Sent".to_owned(),
+        });
+        // Time under the last bubble of a group (or a delivery problem on any), on the sender's side.
+        let time_el = (!grouped_next || failed_delivery).then(|| {
+            div()
+                .px(px(4.))
+                .pt(px(2.))
+                .flex()
+                .gap(px(6.))
+                .text_size(px(11.))
+                .text_color(c(ON_VAR))
+                .child(time.clone())
+                .when_some(delivery_text, |d, t| {
+                    d.child(div().text_color(c(if failed_delivery { DANGER } else { ON_VAR })).child(t))
+                })
+        });
         // Thread replies under this message.
         let thread = ev.content().thread_summary().filter(|_| self.thread_root.is_none()).and_then(|t| {
             let root = ev.event_id()?.to_string();
@@ -1667,6 +1692,9 @@ impl Render for ChatView {
         }
         if s.is_encrypted {
             subtitle.push("Encrypted".into());
+        }
+        if let Some(ms) = s.disappearing_ms {
+            subtitle.push(format!("Disappearing after {}", crate::info::fmt_duration(ms)));
         }
         let header = div()
             .h(px(64.))

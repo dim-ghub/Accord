@@ -38,6 +38,8 @@ pub struct InboxFilter {
     pub include_left: bool,
     /// Only Beeper's own rooms (Note to self, Reminders, …). They are excluded otherwise.
     pub beeper_system: bool,
+    /// Show only archived chats (otherwise archived chats are left out).
+    pub archived: bool,
     /// Also list chats that are folded into a Beeper merged chat.
     pub include_merged_members: bool,
 }
@@ -50,6 +52,9 @@ impl InboxFilter {
             }
         }
         if r.is_space && !self.include_spaces {
+            return false;
+        }
+        if r.is_archived != self.archived {
             return false;
         }
         if r.is_bridge_management && !self.include_bridge_management {
@@ -140,6 +145,8 @@ pub struct NetworkSummary {
     pub name: String,
     pub rooms: u64,
     pub unread_rooms: u64,
+    /// The network's icon (`mxc://`), from its bridge.
+    pub avatar: Option<String>,
 }
 
 /// Emitted when a room goes from "has notifications" to "read" (here or on another device).
@@ -312,12 +319,20 @@ impl UnifiedInbox {
             if !seen.insert(&r.key) {
                 continue;
             }
-            let (proto, name) = match &r.bridge {
-                Some(b) => (b.protocol.clone(), b.network_name.clone()),
-                None => ("matrix".to_owned(), "Matrix".to_owned()),
+            let (proto, name, avatar) = match &r.bridge {
+                Some(b) => (b.protocol.clone(), b.network_name.clone(), b.network_avatar.clone()),
+                None => ("matrix".to_owned(), "Matrix".to_owned(), None),
             };
-            let e =
-                map.entry(proto.clone()).or_insert(NetworkSummary { protocol: proto, name, rooms: 0, unread_rooms: 0 });
+            let e = map.entry(proto.clone()).or_insert(NetworkSummary {
+                protocol: proto,
+                name,
+                rooms: 0,
+                unread_rooms: 0,
+                avatar: None,
+            });
+            if e.avatar.is_none() {
+                e.avatar = avatar.filter(|a| a.starts_with("mxc://"));
+            }
             e.rooms += 1;
             if r.has_unread() {
                 e.unread_rooms += 1;
@@ -387,6 +402,9 @@ mod tests {
             merged_members: vec![],
             merged_networks: vec![],
             parent_spaces: vec![],
+            is_note_to_self: false,
+            is_archived: false,
+            disappearing_ms: None,
             shared_with: vec![],
         }
     }

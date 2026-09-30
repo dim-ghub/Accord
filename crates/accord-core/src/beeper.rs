@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{Error, Result};
+use matrix_sdk::ruma::RoomId;
 
 pub const BEEPER_API: &str = "https://api.beeper.com";
 pub const BEEPER_HOMESERVER: &str = "https://matrix.beeper.com";
@@ -186,5 +187,99 @@ mod tests {
         assert_eq!(req, "req1");
         assert_eq!(api.submit_code(&req, "123 456").await.unwrap(), "jwt!");
         assert!(matches!(api.submit_code(&req, "000000").await, Err(Error::Beeper(m)) if m.contains("incorrect")));
+    }
+}
+
+/// How one Beeper network bridge is doing, from Beeper's account API.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BridgeStatus {
+    /// Accord's protocol id (`whatsapp`, `telegram`, …).
+    pub protocol: String,
+    /// Beeper's state name: CONNECTED, CONNECTING, BACKFILLING, TRANSIENT_DISCONNECT,
+    /// BAD_CREDENTIALS, LOGGED_OUT, UNKNOWN_ERROR, …
+    pub state: String,
+    /// What Beeper says about it, when something is wrong.
+    pub message: Option<String>,
+}
+
+impl BridgeStatus {
+    pub fn ok(&self) -> bool {
+        matches!(self.state.as_str(), "CONNECTED" | "BACKFILLING" | "RUNNING" | "CONNECTING")
+    }
+
+    /// Needs the person to sign in to the network again.
+    pub fn needs_login(&self) -> bool {
+        matches!(self.state.as_str(), "BAD_CREDENTIALS" | "LOGGED_OUT")
+    }
+}
+
+impl crate::account::Account {
+    /// Archive or unarchive a chat, the way Beeper's own apps do (`com.beeper.inbox.done`).
+    pub async fn set_archived(&self, room: &RoomId, archived: bool) -> Result<()> {
+        use matrix_sdk::ruma::{events::RoomAccountDataEventType, serde::Raw};
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let content = serde_json::json!({ "updated_ts": now, "at_ts": if archived { now } else { 0 } });
+        let raw = Raw::new(&content).map_err(|e| Error::Other(e.to_string()))?.cast_unchecked();
+        self.room(room)?.set_account_data_raw(RoomAccountDataEventType::from("com.beeper.inbox.done"), raw).await?;
+        self.refresh_room(&self.room(room)?).await;
+        Ok(())
+    }
+
+    /// Turn disappearing messages on (`Some(ms)`, after the message is read) or off.
+    pub async fn set_disappearing(&self, room: &RoomId, ms: Option<u64>) -> Result<()> {
+        let content = serde_json::json!({ "type": "after_read", "timer": ms.unwrap_or(0) });
+        self.room(room)?.send_state_event_raw("com.beeper.disappearing_timer", "", content).await?;
+        Ok(())
+    }
+
+    /// Connection state of each network bridge on this Beeper account.
+    pub async fn bridge_states(&self) -> Result<Vec<BridgeStatus>> {
+        let token = self.client.access_token().ok_or_else(|| Error::Other("not signed in".into()))?;
+        let res = reqwest::Client::new()
+            .get(format!("{BEEPER_API}/whoami"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        let v: serde_json::Value = res.json().await.map_err(|e| Error::Other(e.to_string()))?;
+        let mut out = Vec::new();
+        let Some(bridges) = v.pointer("/user/bridges").and_then(|b| b.as_object()) else { return Ok(out) };
+        for (name, b) in bridges {
+            let protocol = crate::bridge::normalise_protocol(name).to_owned();
+            // The remote (network login) state is what matters; fall back to the bridge's own.
+            let remote = b.get("remoteState").and_then(|r| r.as_object()).and_then(|r| r.values().next());
+            let (state, message) = match remote {
+                Some(r) => (
+                    r.get("state_event").and_then(|s| s.as_str()).unwrap_or("UNKNOWN").to_owned(),
+                    r.get("message").or(r.get("error")).and_then(|m| m.as_str()).map(ToOwned::to_owned),
+                ),
+                None => (
+                    b.pointer("/bridgeState/stateEvent").and_then(|s| s.as_str()).unwrap_or("UNKNOWN").to_owned(),
+                    None,
+                ),
+            };
+            out.push(BridgeStatus { protocol, state, message });
+        }
+        Ok(out)
+    }
+
+    /// Start signing in to a network: open the chat with its bridge bot and send `login`.
+    /// The bot answers in that chat (a QR code, a code to enter, or questions).
+    pub async fn connect_network(&self, protocol: &str) -> Result<matrix_sdk::ruma::OwnedRoomId> {
+        let bot_local = match protocol {
+            "gmessages" => "gmessagesbot".to_owned(),
+            "discord" => "discordbot".to_owned(),
+            p => format!("{p}bot"),
+        };
+        let bot = format!("@{bot_local}:beeper.local");
+        let room = self.open_dm(&bot).await?;
+        if let Ok(r) = self.room(&room) {
+            use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+            r.send(RoomMessageEventContent::text_plain("login")).await?;
+        }
+        Ok(room)
     }
 }
