@@ -149,6 +149,20 @@ impl Account {
         Ok(())
     }
 
+    /// Your display name in one room only.
+    pub async fn set_room_nick(&self, room: &RoomId, name: &str) -> Result<()> {
+        use matrix_sdk::ruma::events::room::member::{MembershipState, RoomMemberEventContent};
+        let r = self.room(room)?;
+        let me = r.own_user_id().to_owned();
+        let mut content = RoomMemberEventContent::new(MembershipState::Join);
+        content.displayname = Some(name.trim().to_owned()).filter(|n| !n.is_empty());
+        if let Ok(Some(m)) = r.get_member_no_sync(&me).await {
+            content.avatar_url = m.avatar_url().map(ToOwned::to_owned);
+        }
+        r.send_state_event_for_key(&me, content).await?;
+        Ok(())
+    }
+
     pub async fn set_room_name(&self, room: &RoomId, name: &str) -> Result<()> {
         self.room(room)?.set_name(name.trim().to_owned()).await?;
         Ok(())

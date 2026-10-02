@@ -282,6 +282,9 @@ impl ChatView {
             "nick" if !arg.is_empty() => {
                 Box::pin(async move { mgr.account(&key.account)?.set_display_name(Some(&arg)).await })
             }
+            "myroomnick" if !arg.is_empty() => {
+                Box::pin(async move { mgr.account(&key.account)?.set_room_nick(&key.room, &arg).await })
+            }
             "topic" => Box::pin(async move { mgr.account(&key.account)?.set_room_topic(&key.room, &arg).await }),
             "roomname" if !arg.is_empty() => {
                 Box::pin(async move { mgr.account(&key.account)?.set_room_name(&key.room, &arg).await })
@@ -296,7 +299,7 @@ impl ChatView {
             "help" => {
                 notice(
                     self,
-                    "Commands: /me, /shrug, /tableflip, /unflip, /lenny, /plain, /join, /invite, /nick, /topic, \
+                    "Commands: /me, /shrug, /tableflip, /unflip, /lenny, /plain, /join, /invite, /nick, /myroomnick, /topic, \
                      /roomname, /leave, /ignore, /unignore. Start with // to send a slash.",
                 );
                 self.input.update(cx, |s, cx| s.set_value("", window, cx));
@@ -582,5 +585,206 @@ impl ChatView {
             .child(tabs)
             .child(grid);
         Some(enter_overlay(panel, "emoji-picker", 12.))
+    }
+}
+
+/// A poll being written.
+pub(super) struct PollDraft {
+    pub question: gpui::Entity<gpui_kit::component::input::InputState>,
+    pub answers: Vec<gpui::Entity<gpui_kit::component::input::InputState>>,
+    pub multiple: bool,
+}
+
+/// A location being shared: latitude, longitude, description.
+pub(super) type LocationDraft = [gpui::Entity<gpui_kit::component::input::InputState>; 3];
+
+impl ChatView {
+    pub(super) fn start_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let new = |cx: &mut Context<Self>, window: &mut Window| {
+            cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx))
+        };
+        self.poll_draft = Some(PollDraft {
+            question: new(cx, window),
+            answers: vec![new(cx, window), new(cx, window)],
+            multiple: false,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn start_location(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let new = |cx: &mut Context<Self>, window: &mut Window| {
+            cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx))
+        };
+        self.location_draft = Some([new(cx, window), new(cx, window), new(cx, window)]);
+        cx.notify();
+    }
+
+    /// The poll and location dialogs.
+    pub(super) fn render_drafts(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        use gpui_kit_material::prelude::*;
+        if let Some(d) = &self.poll_draft {
+            let mut answers = div().flex().flex_col().gap(px(8.));
+            for (i, a) in d.answers.iter().enumerate() {
+                answers = answers.child(
+                    TextField::new(SharedString::from(format!("poll-a{i}")), a)
+                        .outlined()
+                        .label(format!("Option {}", i + 1))
+                        .w_full(),
+                );
+            }
+            let multiple = d.multiple;
+            return Some(
+                MaterialDialog::new("poll-dialog")
+                    .modal(true)
+                    .width(480.)
+                    .headline("Create a poll")
+                    .content(
+                        div()
+                            .px(px(24.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.))
+                            .child(TextField::new("poll-q", &d.question).outlined().label("Question").w_full())
+                            .child(answers)
+                            .child(
+                                MaterialButton::new("poll-add")
+                                    .variant(ButtonVariant::Text)
+                                    .icon(sym("add"))
+                                    .child("Add an option")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if let Some(d) = &mut this.poll_draft {
+                                            if d.answers.len() < 20 {
+                                                d.answers.push(
+                                                    cx.new(|cx| {
+                                                        gpui_kit::component::input::InputState::new(window, cx)
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                ListItem::new("poll-multi", "Allow several answers")
+                                    .trailing(ListTrailing::Switch(multiple))
+                                    .container(SURFACE_HI)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(d) = &mut this.poll_draft {
+                                            d.multiple = !d.multiple;
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .action(MaterialButton::new("poll-cancel").variant(ButtonVariant::Text).child("Cancel").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.poll_draft = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .action(
+                        MaterialButton::new("poll-send").variant(ButtonVariant::Filled).child("Send poll").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                let Some(d) = this.poll_draft.take() else { return };
+                                let question = d.question.read(cx).value().trim().to_owned();
+                                let answers: Vec<String> = d
+                                    .answers
+                                    .iter()
+                                    .map(|a| a.read(cx).value().trim().to_owned())
+                                    .filter(|a| !a.is_empty())
+                                    .collect();
+                                if question.is_empty() || answers.len() < 2 {
+                                    this.composer_notice =
+                                        Some("A poll needs a question and at least two options.".into());
+                                    this.poll_draft = Some(d);
+                                    cx.notify();
+                                    return;
+                                }
+                                let max = if d.multiple { answers.len() as u32 } else { 1 };
+                                if let Some(tl) = this.sources[this.send_target()].timeline.clone() {
+                                    let tx = this.notice_tx.clone();
+                                    this.rt.spawn(async move {
+                                        if let Err(e) = tl.send_poll(&question, &answers, max).await {
+                                            let _ = tx.unbounded_send(format!("Couldn't send the poll: {e}"));
+                                        }
+                                    });
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if let Some([lat, lon, desc]) = &self.location_draft {
+            return Some(
+                MaterialDialog::new("location-dialog")
+                    .modal(true)
+                    .width(440.)
+                    .headline("Share a location")
+                    .supporting_text("Paste coordinates (for example from a map app).")
+                    .content(
+                        div()
+                            .px(px(24.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(8.))
+                                    .child(
+                                        div().flex_1().child(
+                                            TextField::new("loc-lat", lat).outlined().label("Latitude").w_full(),
+                                        ),
+                                    )
+                                    .child(
+                                        div().flex_1().child(
+                                            TextField::new("loc-lon", lon).outlined().label("Longitude").w_full(),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                TextField::new("loc-desc", desc).outlined().label("Description (optional)").w_full(),
+                            ),
+                    )
+                    .action(MaterialButton::new("loc-cancel").variant(ButtonVariant::Text).child("Cancel").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.location_draft = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .action(MaterialButton::new("loc-send").variant(ButtonVariant::Filled).child("Share").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            let Some([lat, lon, desc]) = this.location_draft.take() else { return };
+                            // Accept "51.5, -0.12" pasted into the first field too.
+                            let lat_text = lat.read(cx).value().to_string();
+                            let (la, lo) = match lat_text.split_once(',') {
+                                Some((a, b)) => (a.trim().parse::<f64>().ok(), b.trim().parse::<f64>().ok()),
+                                None => (lat_text.trim().parse().ok(), lon.read(cx).value().trim().parse().ok()),
+                            };
+                            let (Some(la), Some(lo)) = (la, lo) else {
+                                this.composer_notice = Some("Enter a latitude and a longitude.".into());
+                                this.location_draft = Some([lat, lon, desc]);
+                                cx.notify();
+                                return;
+                            };
+                            let text = desc.read(cx).value().trim().to_owned();
+                            let text = if text.is_empty() { format!("Location: {la:.5}, {lo:.5}") } else { text };
+                            if let Some(tl) = this.sources[this.send_target()].timeline.clone() {
+                                let tx = this.notice_tx.clone();
+                                this.rt.spawn(async move {
+                                    if let Err(e) = tl.send_location(la, lo, &text).await {
+                                        let _ = tx.unbounded_send(format!("Couldn't share the location: {e}"));
+                                    }
+                                });
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .into_any_element(),
+            );
+        }
+        None
     }
 }

@@ -226,6 +226,21 @@ impl Account {
         identity.request_verification().await.map_err(Error::other)
     }
 
+    /// Ask another person to verify each other (emoji comparison, in your DM with them).
+    pub async fn request_user_verification(&self, user: &str) -> Result<VerificationRequest> {
+        let uid = UserId::parse(user).map_err(|e| Error::Invalid(e.to_string()))?;
+        let enc = self.client.encryption();
+        let identity = match enc.get_user_identity(&uid).await.map_err(Error::other)? {
+            Some(i) => i,
+            None => enc
+                .request_user_identity(&uid)
+                .await
+                .map_err(Error::other)?
+                .ok_or_else(|| Error::Other("they haven't set up encryption keys yet".into()))?,
+        };
+        identity.request_verification().await.map_err(Error::other)
+    }
+
     /// Resolve a `BackendEvent::VerificationRequested`.
     pub async fn verification_request(&self, user_id: &str, flow_id: &str) -> Option<VerificationRequest> {
         let uid = UserId::parse(user_id).ok()?;

@@ -35,6 +35,8 @@ pub enum InfoEvent {
     Close,
     /// Open (or start) a DM with this user on this account.
     Message(RoomKey, String),
+    /// Verify this person (emoji comparison).
+    Verify(RoomKey, String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -306,6 +308,14 @@ impl RoomInfoView {
                     .icon(sym("chat"))
                     .child("Message")
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(InfoEvent::Message(key.clone(), u.clone())))),
+            );
+            let (key, u) = (self.summary.key.clone(), user.clone());
+            actions = actions.child(
+                MaterialButton::new("person-verify")
+                    .variant(ButtonVariant::Tonal)
+                    .icon(sym("verified_user"))
+                    .child("Verify")
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(InfoEvent::Verify(key.clone(), u.clone())))),
             );
             let (u, ignored) = (user.clone(), m.is_ignored);
             actions = actions.child(

@@ -67,6 +67,24 @@ impl Account {
             .collect())
     }
 
+    /// What a room is before joining it (name, topic, members; from the room summary API).
+    pub async fn preview_room(&self, room: &str, via: &[&str]) -> Result<PublicRoom> {
+        use matrix_sdk::ruma::room::{JoinRuleSummary, RoomType};
+        let id = OwnedRoomOrAliasId::try_from(room).map_err(|e| Error::Invalid(e.to_string()))?;
+        let via = via.iter().filter_map(|s| s.parse().ok()).collect::<Vec<_>>();
+        let p = self.client.get_room_preview(&id, via).await?;
+        Ok(PublicRoom {
+            room_id: p.room_id.to_string(),
+            alias: p.canonical_alias.map(|a| a.to_string()),
+            name: p.name,
+            topic: p.topic,
+            avatar_url: p.avatar_url.map(|u| u.to_string()),
+            members: p.num_joined_members,
+            is_space: p.room_type == Some(RoomType::Space),
+            open: matches!(p.join_rule, Some(JoinRuleSummary::Public)),
+        })
+    }
+
     /// Ask to join a room whose join rule is `knock`.
     pub async fn knock(&self, room: &str, via: &[&str], reason: Option<&str>) -> Result<()> {
         let id = OwnedRoomOrAliasId::try_from(room).map_err(|e| Error::Invalid(e.to_string()))?;

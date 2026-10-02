@@ -302,6 +302,27 @@ impl SettingsView {
                                 this.update_meta(id, window, cx, move |m| m.color = 0xFF00_0000 | col);
                             }))
                     })))
+                    .child(typo(div().text_color(c(PRIMARY)), TypeRole::TitleSmall).child("Notifications from this account"))
+                    .child({
+                        use accord_store::NotificationOverride as N;
+                        let this = cx.entity().downgrade();
+                        ConnectedButtonGroup::new("acct-notify", "Notifications from this account")
+                            .options([("default", "All"), ("mentions", "Mentions only"), ("off", "Off")])
+                            .selected(match a.meta.notifications {
+                                N::Default => "default",
+                                N::MentionsOnly => "mentions",
+                                N::Off => "off",
+                            })
+                            .full_width()
+                            .on_change(move |v, window, cx| {
+                                let n = match v.as_ref() {
+                                    "mentions" => N::MentionsOnly,
+                                    "off" => N::Off,
+                                    _ => N::Default,
+                                };
+                                let _ = this.update(cx, |this, cx| this.update_meta(id, window, cx, move |m| m.notifications = n));
+                            })
+                    })
                     .child(
                         ListItem::new("acct-enabled", "Keep this account signed in and syncing")
                             .supporting("Paused accounts keep their data but don't sync or notify")

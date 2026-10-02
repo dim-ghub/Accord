@@ -74,6 +74,18 @@ fn main() -> anyhow::Result<()> {
     }
 
     gpui_platform::application().with_assets(gpui_kit_material::icons::Assets::new()).run(move |cx: &mut App| {
+        // Roboto, which the Material type scale uses (Apache 2.0, see assets/fonts/COPYRIGHT).
+        let fonts: Vec<std::borrow::Cow<'static, [u8]>> = vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Roboto-Regular.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Roboto-Medium.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Roboto-Bold.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Roboto-Italic.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Roboto-MediumItalic.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Roboto-BoldItalic.ttf")),
+        ];
+        if let Err(e) = cx.text_system().add_fonts(fonts) {
+            tracing::warn!("couldn't load the bundled fonts: {e}");
+        }
         gpui_kit::init(cx);
         gpui_kit_material::init(cx);
         // Material 3 Expressive, generated from the chosen accent; dark, light or the system's.

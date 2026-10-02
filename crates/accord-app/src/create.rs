@@ -43,6 +43,8 @@ enum Msg {
     Rooms(u64, Vec<accord_core::PublicRoom>),
     /// A knock was sent.
     Knocked,
+    /// What the address points at.
+    Preview(Option<accord_core::PublicRoom>),
 }
 
 pub struct CreateView {
@@ -68,6 +70,8 @@ pub struct CreateView {
     rooms_loading: bool,
     search_gen: u64,
     notice: Option<String>,
+    /// The room the Join address points at, once previewed.
+    preview: Option<accord_core::PublicRoom>,
     tx: mpsc::UnboundedSender<Msg>,
     /// False while the dialog plays its close motion.
     open: bool,
@@ -107,6 +111,14 @@ impl CreateView {
                                 this.rooms = rooms;
                                 this.rooms_loading = false;
                             }
+                        }
+                        Msg::Preview(p) => {
+                            this.working = false;
+                            if p.is_none() {
+                                this.error =
+                                    Some("No preview: the room may be private, or the address is wrong.".into());
+                            }
+                            this.preview = p;
                         }
                         Msg::Knocked => {
                             this.working = false;
@@ -175,6 +187,7 @@ impl CreateView {
             rooms: Vec::new(),
             rooms_loading: false,
             notice: None,
+            preview: None,
             search_gen: 0,
             tx,
             open: true,
@@ -322,6 +335,27 @@ impl CreateView {
                     let _ = tx.unbounded_send(Msg::Error(e.to_string()));
                 }
             }
+        });
+        cx.notify();
+    }
+
+    /// Look up what the Join address points at.
+    fn preview_address(&mut self, cx: &mut Context<Self>) {
+        let address = self.address.read(cx).value().trim().to_owned();
+        let Some(account) = self.account.and_then(|id| self.mgr.account(&id).ok()) else { return };
+        if address.is_empty() {
+            return;
+        }
+        let (target, via) = match accord_core::parse_matrix_link(&address) {
+            Some(l) if l.room().is_some() => (l.room().unwrap_or_default().to_owned(), l.via().to_vec()),
+            _ => (address, Vec::new()),
+        };
+        self.working = true;
+        self.error = None;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let via: Vec<&str> = via.iter().map(String::as_str).collect();
+            let _ = tx.unbounded_send(Msg::Preview(account.preview_room(&target, &via).await.ok()));
         });
         cx.notify();
     }
@@ -665,7 +699,39 @@ impl Render for CreateView {
                 }
             }
             Mode::Join => {
-                body = body.child(field("join-address", "Address or link", &self.address));
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().flex_1().child(field("join-address", "Address or link", &self.address)))
+                        .child(
+                            MaterialButton::new("join-preview")
+                                .variant(ButtonVariant::Tonal)
+                                .child("Preview")
+                                .on_click(cx.listener(|this, _, _, cx| this.preview_address(cx))),
+                        ),
+                );
+                if let Some(p) = &self.preview {
+                    let name = p.name.clone().or(p.alias.clone()).unwrap_or_else(|| p.room_id.clone());
+                    body = body.child(
+                        div()
+                            .p(px(16.))
+                            .rounded(px(20.))
+                            .bg(c(SURFACE_HI))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(typo(div(), TypeRole::TitleMedium).child(name))
+                            .child(typo(div().text_color(c(ON_VAR)), TypeRole::BodySmall).child(format!(
+                                "{}{} members · {}",
+                                if p.is_space { "Space · " } else { "" },
+                                p.members,
+                                if p.open { "anyone can join" } else { "invite or request needed" }
+                            )))
+                            .when_some(p.topic.clone(), |d, t| d.child(typo(div(), TypeRole::BodyMedium).child(t))),
+                    );
+                }
                 if let Some(p) = self.account_picker(cx) {
                     body = body.child(p);
                 }

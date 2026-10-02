@@ -118,6 +118,8 @@ pub enum ChatEvent {
     CloseThread,
     /// Show or hide the room info panel.
     ToggleInfo(RoomKey),
+    /// Open this same room as another of your accounts (it is in it too).
+    SwitchAccount(RoomKey),
 }
 
 impl gpui::EventEmitter<ChatEvent> for ChatView {}
@@ -166,6 +168,12 @@ pub struct ChatView {
     expanded_states: std::collections::HashSet<String>,
     /// The thread this view shows, if it is a thread panel.
     thread_root: Option<String>,
+    attach_open: bool,
+    header_menu_open: bool,
+    pinned_open: bool,
+    files_open: bool,
+    poll_draft: Option<compose::PollDraft>,
+    location_draft: Option<compose::LocationDraft>,
     /// "View source": the event's JSON.
     source_view: Option<String>,
     /// Message search: the field, the results, and whether a search is running.
@@ -418,6 +426,12 @@ impl ChatView {
             expanded_states: Default::default(),
             thread_root,
             source_view: None,
+            attach_open: false,
+            header_menu_open: false,
+            pinned_open: false,
+            files_open: false,
+            poll_draft: None,
+            location_draft: None,
             search: None,
             target: None,
             images: HashMap::new(),
@@ -1402,8 +1416,33 @@ impl ChatView {
             _ if d.delivered => "Delivered".to_owned(),
             _ => "Sent".to_owned(),
         });
+        // Element-style shield: a warning about who really sent an encrypted message.
+        let shield = {
+            use accord_core::matrix_sdk_ui::timeline::{
+                TimelineEventShieldState as S, TimelineEventShieldStateCode as K,
+            };
+            let (red, code) = match ev.get_shield(false) {
+                S::Red { code } => (true, Some(code)),
+                S::Grey { code } => (false, Some(code)),
+                _ => (false, None),
+            };
+            code.map(|code| {
+                let why = match code {
+                    K::AuthenticityNotGuaranteed => {
+                        "The authenticity of this message can't be guaranteed on this device"
+                    }
+                    K::UnknownDevice => "Sent from a device that isn't known",
+                    K::UnsignedDevice => "Sent from a device its owner hasn't verified",
+                    K::UnverifiedIdentity => "Sent by someone you haven't verified",
+                    K::VerificationViolation => "This person's verified identity changed",
+                    K::MismatchedSender => "The sender doesn't match who encrypted it",
+                    K::SentInClear => "Not encrypted",
+                };
+                (red, why)
+            })
+        };
         // Time under the last bubble of a group (or a delivery problem on any), on the sender's side.
-        let time_el = (!grouped_next || failed_delivery).then(|| {
+        let time_el = (!grouped_next || failed_delivery || shield.is_some_and(|(red, _)| red)).then(|| {
             div()
                 .px(px(4.))
                 .pt(px(2.))
@@ -1412,6 +1451,15 @@ impl ChatView {
                 .text_size(px(11.))
                 .text_color(c(ON_VAR))
                 .child(time.clone())
+                .when_some(shield, |d, (red, why)| {
+                    d.child(MaterialTooltip::plain(SharedString::from(format!("shield-{key}")), why).trigger(
+                        div().id(SharedString::from(format!("shield-icon-{key}"))).child(icon(
+                            if red { "gpp_maybe" } else { "shield" },
+                            13.,
+                            if red { DANGER } else { ON_VAR },
+                        )),
+                    ))
+                })
                 .when_some(delivery_text, |d, t| {
                     d.child(div().text_color(c(if failed_delivery { DANGER } else { ON_VAR })).child(t))
                 })
@@ -1735,6 +1783,33 @@ impl Render for ChatView {
             .when_some(s.topic.clone().filter(|_| !merged), |d, t| {
                 d.child(div().max_w(px(360.)).text_size(px(13.)).text_color(c(ON_VAR)).truncate().child(t))
             })
+            // The room is shared with another of your accounts: choose who you are here.
+            .when(!s.shared_with.is_empty() && self.thread_root.is_none(), |d| {
+                let next = s.shared_with[0];
+                let room = s.key.room.clone();
+                let label = self.mgr.account(&next).map(|a| a.meta().label).unwrap_or_else(|_| "other account".into());
+                d.child(
+                    MaterialTooltip::plain("as-tip", format!("Switch to {label} in this room")).trigger(
+                        div()
+                            .id("reply-as")
+                            .h(px(32.))
+                            .px(px(12.))
+                            .rounded_full()
+                            .bg(c(ColorRole::SECONDARY_CONTAINER))
+                            .text_color(c(ColorRole::ON_SECONDARY_CONTAINER))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(ChatEvent::SwitchAccount(RoomKey::new(next, room.clone())))
+                            }))
+                            .child(icon("swap_horiz", 16., ColorRole::ON_SECONDARY_CONTAINER))
+                            .child(format!("As {}", self.account_label)),
+                    ),
+                )
+            })
             .when(has_unread_marker, |d| {
                 d.child(
                     MaterialTooltip::plain("jump-unread-tip", "Jump to first unread").trigger(
@@ -1742,6 +1817,43 @@ impl Render for ChatView {
                             .on_click(cx.listener(|this, _, _, cx| this.jump_to_unread(cx))),
                     ),
                 )
+            })
+            .child({
+                // More: shared files and exporting the conversation.
+                let this = cx.entity().downgrade();
+                let (t1, t2, t3) = (this.clone(), this.clone(), this);
+                MenuPopup::new(
+                    "chat-more",
+                    IconButton::new("chat-more-btn", sym("more_vert"), "More"),
+                    MaterialMenu::new("chat-more-items")
+                        .width(220.)
+                        .item(MaterialMenuItem::new("Shared files").leading(icon("folder", 20., ON_VAR)).on_click(
+                            move |_, _, cx| {
+                                let _ = t1.update(cx, |this, cx| {
+                                    this.files_open = true;
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .item(MaterialMenuItem::new("Export chat (HTML)").leading(icon("html", 20., ON_VAR)).on_click(
+                            move |_, window, cx| {
+                                let _ = t2.update(cx, |this, cx| this.export_chat(true, window, cx));
+                            },
+                        ))
+                        .item(
+                            MaterialMenuItem::new("Export chat (JSON)")
+                                .leading(icon("data_object", 20., ON_VAR))
+                                .on_click(move |_, window, cx| {
+                                    let _ = t3.update(cx, |this, cx| this.export_chat(false, window, cx));
+                                }),
+                        ),
+                )
+                .anchor(gpui::Anchor::TopRight)
+                .open(self.header_menu_open)
+                .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                    this.header_menu_open = *open;
+                    cx.notify();
+                }))
             })
             .child(
                 MaterialTooltip::plain("search-tip", "Search messages").trigger(
@@ -1861,10 +1973,38 @@ impl Render for ChatView {
             .px(px(4.))
             .rounded(px(24.))
             .bg(c(SURFACE_HI))
-            .child(
-                IconButton::new("attach", sym("add_circle"), "Attach files")
-                    .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
-            )
+            .child({
+                // Attach: files, a poll or a location.
+                let this = cx.entity().downgrade();
+                let (t1, t2, t3) = (this.clone(), this.clone(), this);
+                MenuPopup::new(
+                    "attach-menu",
+                    IconButton::new("attach", sym("add_circle"), "Attach"),
+                    MaterialMenu::new("attach-items")
+                        .width(200.)
+                        .item(MaterialMenuItem::new("Files").leading(icon("attach_file", 20., ON_VAR)).on_click(
+                            move |_, _, cx| {
+                                let _ = t1.update(cx, |this, cx| this.pick_files(cx));
+                            },
+                        ))
+                        .item(MaterialMenuItem::new("Poll").leading(icon("ballot", 20., ON_VAR)).on_click(
+                            move |_, window, cx| {
+                                let _ = t2.update(cx, |this, cx| this.start_poll(window, cx));
+                            },
+                        ))
+                        .item(MaterialMenuItem::new("Location").leading(icon("location_on", 20., ON_VAR)).on_click(
+                            move |_, window, cx| {
+                                let _ = t3.update(cx, |this, cx| this.start_location(window, cx));
+                            },
+                        )),
+                )
+                .anchor(gpui::Anchor::BottomLeft)
+                .open(self.attach_open)
+                .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                    this.attach_open = *open;
+                    cx.notify();
+                }))
+            })
             .children(target_chip)
             .child(div().flex_1().py(px(8.)).child(Textarea::new(&self.input).appearance(false)))
             .child(IconButton::new("emoji", sym("mood"), "Emoji").on_click(cx.listener(|this, _, window, cx| {
@@ -2028,6 +2168,9 @@ impl Render for ChatView {
             .children(self.render_emoji_picker(cx))
             .children(confirm)
             .children(self.render_source(cx))
+            .children(self.render_drafts(cx))
+            .children(self.render_pinned_list(cx))
+            .children(self.render_files(cx))
             .children(self.render_search(cx))
             .children(self.render_lightbox(cx))
     }

@@ -333,7 +333,10 @@ impl ChatView {
                 .gap(px(10.))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.jump_to_event(&id, cx) {
+                    if count > 1 {
+                        this.pinned_open = true;
+                        cx.notify();
+                    } else if !this.jump_to_event(&id, cx) {
                         this.composer_notice = Some("That message is further back than what is loaded.".into());
                         cx.notify();
                     }
@@ -680,6 +683,230 @@ impl ChatView {
                     move |_, cx| {
                         let _ = this.update(cx, |this, cx| {
                             this.search = None;
+                            cx.notify();
+                        });
+                    }
+                })
+                .into_any_element(),
+        )
+    }
+}
+
+impl ChatView {
+    /// Save the loaded history as HTML or JSON (sender, time, text; media as file names).
+    pub(super) fn export_chat(&mut self, html: bool, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let mut items = Vec::new();
+        for r in &self.rows {
+            let Row::Event { item, .. } = r else { continue };
+            let Some(e) = item.as_event() else { continue };
+            let who = match e.sender_profile() {
+                accord_core::matrix_sdk_ui::timeline::TimelineDetails::Ready(p) => {
+                    p.display_name.clone().unwrap_or_else(|| e.sender().to_string())
+                }
+                _ => e.sender().to_string(),
+            };
+            let ts = u64::from(e.timestamp().0);
+            let when = chrono::DateTime::from_timestamp_millis(ts as i64)
+                .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_default();
+            let body = if e.content().is_redacted() {
+                "(deleted)".to_owned()
+            } else {
+                e.content().as_message().map(|m| m.body().to_owned()).unwrap_or_else(|| "(not a text message)".into())
+            };
+            items.push((who, e.sender().to_string(), ts, when, body));
+        }
+        let name: String = self.summary.name.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+        let out = if html {
+            let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            let rows: String = items
+                .iter()
+                .map(|(who, _, _, when, body)| {
+                    format!(
+                        "<div class=m><b>{}</b> <span>{}</span><p>{}</p></div>\n",
+                        esc(who),
+                        esc(when),
+                        esc(body).replace('\n', "<br>")
+                    )
+                })
+                .collect();
+            format!(
+                "<!doctype html><meta charset=utf-8><title>{t}</title><style>body{{font-family:sans-serif;max-width:760px;margin:2em auto}}.m{{margin:.8em 0}}span{{color:#888;font-size:.85em}}p{{margin:.2em 0}}</style><h1>{t}</h1>\n{rows}",
+                t = esc(&self.summary.name)
+            )
+        } else {
+            let v: Vec<serde_json::Value> = items
+                .iter()
+                .map(|(who, id, ts, _, body)| serde_json::json!({ "sender": id, "name": who, "ts": ts, "body": body }))
+                .collect();
+            serde_json::to_string_pretty(&serde_json::json!({ "room": self.summary.name, "messages": v }))
+                .unwrap_or_default()
+        };
+        let dir = directories::UserDirs::new()
+            .and_then(|d| d.document_dir().map(ToOwned::to_owned))
+            .unwrap_or_else(std::env::temp_dir);
+        let rx = cx.prompt_for_new_path(&dir, Some(&format!("{name}.{}", if html { "html" } else { "json" })));
+        let n = items.len();
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let ok = std::fs::write(&path, out).is_ok();
+                let _ = this.update(cx, |this, cx| {
+                    this.composer_notice = Some(if ok {
+                        format!("Exported {n} messages (the loaded history). Scroll up first to include older ones.")
+                    } else {
+                        "Couldn't write the file.".into()
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// The text of a loaded message, by event ID.
+    fn loaded_text(&self, event_id: &str) -> Option<(String, String)> {
+        self.rows.iter().find_map(|r| match r {
+            Row::Event { item, .. } => {
+                item.as_event().filter(|e| e.event_id().is_some_and(|i| i.as_str() == event_id)).map(|e| {
+                    let who = match e.sender_profile() {
+                        accord_core::matrix_sdk_ui::timeline::TimelineDetails::Ready(p) => {
+                            p.display_name.clone().unwrap_or_else(|| e.sender().to_string())
+                        }
+                        _ => e.sender().to_string(),
+                    };
+                    (who, e.content().as_message().map(|m| m.body().to_owned()).unwrap_or_else(|| "Message".into()))
+                })
+            }
+            _ => None,
+        })
+    }
+
+    /// All pinned messages, newest first; click one to jump to it.
+    pub(super) fn render_pinned_list(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.pinned_open {
+            return None;
+        }
+        use gpui_kit_material::prelude::*;
+        let n = self.pinned.len();
+        let mut list = div().id("pinned-list").max_h(px(420.)).overflow_y_scroll().flex().flex_col().gap(px(2.));
+        for (i, id) in self.pinned.iter().rev().enumerate() {
+            let (who, text) =
+                self.loaded_text(id).unwrap_or_else(|| ("Not loaded yet".into(), "Scroll up to load it".into()));
+            let id2 = id.clone();
+            list = list.child(
+                ListItem::new(SharedString::from(format!("pin-{i}")), text)
+                    .supporting(who)
+                    .leading(ListLeading::Icon(sym("push_pin")))
+                    .density(ListDensity::Compact)
+                    .segment(gpui_kit_material::tokens::shape::list_corners(i, n))
+                    .container(SURFACE_HI)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pinned_open = false;
+                        if !this.jump_to_event(&id2, cx) {
+                            this.composer_notice = Some("That message is further back than what is loaded.".into());
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        Some(
+            MaterialDialog::new("pinned-dialog")
+                .modal(true)
+                .width(520.)
+                .headline(format!("Pinned messages · {n}"))
+                .content(div().px(px(24.)).child(list))
+                .on_dismiss({
+                    let this = cx.entity().downgrade();
+                    move |_, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.pinned_open = false;
+                            cx.notify();
+                        });
+                    }
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// Images and files in the loaded history; click to open or save.
+    pub(super) fn render_files(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.files_open {
+            return None;
+        }
+        use accord_core::matrix_sdk::ruma::events::room::message::MessageType;
+        use gpui_kit_material::prelude::*;
+        let mut entries: Vec<(
+            String,
+            String,
+            accord_core::matrix_sdk::ruma::events::room::MediaSource,
+            RoomKey,
+            &'static str,
+        )> = Vec::new();
+        for r in self.rows.iter().rev() {
+            let Row::Event { src, item } = r else { continue };
+            let Some(e) = item.as_event() else { continue };
+            let Some(m) = e.content().as_message() else { continue };
+            let when = chrono::DateTime::from_timestamp_millis(u64::from(e.timestamp().0) as i64)
+                .map(|d| d.with_timezone(&chrono::Local).format("%e %b %Y").to_string())
+                .unwrap_or_default();
+            let room = self.sources[*src].key.clone();
+            match m.msgtype() {
+                MessageType::Image(i) => {
+                    entries.push((i.filename.clone().unwrap_or(i.body.clone()), when, i.source.clone(), room, "image"))
+                }
+                MessageType::Video(v) => {
+                    entries.push((v.filename.clone().unwrap_or(v.body.clone()), when, v.source.clone(), room, "movie"))
+                }
+                MessageType::Audio(a) => entries.push((
+                    a.filename.clone().unwrap_or(a.body.clone()),
+                    when,
+                    a.source.clone(),
+                    room,
+                    "music_note",
+                )),
+                MessageType::File(f) => entries.push((
+                    f.filename.clone().unwrap_or(f.body.clone()),
+                    when,
+                    f.source.clone(),
+                    room,
+                    "description",
+                )),
+                _ => {}
+            }
+        }
+        let n = entries.len();
+        let mut list = div().id("files-list").max_h(px(460.)).overflow_y_scroll().flex().flex_col().gap(px(2.));
+        for (i, (name, when, source, room, ic)) in entries.into_iter().enumerate() {
+            let label = name.clone();
+            list = list.child(
+                ListItem::new(SharedString::from(format!("file-row-{i}")), label)
+                    .supporting(when)
+                    .leading(ListLeading::Icon(sym(ic)))
+                    .trailing(ListTrailing::Icon(sym("download")))
+                    .density(ListDensity::Compact)
+                    .segment(gpui_kit_material::tokens::shape::list_corners(i, n))
+                    .container(SURFACE_HI)
+                    .on_click(
+                        cx.listener(move |this, _, _, _| this.save_file(name.clone(), source.clone(), room.clone())),
+                    ),
+            );
+        }
+        Some(
+            MaterialDialog::new("files-dialog")
+                .modal(true)
+                .width(520.)
+                .headline("Shared files")
+                .supporting_text(if n == 0 {
+                    "No files in the loaded history. Scroll up to load older messages."
+                } else {
+                    "From the loaded history. Click one to save and open it."
+                })
+                .content(div().px(px(24.)).child(list))
+                .on_dismiss({
+                    let this = cx.entity().downgrade();
+                    move |_, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.files_open = false;
                             cx.notify();
                         });
                     }

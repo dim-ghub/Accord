@@ -30,6 +30,7 @@ enum Step {
 
 enum Msg {
     Step(Step),
+    Sso(bool),
     Error(String),
     Done(AccountId),
 }
@@ -49,6 +50,8 @@ pub struct LoginView {
     tx: mpsc::UnboundedSender<Msg>,
     /// The next browser sign-in opens on "create account".
     register: bool,
+    /// The server also offers single sign-on (shown beside the password form).
+    sso_available: bool,
     /// False while the dialog plays its close motion.
     open: bool,
 }
@@ -80,6 +83,7 @@ impl LoginView {
                                 }
                             }
                             Msg::Done(id) => cx.emit(LoginEvent::SignedIn(id)),
+                            Msg::Sso(on) => this.sso_available = on,
                         }
                         cx.notify();
                     })
@@ -105,6 +109,7 @@ impl LoginView {
             pass: cx.new(|cx| InputState::new(window, cx).masked(true)),
             tx,
             register: false,
+            sso_available: false,
             open: true,
         };
         if let Some(id) = reauth {
@@ -128,6 +133,7 @@ impl LoginView {
                 Ok(p) => {
                     let m = p.methods.clone();
                     *pending.lock().await = Some(p);
+                    let _ = tx.unbounded_send(Msg::Sso(m.sso));
                     let step = if m.beeper_email_code {
                         Step::BeeperEmail
                     } else if m.oauth {
@@ -137,6 +143,11 @@ impl LoginView {
                         return;
                     } else if m.password {
                         Step::Password
+                    } else if m.sso {
+                        // Single sign-on only: straight to the browser.
+                        let _ = tx.unbounded_send(Msg::Step(Step::Browser("Opening your browser…".into())));
+                        Self::run_sso(mgr, pending, tx).await;
+                        return;
                     } else {
                         let _ = tx
                             .unbounded_send(Msg::Error("This server has no sign-in method Accord supports yet".into()));
@@ -173,6 +184,41 @@ impl LoginView {
                 let guard = pending.lock().await;
                 let p = guard.as_ref().ok_or_else(|| accord_core::Error::Other("login expired".into()))?;
                 p.oauth_finish(&query.0).await?;
+            }
+            Self::finish(mgr, pending).await
+        };
+        match run.await {
+            Ok(id) => {
+                let _ = tx.unbounded_send(Msg::Done(id));
+            }
+            Err(e) => {
+                let _ = tx.unbounded_send(Msg::Error(e.to_string()));
+            }
+        }
+    }
+
+    /// Legacy single sign-on (`m.login.sso`): the server's page in the browser, then back here.
+    async fn run_sso(
+        mgr: Arc<AccountManager>,
+        pending: Arc<Mutex<Option<PendingLogin>>>,
+        tx: mpsc::UnboundedSender<Msg>,
+    ) {
+        let run = async {
+            let (redirect, waiter) = accord_core::loopback_redirect().await?;
+            let url = {
+                let guard = pending.lock().await;
+                let p = guard.as_ref().ok_or_else(|| accord_core::Error::Other("login expired".into()))?;
+                p.sso_start(&redirect, None).await?
+            };
+            let _ = open::that_detached(&url);
+            let _ = tx.unbounded_send(Msg::Step(Step::Browser(url.clone())));
+            let query = waiter
+                .await
+                .ok_or_else(|| accord_core::Error::Other("the browser sign-in was not completed".into()))?;
+            {
+                let guard = pending.lock().await;
+                let p = guard.as_ref().ok_or_else(|| accord_core::Error::Other("login expired".into()))?;
+                p.sso_finish(&query.0).await?;
             }
             Self::finish(mgr, pending).await
         };
@@ -386,6 +432,20 @@ impl Render for LoginView {
             }
             Step::Password => {
                 body = body.child(field("user", "Username", &self.user)).child(field("pass", "Password", &self.pass));
+                if self.sso_available {
+                    actions.push(
+                        MaterialButton::new("use-sso")
+                            .variant(ButtonVariant::Text)
+                            .child("Single sign-on")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let (mgr, pending, tx) = (this.mgr.clone(), this.pending.clone(), this.tx.clone());
+                                this.step = Step::Browser("Opening your browser…".into());
+                                this.rt.spawn(Self::run_sso(mgr, pending, tx));
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    );
+                }
                 actions.push(
                     primary_button("sign-in", "Sign in")
                         .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx)))

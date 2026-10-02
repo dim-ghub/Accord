@@ -686,6 +686,10 @@ impl AppView {
                 self.thread = Some((view, sub));
                 cx.notify();
             }
+            ChatEvent::SwitchAccount(key) => {
+                self.room = None;
+                self.open_room(key.clone(), window, cx);
+            }
             ChatEvent::CloseThread => {
                 self.thread = None;
                 cx.notify();
@@ -699,6 +703,10 @@ impl AppView {
                     let sub = cx.subscribe(&view, |this, _, ev: &InfoEvent, cx| match ev {
                         InfoEvent::Close => {
                             this.info = None;
+                            cx.notify();
+                        }
+                        InfoEvent::Verify(key, user) => {
+                            this.start_verification(key.account, Some((user.clone(), String::new())));
                             cx.notify();
                         }
                         InfoEvent::Message(key, user) => {
@@ -902,11 +910,17 @@ impl AppView {
     /// device's request.
     fn start_verification(&mut self, account: AccountId, incoming: Option<(String, String)>) {
         let (mgr, tx) = (self.mgr.clone(), self.verify_tx.clone());
-        let label = mgr.account(&account).map(|a| a.meta().label).unwrap_or_default();
+        // Verifying another person shows their ID; this device, the account's name.
+        let label = match &incoming {
+            Some((user, flow)) if flow.is_empty() => user.clone(),
+            _ => mgr.account(&account).map(|a| a.meta().label).unwrap_or_default(),
+        };
         self.rt.spawn(async move {
             let Ok(a) = mgr.account(&account) else { return };
             let _ = tx.unbounded_send(VerifyMsg::Stage(label.clone(), VerifyStage::Waiting));
             let request = match incoming {
+                // Verifying another person.
+                Some((user, flow)) if flow.is_empty() => a.request_user_verification(&user).await,
                 Some((user, flow)) => a
                     .verification_request(&user, &flow)
                     .await
@@ -2009,6 +2023,17 @@ impl AppView {
     fn render_verify(&self, v: &VerifyPrompt, cx: &mut Context<Self>) -> impl IntoElement {
         let mut dialog = MaterialDialog::new("verify-dialog").modal(self.verify_open).icon(sym("verified_user"));
         dialog = match &v.stage {
+            VerifyStage::Waiting if v.label.starts_with('@') => dialog
+                .width(560.)
+                .headline(format!("Verify {}", v.label))
+                .supporting_text("They need to accept the request in their app. Then you'll both compare emojis.")
+                .content(
+                    div()
+                        .flex()
+                        .justify_center()
+                        .py(px(8.))
+                        .child(LoadingIndicator::new("verify-wait-user", "Waiting")),
+                ),
             VerifyStage::Waiting => dialog
                 .width(560.)
                 .headline(format!("Verify this device · {}", v.label))
@@ -2130,6 +2155,8 @@ enum RoomAction {
     Accept,
     Decline,
     Archive(bool),
+    /// Leave, then remove the room from the room list for good.
+    LeaveAndForget,
 }
 
 fn run_room_action(mgr: &Arc<AccountManager>, rt: &Handle, key: RoomKey, action: RoomAction) {
@@ -2147,6 +2174,10 @@ fn run_room_action(mgr: &Arc<AccountManager>, rt: &Handle, key: RoomKey, action:
             RoomAction::Accept => a.accept_invite(room).await,
             RoomAction::Decline => a.decline_invite(room).await,
             RoomAction::Archive(on) => a.set_archived(room, on).await,
+            RoomAction::LeaveAndForget => match a.leave(room).await {
+                Ok(()) => a.forget(room).await,
+                Err(e) => Err(e),
+            },
         };
         if let Err(e) = result {
             tracing::warn!("room action failed: {e}");
@@ -2284,6 +2315,21 @@ impl Render for AppView {
                                 }),
                             ),
                         )
+                        .action({
+                            let r2 = r.clone();
+                            MaterialButton::new("leave-forget")
+                                .variant(ButtonVariant::Text)
+                                .child("Leave and forget")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    run_room_action(&this.mgr, &this.rt, r2.key.clone(), RoomAction::LeaveAndForget);
+                                    if this.room.as_ref() == Some(&r2.key) {
+                                        this.room = None;
+                                        this.chat = None;
+                                    }
+                                    this.confirm_leave = None;
+                                    cx.notify();
+                                }))
+                        })
                         .action(
                             MaterialButton::new("leave-confirm")
                                 .variant(ButtonVariant::Filled)
