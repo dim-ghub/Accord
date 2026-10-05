@@ -100,6 +100,9 @@ pub struct AppView {
     settings: Option<(Entity<SettingsView>, Subscription)>,
     /// Beeper bridge states by protocol.
     bridge_states: std::collections::HashMap<String, accord_core::BridgeStatus>,
+    /// The tray icon, when the desktop has a tray.
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    tray: Option<ksni::Handle<crate::tray::AccordTray>>,
     space_children: std::collections::HashMap<RoomKey, Vec<SpaceEntry>>,
     /// Bumped on every rail selection, so the panel's content plays its entrance.
     nav_gen: u64,
@@ -231,6 +234,30 @@ impl AppView {
         })
         .detach();
 
+        // Tray icon: unread count, show, do not disturb, quit.
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        let tray = {
+            let (ttx, mut trx) = mpsc::unbounded::<crate::tray::TrayCmd>();
+            let handle = crate::tray::spawn(&rt, ttx, mgr.notifications().do_not_disturb());
+            cx.spawn_in(window, async move |this, cx| {
+                while let Some(cmd) = trx.next().await {
+                    let alive = this.update_in(cx, |t, window, cx| match cmd {
+                        crate::tray::TrayCmd::Show => window.activate_window(),
+                        crate::tray::TrayCmd::ToggleDnd => {
+                            let n = t.mgr.notifications();
+                            n.set_do_not_disturb(!n.do_not_disturb());
+                            cx.notify();
+                        }
+                        crate::tray::TrayCmd::Quit => cx.quit(),
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            handle
+        };
         let avatars = cx.new(|_| AvatarStore::new(mgr.clone(), rt.clone()));
         cx.observe(&avatars, |_, _, cx| cx.notify()).detach();
         let mut this = Self {
@@ -262,6 +289,8 @@ impl AppView {
             info: None,
             settings: None,
             bridge_states: Default::default(),
+            #[cfg(all(target_os = "linux", not(target_os = "android")))]
+            tray,
             space_children: Default::default(),
             nav_gen: 0,
             login: None,
@@ -306,6 +335,13 @@ impl AppView {
         };
         self.rooms = inbox.snapshot(&filter);
         self.totals = inbox.totals();
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        if let Some(h) = self.tray.clone() {
+            let n = self.totals.rooms;
+            self.rt.spawn(async move {
+                h.update(|t| t.unread = n).await;
+            });
+        }
         if let (Some(chat), Some(key)) = (&self.chat, &self.room) {
             if let Some(s) = inbox.get(key) {
                 chat.update(cx, |c, cx| {

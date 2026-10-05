@@ -1,0 +1,38 @@
+# Flatpak manifest (untested). Build with:
+#   python3 flatpak-cargo-generator.py ../../Cargo.lock -o cargo-sources.json
+#   flatpak-builder --user --install build dev.accord.Accord.yml
+app-id: dev.accord.Accord
+runtime: org.freedesktop.Platform
+runtime-version: "24.08"
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: accord
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Keyring (Secret Service), notifications and the tray.
+  - --talk-name=org.freedesktop.secrets
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.kde.StatusNotifierWatcher
+  - --filesystem=xdg-download
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/accord/cargo
+modules:
+  - name: accord
+    buildsystem: simple
+    build-commands:
+      - cargo --offline build --release -p accord-app
+      - install -Dm755 target/release/accord /app/bin/accord
+      - install -Dm644 packaging/linux/dev.accord.Accord.desktop /app/share/applications/dev.accord.Accord.desktop
+      - install -Dm644 packaging/linux/dev.accord.Accord.metainfo.xml /app/share/metainfo/dev.accord.Accord.metainfo.xml
+      - install -Dm644 packaging/linux/dev.accord.Accord.svg /app/share/icons/hicolor/scalable/apps/dev.accord.Accord.svg
+    sources:
+      - type: dir
+        path: ../..
+      - cargo-sources.json

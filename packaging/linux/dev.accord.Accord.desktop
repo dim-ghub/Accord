@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Accord
+GenericName=Matrix client
+Comment=Matrix and Beeper chats, several accounts at once
+Exec=accord
+Icon=dev.accord.Accord
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+Keywords=matrix;beeper;chat;messaging;whatsapp;telegram;signal;
+StartupWMClass=dev.accord.Accord

@@ -17,6 +17,8 @@ mod prefs;
 mod richtext;
 mod settings;
 mod theme;
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+mod tray;
 
 use std::sync::Arc;
 
@@ -58,6 +60,7 @@ fn main() -> anyhow::Result<()> {
 
     let prefs = prefs::Prefs::load(&paths.data);
     accord_notify::set_sounds(prefs.notification_sounds);
+    let start_minimised = prefs.start_minimised || std::env::args().any(|a| a == "--minimised");
     let backend = Backend::start(BackendConfig::new(paths, secrets))?;
     let mgr = backend.manager().clone();
     let rt = backend.handle();
@@ -103,7 +106,12 @@ fn main() -> anyhow::Result<()> {
                 ..Default::default()
             },
             cx,
-            |window, cx| cx.new(|cx| app::AppView::new(mgr.clone(), rt.clone(), demo, window, cx)),
+            |window, cx| {
+                if start_minimised {
+                    window.minimize_window();
+                }
+                cx.new(|cx| app::AppView::new(mgr.clone(), rt.clone(), demo, window, cx))
+            },
         )
         .expect("open window");
         cx.activate(true);

@@ -1075,6 +1075,21 @@ impl SettingsView {
             .flex_col()
             .gap(px(12.))
             .child(typo(div(), TypeRole::HeadlineSmall).child(format!("Accord {}", env!("CARGO_PKG_VERSION"))))
+            .child({
+                let on = Prefs::get(cx).autostart;
+                ListItem::new("about-autostart", "Start Accord when you log in")
+                    .trailing(ListTrailing::Switch(on))
+                    .container(SURFACE_HI)
+                    .on_click(|_, window, cx| Prefs::update(window, cx, |p| p.autostart = !p.autostart))
+            })
+            .child({
+                let on = Prefs::get(cx).start_minimised;
+                ListItem::new("about-minimised", "Start minimised")
+                    .supporting("Open in the background; the tray icon brings it back")
+                    .trailing(ListTrailing::Switch(on))
+                    .container(SURFACE_HI)
+                    .on_click(|_, window, cx| Prefs::update(window, cx, |p| p.start_minimised = !p.start_minimised))
+            })
             .child(
                 typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium)
                     .child("A Material 3 Matrix client for several accounts at once, with Beeper bridges built in."),
