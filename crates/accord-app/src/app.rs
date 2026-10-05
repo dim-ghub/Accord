@@ -2309,18 +2309,37 @@ impl Render for AppView {
             .when_some(self.login.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(v))
             .when_some(self.create.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(v))
             .when_some(self.verify.as_ref(), |d, v| d.child(self.render_verify(v, cx)))
-            // Settings covers everything right of the rail.
+            // Settings: a window-sized dialog over a scrim; click outside (or ×) to close.
             .when_some(self.settings.as_ref().map(|(v, _)| v.clone()), |d, v| {
                 d.child(
                     div()
+                        .id("settings-scrim")
                         .absolute()
-                        .top(px(8.))
-                        .bottom(px(8.))
-                        .left(px(76.))
-                        .right(px(8.))
-                        .rounded(px(28.))
-                        .overflow_hidden()
-                        .child(enter_overlay(div().size_full().child(v), "settings-page", 16.)),
+                        .inset_0()
+                        .bg(gpui::rgba(0x00000066))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings = None;
+                            this.refresh(cx);
+                        }))
+                        .child(enter_overlay(
+                            div()
+                                .id("settings-dialog")
+                                .w(px(920.))
+                                .h(px(640.))
+                                .max_w(gpui::relative(0.92))
+                                .max_h(gpui::relative(0.9))
+                                .rounded(px(28.))
+                                .overflow_hidden()
+                                .shadow(gpui_kit_material::tokens::elevation::level3())
+                                // Clicks inside the dialog stay inside it.
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(v),
+                            "settings-dialog",
+                            16.,
+                        )),
                 )
             })
             .children(self.closing.iter().cloned())

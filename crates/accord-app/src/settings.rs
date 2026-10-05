@@ -1155,7 +1155,7 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut nav = div().w(px(260.)).flex_none().p(px(12.)).flex().flex_col().gap(px(4.));
+        let mut nav = div().w(px(232.)).flex_none().p(px(12.)).flex().flex_col().gap(px(4.));
         for (s, ic, name) in SECTIONS {
             let selected = s == self.section;
             nav = nav.child(
@@ -1234,6 +1234,7 @@ impl Render for SettingsView {
         div()
             .size_full()
             .flex()
+            .rounded(px(28.))
             .bg(c(SURFACE))
             .child(nav)
             .child(
