@@ -9,5 +9,5 @@ rm -rf AppDir
 linuxdeploy --appdir AppDir \
   --executable target/release/accord \
   --desktop-file packaging/linux/dev.accord.Accord.desktop \
-  --icon-file packaging/linux/dev.accord.Accord.svg \
+  --icon-file crates/accord-app/assets/logo/accord-icon.svg \
   --output appimage

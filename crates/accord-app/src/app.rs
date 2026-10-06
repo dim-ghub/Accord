@@ -2149,7 +2149,7 @@ impl AppView {
             .items_center()
             .justify_center()
             .gap(px(16.))
-            .child(icon("forum", 64., OUTLINE))
+            .child(gpui::img(logo_image()).size(px(96.)))
             .child(typo(div(), TypeRole::HeadlineSmall).child(if no_accounts {
                 "Welcome to Accord"
             } else {
@@ -2219,6 +2219,18 @@ fn run_room_action(mgr: &Arc<AccountManager>, rt: &Handle, key: RoomKey, action:
             tracing::warn!("room action failed: {e}");
         }
     });
+}
+
+/// Accord's app icon (assets/logo), decoded once.
+fn logo_image() -> Arc<gpui::Image> {
+    static LOGO: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
+    LOGO.get_or_init(|| {
+        Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            include_bytes!("../assets/logo/png/accord-icon-256.png").to_vec(),
+        ))
+    })
+    .clone()
 }
 
 /// The conversation pane: a floating, rounded card. It paints its own background; GPUI clips

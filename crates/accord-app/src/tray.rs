@@ -18,25 +18,33 @@ pub struct AccordTray {
     tx: UnboundedSender<TrayCmd>,
 }
 
-/// A 32×32 ARGB icon: Accord's violet disc, with a red dot while there is something unread.
+/// A 32×32 ARGB icon drawn from the Accord logo (assets/logo/accord-icon.svg): two white rings
+/// with a deep-violet overlap on a violet disc, plus a red dot while something is unread.
 fn pixmap(unread: bool) -> ksni::Icon {
     const N: i32 = 32;
+    // The logo's 100-unit mark sits in the 512 px icon at scale 3.4 around the centre.
+    let unit = N as f32 / 512. * 3.4;
     let mut data = Vec::with_capacity((N * N * 4) as usize);
     for y in 0..N {
         for x in 0..N {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let in_disc = (fx - 16.).powi(2) + (fy - 16.).powi(2) <= 14f32.powi(2);
-            let in_bubble =
-                (fx - 16.).abs() < 7. && (fy - 15.).abs() < 5. || (fx - 12.).abs() < 2. && fy > 19. && fy < 23.;
-            let in_dot = unread && (fx - 25.).powi(2) + (fy - 7.).powi(2) <= 6f32.powi(2);
+            let (u, v) = ((fx - 16.) / unit + 50., (fy - 16.) / unit + 50.);
+            let d1 = ((u - 38.).powi(2) + (v - 50.).powi(2)).sqrt();
+            let d2 = ((u - 62.).powi(2) + (v - 50.).powi(2)).sqrt();
+            let in_disc = (fx - 16.).powi(2) + (fy - 16.).powi(2) <= 16f32.powi(2);
+            let ring = (d1 - 28.).abs() <= 3.5 || (d2 - 28.).abs() <= 3.5;
+            let lens = d1 < 28. && d2 < 28.;
+            let in_dot = unread && (fx - 26.).powi(2) + (fy - 6.).powi(2) <= 5.5f32.powi(2);
             let (a, r, g, b) = if in_dot {
                 (255, 0xE5, 0x39, 0x35)
-            } else if in_disc && in_bubble {
-                (255, 0xFF, 0xFF, 0xFF)
-            } else if in_disc {
-                (255, 0x7B, 0x61, 0xFF)
-            } else {
+            } else if !in_disc {
                 (0, 0, 0, 0)
+            } else if ring {
+                (255, 0xFF, 0xFF, 0xFF)
+            } else if lens {
+                (255, 0x22, 0x00, 0x5D)
+            } else {
+                (255, 0x7B, 0x61, 0xFF)
             };
             data.extend_from_slice(&[a, r, g, b]);
         }
