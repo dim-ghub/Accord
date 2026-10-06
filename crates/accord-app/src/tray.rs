@@ -18,35 +18,42 @@ pub struct AccordTray {
     tx: UnboundedSender<TrayCmd>,
 }
 
-/// A 32×32 ARGB icon drawn from the Accord logo (assets/logo/accord-icon.svg): two white rings
-/// with a deep-violet overlap on a violet disc, plus a red dot while something is unread.
+/// A 32×32 ARGB icon drawn from the Accord logo (assets/logo/accord-icon.svg): a circle and a
+/// nine-scallop cookie woven together, white on a violet disc, plus a red dot while something is
+/// unread.
 fn pixmap(unread: bool) -> ksni::Icon {
     const N: i32 = 32;
-    // The logo's 100-unit mark sits in the 512 px icon at scale 3.4 around the centre.
-    let unit = N as f32 / 512. * 3.4;
+    // The logo's 100-unit mark sits in the 512 px icon at scale 3.7 around (51, 50).
+    let unit = N as f32 / 512. * 3.7;
+    // Distance from a point to each ring's centre line, in logo units.
+    let ring_a = |u: f32, v: f32| (((u - 37.).powi(2) + (v - 50.).powi(2)).sqrt() - 23.).abs();
+    let ring_b = |u: f32, v: f32| {
+        let (dx, dy) = (u - 63., v - 50.);
+        let t = dy.atan2(dx) + std::f32::consts::FRAC_PI_2;
+        let r = 25. * (1. - 0.1 + 0.1 * (0.5 + 0.5 * (9. * t).cos()));
+        ((dx * dx + dy * dy).sqrt() - r).abs()
+    };
     let mut data = Vec::with_capacity((N * N * 4) as usize);
     for y in 0..N {
         for x in 0..N {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let (u, v) = ((fx - 16.) / unit + 50., (fy - 16.) / unit + 50.);
-            let d1 = ((u - 38.).powi(2) + (v - 50.).powi(2)).sqrt();
-            let d2 = ((u - 62.).powi(2) + (v - 50.).powi(2)).sqrt();
+            let (u, v) = ((fx - 16.) / unit + 51., (fy - 16.) / unit + 50.);
             let in_disc = (fx - 16.).powi(2) + (fy - 16.).powi(2) <= 16f32.powi(2);
-            let ring = (d1 - 28.).abs() <= 3.5 || (d2 - 28.).abs() <= 3.5;
-            let lens = d1 < 28. && d2 < 28.;
+            // Each ring is 10 units wide; where they cross, the one underneath stops 4 units short.
+            let (da, db) = (ring_a(u, v), ring_b(u, v));
+            let a = da <= 5. && !(v < 50. && db <= 9.);
+            let b = db <= 5. && !(v >= 50. && da <= 9.);
             let in_dot = unread && (fx - 26.).powi(2) + (fy - 6.).powi(2) <= 5.5f32.powi(2);
-            let (a, r, g, b) = if in_dot {
+            let (alpha, r, g, bl) = if in_dot {
                 (255, 0xE5, 0x39, 0x35)
             } else if !in_disc {
                 (0, 0, 0, 0)
-            } else if ring {
+            } else if a || b {
                 (255, 0xFF, 0xFF, 0xFF)
-            } else if lens {
-                (255, 0x22, 0x00, 0x5D)
             } else {
                 (255, 0x7B, 0x61, 0xFF)
             };
-            data.extend_from_slice(&[a, r, g, b]);
+            data.extend_from_slice(&[alpha, r, g, bl]);
         }
     }
     ksni::Icon { width: N, height: N, data }
