@@ -1,7 +1,7 @@
 //! Per-account end-to-end encryption: recovery (secret storage + key backup), cross-signing
 //! status and interactive verification.
 
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use matrix_sdk::{
     encryption::{
         recovery::RecoveryState,
@@ -113,6 +113,107 @@ impl Account {
                 _ => {}
             }
             state = match changes.next().await {
+                Some(s) => s,
+                None => return Ok(VerificationOutcome::Cancelled { reason: "verification stream ended".into() }),
+            };
+        }
+    }
+
+    /// Like [`Self::run_verification`], also offering QR codes: `show_qr` gets a code for the
+    /// other device to scan; `want_sas` resolves when the person picks emoji comparison instead
+    /// (for requests we started); `confirm_scanned` asks whether the other device says the scan
+    /// worked.
+    pub async fn run_verification_with_qr<F, Fut, Q, W, C, CF>(
+        &self,
+        request: VerificationRequest,
+        mut confirm: F,
+        mut show_qr: Q,
+        want_sas: W,
+        mut confirm_scanned: C,
+    ) -> Result<VerificationOutcome>
+    where
+        F: FnMut(Vec<SasEmoji>) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+        Q: FnMut(Vec<u8>),
+        W: std::future::Future<Output = ()>,
+        C: FnMut() -> CF,
+        CF: std::future::Future<Output = bool>,
+    {
+        use matrix_sdk::encryption::verification::QrVerificationState;
+        if !request.we_started() && !request.is_ready() && !request.is_done() && !request.is_cancelled() {
+            request.accept().await.map_err(Error::other)?;
+        }
+        let mut changes = request.changes();
+        let mut state = request.state();
+        let mut qr_shown = false;
+        let want_sas = want_sas.fuse();
+        futures_util::pin_mut!(want_sas);
+        loop {
+            match state {
+                VerificationRequestState::Ready { .. } if !qr_shown => {
+                    qr_shown = true;
+                    if let Ok(Some(qr)) = request.generate_qr_code().await {
+                        if let Ok(bytes) = qr.to_bytes() {
+                            show_qr(bytes);
+                        }
+                    }
+                }
+                VerificationRequestState::Transitioned { verification: Verification::SasV1(sas) } => {
+                    return self.run_sas(sas, &mut confirm).await;
+                }
+                VerificationRequestState::Transitioned { verification: Verification::QrV1(qr) } => {
+                    // The other device scanned our code (or we would have shown theirs).
+                    let mut qr_changes = qr.changes();
+                    let mut qs = qr.state();
+                    loop {
+                        match qs {
+                            QrVerificationState::Scanned => {
+                                if confirm_scanned().await {
+                                    qr.confirm().await.map_err(Error::other)?;
+                                } else {
+                                    qr.cancel().await.map_err(Error::other)?;
+                                    return Ok(VerificationOutcome::Mismatch);
+                                }
+                            }
+                            QrVerificationState::Done { .. } => return Ok(VerificationOutcome::Verified),
+                            QrVerificationState::Cancelled(info) => {
+                                return Ok(VerificationOutcome::Cancelled { reason: info.reason().to_owned() });
+                            }
+                            _ => {}
+                        }
+                        qs = match qr_changes.next().await {
+                            Some(s) => s,
+                            None => {
+                                return Ok(VerificationOutcome::Cancelled {
+                                    reason: "verification stream ended".into(),
+                                })
+                            }
+                        };
+                    }
+                }
+                VerificationRequestState::Transitioned { .. } => {
+                    request.cancel().await.map_err(Error::other)?;
+                    return Ok(VerificationOutcome::Cancelled { reason: "unsupported verification method".into() });
+                }
+                VerificationRequestState::Done => return Ok(VerificationOutcome::Verified),
+                VerificationRequestState::Cancelled(info) => {
+                    return Ok(VerificationOutcome::Cancelled { reason: info.reason().to_owned() });
+                }
+                _ => {}
+            }
+            // Wait for the next state, or for the person to choose emoji instead of the QR code.
+            let next = futures_util::select_biased! {
+                s = changes.next().fuse() => s,
+                _ = want_sas => {
+                    if request.we_started() || request.is_ready() {
+                        if let Some(sas) = request.start_sas().await.map_err(Error::other)? {
+                            return self.run_sas(sas, &mut confirm).await;
+                        }
+                    }
+                    continue;
+                }
+            };
+            state = match next {
                 Some(s) => s,
                 None => return Ok(VerificationOutcome::Cancelled { reason: "verification stream ended".into() }),
             };

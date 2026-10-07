@@ -114,6 +114,7 @@ dependencies = [
  "gpui-pre-platform",
  "ksni",
  "open",
+ "qrcode",
  "serde",
  "serde_json",
  "tokio",

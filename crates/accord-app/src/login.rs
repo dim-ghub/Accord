@@ -26,6 +26,10 @@ enum Step {
     BeeperCode,
     Password,
     Browser(String),
+    /// QR sign-in: the code to show, then the check code to type, then approval elsewhere.
+    QrShow(Vec<u8>),
+    QrCheck,
+    QrConfirm(String),
 }
 
 enum Msg {
@@ -52,6 +56,11 @@ pub struct LoginView {
     register: bool,
     /// The server also offers single sign-on (shown beside the password form).
     sso_available: bool,
+    /// The next sign-in uses a QR code.
+    qr: bool,
+    /// Where the typed check code goes during QR sign-in.
+    qr_check_tx: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<u8>>>>,
+    check: Entity<InputState>,
     /// False while the dialog plays its close motion.
     open: bool,
 }
@@ -110,6 +119,9 @@ impl LoginView {
             tx,
             register: false,
             sso_available: false,
+            qr: false,
+            qr_check_tx: Default::default(),
+            check: cx.new(|cx| InputState::new(window, cx)),
             open: true,
         };
         if let Some(id) = reauth {
@@ -122,6 +134,8 @@ impl LoginView {
     fn begin(&mut self, server: Option<String>, reauth: Option<AccountId>) {
         self.step = Step::Working("Contacting the server…".into());
         let register = std::mem::take(&mut self.register);
+        let qr = std::mem::take(&mut self.qr);
+        let qr_check_tx = self.qr_check_tx.clone();
         let (mgr, pending, tx) = (self.mgr.clone(), self.pending.clone(), self.tx.clone());
         self.rt.spawn(async move {
             let res = match (reauth, server) {
@@ -136,6 +150,9 @@ impl LoginView {
                     let _ = tx.unbounded_send(Msg::Sso(m.sso));
                     let step = if m.beeper_email_code {
                         Step::BeeperEmail
+                    } else if m.oauth && qr {
+                        Self::run_qr(mgr, pending, tx, qr_check_tx).await;
+                        return;
                     } else if m.oauth {
                         // Start the browser flow immediately.
                         let _ = tx.unbounded_send(Msg::Step(Step::Browser("Opening your browser…".into())));
@@ -195,6 +212,48 @@ impl LoginView {
                 let _ = tx.unbounded_send(Msg::Error(e.to_string()));
             }
         }
+    }
+
+    /// Sign in by showing a QR code to an already signed-in device.
+    async fn run_qr(
+        mgr: Arc<AccountManager>,
+        pending: Arc<Mutex<Option<PendingLogin>>>,
+        tx: mpsc::UnboundedSender<Msg>,
+        check_tx: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<u8>>>>,
+    ) {
+        let (steps_tx, mut steps_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (code_tx, code_rx) = tokio::sync::mpsc::unbounded_channel();
+        *check_tx.lock().unwrap() = Some(code_tx);
+        let forward = {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                while let Some(step) = steps_rx.recv().await {
+                    let s = match step {
+                        accord_core::QrLoginStep::ShowQr(bytes) => Step::QrShow(bytes),
+                        accord_core::QrLoginStep::EnterCheckCode => Step::QrCheck,
+                        accord_core::QrLoginStep::ConfirmOnOtherDevice(code) => Step::QrConfirm(code),
+                        accord_core::QrLoginStep::Finishing => {
+                            Step::Working("Bringing over your encryption keys…".into())
+                        }
+                    };
+                    let _ = tx.unbounded_send(Msg::Step(s));
+                }
+            })
+        };
+        let run = async {
+            {
+                let guard = pending.lock().await;
+                let p = guard.as_ref().ok_or_else(|| accord_core::Error::Other("login expired".into()))?;
+                p.qr_login(steps_tx, code_rx).await?;
+            }
+            Self::finish(mgr, pending).await
+        };
+        let res = run.await;
+        forward.abort();
+        let _ = tx.unbounded_send(match res {
+            Ok(id) => Msg::Done(id),
+            Err(e) => Msg::Error(e.to_string()),
+        });
     }
 
     /// Legacy single sign-on (`m.login.sso`): the server's page in the browser, then back here.
@@ -334,6 +393,26 @@ fn field(id: &'static str, label: &str, input: &Entity<InputState>) -> impl Into
     div().px(px(24.)).child(TextField::new(id, input).outlined().label(SharedString::from(label.to_owned())).w_full())
 }
 
+/// A QR code drawn from its modules (dark squares on a white card, with the quiet zone).
+pub(crate) fn qr_image(bytes: &[u8]) -> AnyElement {
+    let Ok(code) = qrcode::QrCode::new(bytes) else {
+        return div().child("Couldn't make the QR code").into_any_element();
+    };
+    let width = code.width();
+    let colors = code.to_colors();
+    let cell = (240.0 / width as f32).floor().max(2.);
+    let mut grid = div().flex().flex_col();
+    for y in 0..width {
+        let mut row = div().flex();
+        for x in 0..width {
+            let dark = colors[y * width + x] == qrcode::Color::Dark;
+            row = row.child(div().size(px(cell)).when(dark, |d| d.bg(gpui::black())));
+        }
+        grid = grid.child(row);
+    }
+    div().p(px(cell * 4.)).rounded(px(16.)).bg(gpui::white()).child(grid).into_any_element()
+}
+
 fn primary_button(id: &'static str, label: &str) -> MaterialButton {
     MaterialButton::new(id).variant(ButtonVariant::Filled).child(SharedString::from(label.to_owned()))
 }
@@ -377,6 +456,19 @@ impl Render for LoginView {
                                 "matrix.org",
                                 cx,
                             ))
+                            .child(
+                                ListItem::new("mxorg-qr", "Sign in with a QR code")
+                                    .supporting("Scan it with a phone that's already signed in")
+                                    .leading(ListLeading::Icon(sym("qr_code_2")))
+                                    .trailing(ListTrailing::Icon(sym("chevron_right")))
+                                    .container(ColorRole::SURFACE_CONTAINER_HIGH)
+                                    .expressive(true)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.qr = true;
+                                        this.begin(Some("matrix.org".into()), None);
+                                        cx.notify();
+                                    })),
+                            )
                             .child(
                                 ListItem::new("mxorg-new", "Create a matrix.org account")
                                     .supporting("Sign up in your browser")
@@ -452,6 +544,42 @@ impl Render for LoginView {
                         .into_any_element(),
                 );
             }
+            Step::QrShow(bytes) => {
+                body = body
+                    .child(typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium).child(
+                        "On a device that's already signed in (Element X: Settings › Link new device), scan this code.",
+                    ))
+                    .child(div().flex().justify_center().child(qr_image(bytes)));
+            }
+            Step::QrCheck => {
+                body = body
+                    .child(
+                        typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium)
+                            .child("Type the two-digit code your other device shows."),
+                    )
+                    .child(field("qr-check", "Code", &self.check));
+                actions.push(
+                    primary_button("qr-check-go", "Continue")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let code = this.check.read(cx).value().trim().parse::<u8>().ok();
+                            match (code, this.qr_check_tx.lock().unwrap().as_ref()) {
+                                (Some(code), Some(tx)) => {
+                                    let _ = tx.send(code);
+                                    this.step = Step::Working("Checking…".into());
+                                }
+                                _ => this.error = Some("Type the two digits shown on your other device".into()),
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            }
+            Step::QrConfirm(code) => {
+                body =
+                    body.child(typo(div(), TypeRole::BodyLarge).child(format!(
+                        "Approve the sign-in on your other device. If it asks for a code, it's {code}."
+                    )));
+            }
             Step::Browser(url) => {
                 body = body
                     .child(
@@ -464,7 +592,7 @@ impl Render for LoginView {
         if let Some(e) = &self.error {
             body = body.child(
                 typo(
-                    div().p(px(12.)).rounded(px(16.)).bg(c(DANGER_CONT)).text_color(c(ON_DANGER_CONT)),
+                    div().mx(px(24.)).p(px(12.)).rounded(px(16.)).bg(c(DANGER_CONT)).text_color(c(ON_DANGER_CONT)),
                     TypeRole::BodyMedium,
                 )
                 .child(e.clone()),

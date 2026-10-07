@@ -48,6 +48,19 @@ pub struct LoginMethods {
     pub beeper_email_code: bool,
 }
 
+/// Where a QR code sign-in is.
+#[derive(Debug, Clone)]
+pub enum QrLoginStep {
+    /// Show this QR code (its raw bytes) for the other device to scan.
+    ShowQr(Vec<u8>),
+    /// The other device scanned it: type the two-digit code it shows.
+    EnterCheckCode,
+    /// Approve the sign-in on the other device (it may ask for this code).
+    ConfirmOnOtherDevice(String),
+    /// Bringing over encryption keys.
+    Finishing,
+}
+
 pub struct PendingLogin {
     pub(crate) id: AccountId,
     pub(crate) client: Client,
@@ -228,7 +241,11 @@ impl PendingLogin {
         // RFC 8252: native apps use loopback (desktop) or a private-use scheme (Android).
         let mut m = ClientMetadata::new(
             ApplicationType::Native,
-            vec![OAuthGrantType::AuthorizationCode { redirect_uris: vec![redirect_uri.clone()] }],
+            // Authorization code for the browser; device code for signing in with a QR code.
+            vec![
+                OAuthGrantType::AuthorizationCode { redirect_uris: vec![redirect_uri.clone()] },
+                OAuthGrantType::DeviceCode,
+            ],
             Localized::new(self.oauth_cfg.client_uri.clone(), None),
         );
         m.client_name = Some(Localized::new(self.oauth_cfg.client_name.clone(), None));
@@ -236,6 +253,50 @@ impl PendingLogin {
         m.policy_uri = self.oauth_cfg.policy_uri.clone().map(|u| Localized::new(u, None));
         m.tos_uri = self.oauth_cfg.tos_uri.clone().map(|u| Localized::new(u, None));
         Raw::new(&m).expect("client metadata serialises")
+    }
+
+    /// Sign in by showing a QR code that an already signed-in device (Element X, another Accord)
+    /// scans. Steps are reported on `steps`; the two-digit check code the other device shows is
+    /// read from `check_code`. Ends signed in, then [`crate::AccountManager::finish_login`].
+    pub async fn qr_login(
+        &self,
+        steps: tokio::sync::mpsc::UnboundedSender<QrLoginStep>,
+        mut check_code: tokio::sync::mpsc::UnboundedReceiver<u8>,
+    ) -> Result<()> {
+        use futures_util::StreamExt;
+        use matrix_sdk::authentication::oauth::qrcode::{GeneratedQrProgress, LoginProgress};
+        if !self.methods.oauth {
+            return Err(Error::Unsupported("QR code sign-in (needs a server with next-gen auth)"));
+        }
+        let redirect = Url::parse("http://127.0.0.1/").map_err(|e| Error::Other(e.to_string()))?;
+        let registration = self.client_metadata(&redirect).into();
+        let oauth = self.client.oauth();
+        let login = oauth.login_with_qr_code(Some(&registration)).generate();
+        let mut progress = login.subscribe_to_progress();
+        let watcher = tokio::spawn(async move {
+            while let Some(state) = progress.next().await {
+                let step = match state {
+                    LoginProgress::EstablishingSecureChannel(GeneratedQrProgress::QrReady(qr)) => {
+                        QrLoginStep::ShowQr(qr.to_bytes())
+                    }
+                    LoginProgress::EstablishingSecureChannel(GeneratedQrProgress::QrScanned(sender)) => {
+                        let _ = steps.send(QrLoginStep::EnterCheckCode);
+                        if let Some(code) = check_code.recv().await {
+                            let _ = sender.send(code).await;
+                        }
+                        continue;
+                    }
+                    LoginProgress::WaitingForToken { user_code } => QrLoginStep::ConfirmOnOtherDevice(user_code),
+                    LoginProgress::SyncingSecrets => QrLoginStep::Finishing,
+                    LoginProgress::Done => break,
+                    LoginProgress::Starting => continue,
+                };
+                let _ = steps.send(step);
+            }
+        });
+        let res = login.await;
+        watcher.abort();
+        res.map_err(|e| Error::Other(e.to_string()))
     }
 
     /// Returns the URL to open in the browser. `redirect_uri` is either a loopback URL from

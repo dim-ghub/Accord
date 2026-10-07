@@ -45,6 +45,10 @@ enum Server {
 
 enum VerifyStage {
     Waiting,
+    /// Waiting, with a QR code the other device can scan.
+    Qr(Vec<u8>),
+    /// The other device scanned our code; does it say so?
+    Scanned,
     Compare(Vec<SasEmoji>),
     Finished(String),
 }
@@ -53,11 +57,15 @@ struct VerifyPrompt {
     label: String,
     stage: VerifyStage,
     answer: Option<oneshot::Sender<bool>>,
+    /// Switches from the QR code to comparing emojis.
+    want_sas: Option<oneshot::Sender<()>>,
 }
 
 enum VerifyMsg {
     Stage(String, VerifyStage),
     Ask(Vec<SasEmoji>, oneshot::Sender<bool>),
+    Qr(Vec<u8>, oneshot::Sender<()>),
+    Scanned(oneshot::Sender<bool>),
 }
 
 pub struct AppView {
@@ -214,13 +222,37 @@ impl AppView {
                     .update(cx, |t, cx| {
                         match m {
                             VerifyMsg::Stage(label, stage) => {
-                                t.verify = Some(VerifyPrompt { label, stage, answer: None });
+                                t.verify = Some(VerifyPrompt { label, stage, answer: None, want_sas: None });
                                 t.verify_open = true;
                             }
                             VerifyMsg::Ask(emojis, tx) => {
                                 let label = t.verify.as_ref().map(|v| v.label.clone()).unwrap_or_default();
-                                t.verify =
-                                    Some(VerifyPrompt { label, stage: VerifyStage::Compare(emojis), answer: Some(tx) });
+                                t.verify = Some(VerifyPrompt {
+                                    label,
+                                    stage: VerifyStage::Compare(emojis),
+                                    answer: Some(tx),
+                                    want_sas: None,
+                                });
+                                t.verify_open = true;
+                            }
+                            VerifyMsg::Qr(bytes, sas) => {
+                                let label = t.verify.as_ref().map(|v| v.label.clone()).unwrap_or_default();
+                                t.verify = Some(VerifyPrompt {
+                                    label,
+                                    stage: VerifyStage::Qr(bytes),
+                                    answer: None,
+                                    want_sas: Some(sas),
+                                });
+                                t.verify_open = true;
+                            }
+                            VerifyMsg::Scanned(tx) => {
+                                let label = t.verify.as_ref().map(|v| v.label.clone()).unwrap_or_default();
+                                t.verify = Some(VerifyPrompt {
+                                    label,
+                                    stage: VerifyStage::Scanned,
+                                    answer: Some(tx),
+                                    want_sas: None,
+                                });
                                 t.verify_open = true;
                             }
                         }
@@ -980,22 +1012,48 @@ impl AppView {
             };
             let outcome = match request {
                 Ok(r) => {
-                    let ask = tx.clone();
-                    a.run_verification(r, move |emojis| {
-                        let ask = ask.clone();
+                    let (ask, qr_tx, scan_tx) = (tx.clone(), tx.clone(), tx.clone());
+                    // Resolves when the person picks emojis over the QR code; never if no code shows.
+                    let (pick_tx, pick_rx) = oneshot::channel::<()>();
+                    let mut pick_tx = Some(pick_tx);
+                    a.run_verification_with_qr(
+                        r,
+                        move |emojis| {
+                            let ask = ask.clone();
+                            async move {
+                                let (otx, orx) = oneshot::channel();
+                                let _ = ask.unbounded_send(VerifyMsg::Ask(emojis, otx));
+                                orx.await.unwrap_or(false)
+                            }
+                        },
+                        move |bytes| {
+                            if let Some(p) = pick_tx.take() {
+                                let _ = qr_tx.unbounded_send(VerifyMsg::Qr(bytes, p));
+                            }
+                        },
                         async move {
-                            let (otx, orx) = oneshot::channel();
-                            let _ = ask.unbounded_send(VerifyMsg::Ask(emojis, otx));
-                            orx.await.unwrap_or(false)
-                        }
-                    })
+                            if pick_rx.await.is_err() {
+                                std::future::pending::<()>().await
+                            }
+                        },
+                        move || {
+                            let scan_tx = scan_tx.clone();
+                            async move {
+                                let (otx, orx) = oneshot::channel();
+                                let _ = scan_tx.unbounded_send(VerifyMsg::Scanned(otx));
+                                orx.await.unwrap_or(false)
+                            }
+                        },
+                    )
                     .await
                 }
                 Err(e) => Err(e),
             };
             let text = match outcome {
                 Ok(VerificationOutcome::Verified) => "Verified. Encrypted history will unlock in a moment.".to_owned(),
-                Ok(VerificationOutcome::Mismatch) => "Emojis didn't match, so verification was cancelled.".to_owned(),
+                Ok(VerificationOutcome::Mismatch) => {
+                    "The check didn't match, so verification was cancelled.".to_owned()
+                }
                 Ok(VerificationOutcome::Cancelled { reason }) => format!("Verification cancelled: {reason}"),
                 Err(e) => format!("Verification failed: {e}"),
             };
@@ -2076,6 +2134,44 @@ impl AppView {
                 .supporting_text("Accept the request on another signed-in device, such as your phone.")
                 .content(
                     div().flex().justify_center().py(px(8.)).child(LoadingIndicator::new("verify-wait", "Waiting")),
+                ),
+            VerifyStage::Qr(bytes) => dialog
+                .width(560.)
+                .headline(if v.label.starts_with('@') {
+                    format!("Verify {}", v.label)
+                } else {
+                    "Verify this device".into()
+                })
+                .supporting_text("Scan this code with the other device, or compare emojis instead.")
+                .content(div().flex().justify_center().py(px(8.)).child(crate::login::qr_image(bytes)))
+                .action(
+                    MaterialButton::new("v-sas").variant(ButtonVariant::Text).child("Compare emojis instead").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(v) = &mut this.verify {
+                                if let Some(tx) = v.want_sas.take() {
+                                    let _ = tx.send(());
+                                }
+                                v.stage = VerifyStage::Waiting;
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                ),
+            VerifyStage::Scanned => dialog
+                .width(480.)
+                .headline("Code scanned")
+                .supporting_text("Does the other device say it scanned the code and the check passed?")
+                .action(
+                    MaterialButton::new("v-scan-no")
+                        .variant(ButtonVariant::Text)
+                        .child("No")
+                        .on_click(cx.listener(|this, _, _, cx| this.answer_verify(false, cx))),
+                )
+                .action(
+                    MaterialButton::new("v-scan-yes")
+                        .variant(ButtonVariant::Filled)
+                        .child("Yes")
+                        .on_click(cx.listener(|this, _, _, cx| this.answer_verify(true, cx))),
                 ),
             VerifyStage::Compare(emojis) => dialog
                 .width(820.)
