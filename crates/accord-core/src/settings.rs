@@ -72,6 +72,75 @@ impl Account {
         }
     }
 
+    /// Password authentication for a server's second ask (user-interactive auth).
+    fn password_auth(
+        &self,
+        session: Option<String>,
+        password: &str,
+    ) -> Result<matrix_sdk::ruma::api::client::uiaa::AuthData> {
+        use matrix_sdk::ruma::api::client::uiaa::{AuthData, MatrixUserIdentifier, Password, UserIdentifier};
+        let user = self.client.user_id().ok_or_else(|| Error::Other("not signed in".into()))?;
+        let mut auth =
+            Password::new(UserIdentifier::Matrix(MatrixUserIdentifier::new(user.to_string())), password.to_owned());
+        auth.session = session;
+        Ok(AuthData::Password(auth))
+    }
+
+    /// Change the account password (servers without an account page). `current` answers the
+    /// server's request to confirm it's you.
+    pub async fn change_password(&self, current: &str, new: &str) -> Result<()> {
+        let account = self.client.account();
+        match account.change_password(new, None).await {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let Some(info) = e.as_uiaa_response() else { return Err(e.into()) };
+                let auth = self.password_auth(info.session.clone(), current)?;
+                account.change_password(new, Some(auth)).await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Close the account for good. `erase` also asks the server to forget your messages.
+    pub async fn deactivate(&self, password: &str, erase: bool) -> Result<()> {
+        let account = self.client.account();
+        match account.deactivate(None, None, erase).await {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let Some(info) = e.as_uiaa_response() else { return Err(e.into()) };
+                let auth = self.password_auth(info.session.clone(), password)?;
+                account.deactivate(None, Some(auth), erase).await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Start over with encryption: new cross-signing identity, new backup and a new recovery key
+    /// (returned). Old encrypted history you have no keys for stays unreadable. Browser-signed-in
+    /// accounts approve it on a page (`approve` gets the address, and the call waits up to two
+    /// minutes); others confirm with `password`.
+    pub async fn reset_identity(&self, password: Option<&str>, approve: impl FnOnce(String)) -> Result<String> {
+        use matrix_sdk::encryption::CrossSigningResetAuthType;
+        let recovery = self.client.encryption().recovery();
+        if let Some(handle) = recovery.reset_identity().await? {
+            match handle.auth_type() {
+                CrossSigningResetAuthType::Uiaa(uiaa) => {
+                    let Some(password) = password.filter(|p| !p.is_empty()) else {
+                        handle.cancel().await;
+                        return Err(Error::Other("your server wants your password to reset encryption".into()));
+                    };
+                    let auth = self.password_auth(Some(uiaa.session().to_owned()), password)?;
+                    handle.reset(auth).await?;
+                }
+                CrossSigningResetAuthType::OAuth(oauth) => {
+                    approve(oauth.approval_url.to_string());
+                    handle.reset(oauth.as_auth_data()).await?;
+                }
+            }
+        }
+        Ok(recovery.enable().await?)
+    }
+
     /// Words that notify you wherever they are said.
     pub async fn keywords(&self) -> Vec<String> {
         self.client.notification_settings().await.enabled_keywords().await.into_iter().collect()

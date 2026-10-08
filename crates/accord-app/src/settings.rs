@@ -78,6 +78,10 @@ pub struct SettingsView {
     passphrase: Entity<InputState>,
     keyword: Entity<InputState>,
     password: Entity<InputState>,
+    new_password: Entity<InputState>,
+    new_password2: Entity<InputState>,
+    /// Deactivation also asks the server to forget your messages.
+    erase: bool,
     rename: Entity<InputState>,
     renaming: Option<String>,
     confirm: Option<(String, Confirmed)>,
@@ -112,6 +116,9 @@ impl SettingsView {
             passphrase: cx.new(|cx| InputState::new(window, cx).masked(true)),
             keyword: input(cx, window),
             password: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            new_password: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            new_password2: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            erase: false,
             rename: input(cx, window),
             renaming: None,
             confirm: None,
@@ -496,7 +503,149 @@ impl SettingsView {
                             })),
                     ),
             )
+            .child(self.account_controls(cx))
             .into_any_element()
+    }
+
+    /// Password and deactivation. Browser-signed-in accounts (MAS) do both on the account page.
+    fn account_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        let heading = |t: &str| typo(div().pt(px(8.)).text_color(c(PRIMARY)), TypeRole::TitleSmall).child(t.to_owned());
+        if let Some(url) = self.data.manage_url.clone() {
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(heading("Account"))
+                .child(
+                    typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium)
+                        .child("Your password, email, phone and account closure are on your server's account page."),
+                )
+                .child(
+                    MaterialButton::new("profile-manage")
+                        .variant(ButtonVariant::Tonal)
+                        .icon(sym("open_in_new"))
+                        .child("Open account page")
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                )
+                .into_any_element();
+        }
+        let erase = self.erase;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(heading("Password"))
+            .child(TextField::new("pw-current", &self.password).outlined().label("Current password").w_full())
+            .child(TextField::new("pw-new", &self.new_password).outlined().label("New password").w_full())
+            .child(TextField::new("pw-new2", &self.new_password2).outlined().label("New password again").w_full())
+            .child(div().flex().child(
+                MaterialButton::new("pw-change").variant(ButtonVariant::Filled).child("Change password").on_click(
+                    cx.listener(|this, _, window, cx| {
+                        let current = this.password.read(cx).value().to_string();
+                        let (new, again) = (
+                            this.new_password.read(cx).value().to_string(),
+                            this.new_password2.read(cx).value().to_string(),
+                        );
+                        if new.is_empty() || new != again {
+                            this.notice = Some("The new passwords don't match.".into());
+                            cx.notify();
+                            return;
+                        }
+                        for f in [&this.password, &this.new_password, &this.new_password2] {
+                            f.update(cx, |s, cx| s.set_value("", window, cx));
+                        }
+                        this.act("Password changed", window, cx, move |a| {
+                            Box::pin(async move { a.change_password(&current, &new).await })
+                        });
+                    }),
+                ),
+            ))
+            .child(heading("Close account"))
+            .child(
+                ListItem::new("deact-erase", "Also erase my messages")
+                    .supporting("Asks the server to hide what you sent from people who join later")
+                    .trailing(ListTrailing::Switch(erase))
+                    .container(SURFACE_HI)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.erase = !this.erase;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div().flex().child(
+                    MaterialButton::new("deact")
+                        .variant(ButtonVariant::Outlined)
+                        .icon(sym("person_remove"))
+                        .child("Deactivate account")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm = Some((
+                                "Deactivate this account for good? Nobody can sign in to it again, and its address \
+                                 can't be reused. Uses the current password above."
+                                    .into(),
+                                Box::new(|this, window, cx| {
+                                    let (Some(id), pass, erase) =
+                                        (this.account, this.password.read(cx).value().to_string(), this.erase)
+                                    else {
+                                        return;
+                                    };
+                                    this.password.update(cx, |s, cx| s.set_value("", window, cx));
+                                    let mgr = this.mgr.clone();
+                                    this.account = None;
+                                    this.spawn_mgr("Account deactivated", window, cx, move || {
+                                        Box::pin(async move {
+                                            mgr.account(&id)?.deactivate(&pass, erase).await?;
+                                            // The server already ended every session.
+                                            mgr.remove(&id, false).await
+                                        })
+                                    });
+                                }),
+                            ));
+                            cx.notify();
+                        })),
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// Start encryption over: new identity, backup and recovery key.
+    fn reset_identity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.account else { return };
+        let (mgr, pass) = (self.mgr.clone(), self.password.read(cx).value().to_string());
+        self.password.update(cx, |s, cx| s.set_value("", window, cx));
+        let (url_tx, url_rx) = futures::channel::oneshot::channel::<String>();
+        let task = on_backend(&self.rt, async move {
+            let a = mgr.account(&id)?;
+            a.reset_identity(Some(&pass), move |url| {
+                let _ = url_tx.send(url);
+            })
+            .await
+        });
+        self.notice = Some("Resetting encryption…".into());
+        cx.spawn(async move |this, cx| {
+            if let Ok(url) = url_rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.notice = Some("Approve the reset on the page that opened (within two minutes).".into());
+                    cx.open_url(&url);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Some(Ok(key)) => {
+                        this.notice = Some("Encryption reset. Verify your other devices again.".into());
+                        this.show_key = Some(key);
+                    }
+                    Some(Err(e)) => this.notice = Some(format!("Couldn't reset encryption: {e}")),
+                    None => {}
+                }
+                this.load(window, cx);
+            });
+        })
+        .detach();
     }
 
     fn security_section(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -578,6 +727,23 @@ impl SettingsView {
                                 this.confirm = Some((
                                     "Make a new recovery key? The old one stops working.".into(),
                                     Box::new(|this, window, cx| this.make_key(true, window, cx)),
+                                ));
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        MaterialButton::new("sec-reset-id")
+                            .variant(ButtonVariant::Outlined)
+                            .icon(sym("restart_alt"))
+                            .child("Reset encryption")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm = Some((
+                                    "Only if you've lost every other device and your recovery key. You get a new \
+                                     identity and recovery key; messages you have no keys for stay unreadable, and \
+                                     people who verified you will see a warning. Servers that ask for your password \
+                                     use the one under Sessions."
+                                        .into(),
+                                    Box::new(|this, window, cx| this.reset_identity(window, cx)),
                                 ));
                                 cx.notify();
                             })),
@@ -695,7 +861,7 @@ impl SettingsView {
             col = col.child(
                 TextField::new("sec-password", &self.password)
                     .outlined()
-                    .label("Password (to sign out other sessions)")
+                    .label("Password (to sign out sessions or reset encryption)")
                     .w_full(),
             );
         }
