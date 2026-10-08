@@ -37,7 +37,7 @@ pub use account::{Account, AccountState, AccountSummary, MessageSendStatus, Sync
 pub use auth::{loopback_redirect, IdentityProvider, LoginMethods, PendingLogin, QrLoginStep};
 pub use beeper::BridgeStatus;
 pub use config::{BackendConfig, OAuthClientConfig, SyncPreference};
-pub use encryption::{EncryptionStatus, RecoveryStatus, SasEmoji, VerificationOutcome};
+pub use encryption::{EncryptionStatus, IdentityWarning, RecoveryStatus, SasEmoji, VerificationOutcome};
 pub use error::{Error, Result};
 pub use inbox::{AccountUnread, InboxFilter, NetworkSummary, RoomRead, UnifiedInbox, UnreadTotals};
 pub use links::{parse_matrix_link, MatrixLink};

@@ -282,6 +282,64 @@ impl ChatView {
         )
     }
 
+    /// "Alice's identity changed" above the composer, with a button to accept it.
+    pub(super) fn render_identity_warning(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let w = self.identity_warnings.first()?.clone();
+        let more = self.identity_warnings.len() - 1;
+        let text = if w.was_verified {
+            format!(
+                "{}'s verified identity changed. Make sure it's really them before sharing anything private.",
+                w.name
+            )
+        } else {
+            format!("{}'s identity changed. This can happen when they set up a new device or reset encryption.", w.name)
+        };
+        let text = if more > 0 { format!("{text} ({more} more)") } else { text };
+        let (key, user) = (self.summary.key.clone(), w.user_id.clone());
+        Some(
+            enter(
+                div()
+                    .mx(px(12.))
+                    .mb(px(6.))
+                    .px(px(16.))
+                    .py(px(10.))
+                    .rounded(px(16.))
+                    .bg(c(if w.was_verified { DANGER_CONT } else { SURFACE_HI }))
+                    .text_color(c(if w.was_verified { ON_DANGER_CONT } else { ON }))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(icon(
+                        if w.was_verified { "gpp_maybe" } else { "info" },
+                        20.,
+                        if w.was_verified { ON_DANGER_CONT } else { ON_VAR },
+                    ))
+                    .child(typo(div().flex_1().min_w(px(0.)), TypeRole::BodyMedium).child(text))
+                    .child(
+                        gpui_kit_material::prelude::MaterialButton::new(SharedString::from(format!(
+                            "idw-{}",
+                            w.user_id
+                        )))
+                        .variant(gpui_kit_material::prelude::ButtonVariant::Tonal)
+                        .child(if w.was_verified { "Withdraw verification" } else { "OK" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let (mgr, key, user) = (this.mgr.clone(), key.clone(), user.clone());
+                            this.identity_warnings.retain(|x| x.user_id != user);
+                            this.rt.spawn(async move {
+                                if let Ok(a) = mgr.account(&key.account) {
+                                    let _ = a.acknowledge_identity(&user).await;
+                                }
+                            });
+                            cx.notify();
+                        })),
+                    ),
+                SharedString::from(format!("idw-{}", w.user_id)),
+                4.,
+            )
+            .into_any_element(),
+        )
+    }
+
     /// "Alice and Bob are typing…" above the composer.
     pub(super) fn render_typing(&self) -> Option<AnyElement> {
         let names = &self.typing;

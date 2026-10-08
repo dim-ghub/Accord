@@ -15,6 +15,7 @@ testing = ["matrix-sdk/testing"]
 accord-store = { path = "../accord-store" }
 matrix-sdk.workspace = true
 matrix-sdk-ui.workspace = true
+matrix-sdk-base = { version = "0.20", features = ["e2e-encryption"] }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

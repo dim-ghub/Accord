@@ -357,3 +357,60 @@ impl Account {
         Ok(())
     }
 }
+
+/// Someone in a room whose identity changed since you last saw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityWarning {
+    pub user_id: String,
+    pub name: String,
+    /// You had verified them; the new identity isn't verified.
+    pub was_verified: bool,
+}
+
+impl Account {
+    /// People in `room` whose identity changed, as the list changes (empty when all is well).
+    pub async fn identity_warnings(
+        &self,
+        room: &matrix_sdk::ruma::RoomId,
+    ) -> Result<impl futures_util::Stream<Item = Vec<IdentityWarning>> + use<>> {
+        use matrix_sdk_base::crypto::IdentityState;
+        let r = self.room(room)?;
+        let changes = r.subscribe_to_identity_status_changes().await?;
+        Ok(async_stream::stream! {
+            let mut current: Vec<IdentityWarning> = Vec::new();
+            futures_util::pin_mut!(changes);
+            while let Some(batch) = changes.next().await {
+                for change in batch {
+                    let id = change.user_id.to_string();
+                    current.retain(|w| w.user_id != id);
+                    let was_verified = match change.changed_to {
+                        IdentityState::PinViolation => false,
+                        IdentityState::VerificationViolation => true,
+                        _ => continue,
+                    };
+                    let name = match r.get_member_no_sync(&change.user_id).await {
+                        Ok(Some(m)) => m.name().to_owned(),
+                        _ => change.user_id.localpart().to_owned(),
+                    };
+                    current.push(IdentityWarning { user_id: id, name, was_verified });
+                }
+                yield current.clone();
+            }
+        })
+    }
+
+    /// Accept someone's new identity (or, for a verified person, withdraw the verification so
+    /// the warning stops until you verify them again).
+    pub async fn acknowledge_identity(&self, user: &str) -> Result<()> {
+        let user = matrix_sdk::ruma::UserId::parse(user).map_err(Error::other)?;
+        let Some(identity) = self.client.encryption().get_user_identity(&user).await.map_err(Error::other)? else {
+            return Ok(());
+        };
+        if identity.has_verification_violation() {
+            identity.withdraw_verification().await.map_err(Error::other)?;
+        } else {
+            identity.pin().await.map_err(Error::other)?;
+        }
+        Ok(())
+    }
+}

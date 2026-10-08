@@ -148,6 +148,7 @@ dependencies = [
  "futures-util",
  "indexmap",
  "matrix-sdk",
+ "matrix-sdk-base",
  "matrix-sdk-test",
  "matrix-sdk-ui",
  "mime",

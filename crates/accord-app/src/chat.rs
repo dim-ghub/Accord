@@ -161,6 +161,8 @@ pub struct ChatView {
     flash: Option<String>,
     /// Who is typing (display names).
     typing: Vec<String>,
+    /// People whose identity changed (shown above the composer until acknowledged).
+    identity_warnings: Vec<accord_core::IdentityWarning>,
     /// Pinned message IDs.
     pinned: Vec<String>,
     lightbox: Option<reading::Lightbox>,
@@ -323,6 +325,36 @@ impl ChatView {
             .detach();
         }
 
+        // Identity changes of people in the room.
+        if thread_root.is_none() {
+            let (mgr, key) = (mgr.clone(), key.clone());
+            let (wtx, mut wrx) = mpsc::unbounded::<Vec<accord_core::IdentityWarning>>();
+            rt.spawn(async move {
+                let Ok(a) = mgr.account(&key.account) else { return };
+                let Ok(stream) = a.identity_warnings(&key.room).await else { return };
+                futures::pin_mut!(stream);
+                while let Some(w) = stream.next().await {
+                    if wtx.unbounded_send(w).is_err() {
+                        break;
+                    }
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                while let Some(w) = wrx.next().await {
+                    if this
+                        .update(cx, |this, cx| {
+                            this.identity_warnings = w;
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
         // Members, for @-autocomplete.
         {
             let (mgr, key) = (mgr.clone(), key.clone());
@@ -421,6 +453,7 @@ impl ChatView {
             load_requested: Default::default(),
             flash: None,
             typing: Vec::new(),
+            identity_warnings: Vec::new(),
             pinned: Vec::new(),
             lightbox: None,
             expanded_states: Default::default(),
@@ -2084,6 +2117,7 @@ impl Render for ChatView {
                     _ => {}
                 }
             }))
+            .children(self.render_identity_warning(cx))
             .children(self.render_typing())
             .children(self.render_suggestions(cx))
             .children(uploads)
