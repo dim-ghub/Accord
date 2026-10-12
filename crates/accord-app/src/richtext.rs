@@ -3,7 +3,8 @@
 //!
 //! Supported: paragraphs and line breaks, bold, italics, underline, strikethrough, inline code,
 //! code blocks, block quotes, lists, headings, links (matrix.to links become mention pills),
-//! spoilers (click to reveal), inline images (custom emoji) and `@room`.
+//! spoilers (click to reveal), inline images (custom emoji), `@room`, highlighted code and maths
+//! (`data-mx-maths`, shown as Unicode).
 
 use std::{collections::HashSet, ops::Range, rc::Rc, sync::Arc};
 
@@ -41,9 +42,16 @@ pub enum Inline {
 pub enum Block {
     Para(Vec<Inline>),
     Heading(u8, Vec<Inline>),
-    Code(String),
+    /// A code block and its language (`language-…` class), if given.
+    Code(String, Option<String>),
+    /// Display maths (`data-mx-maths` on a div), already turned into Unicode.
+    Maths(String),
     Quote(Vec<Block>),
-    List { ordered: bool, start: u32, items: Vec<Vec<Block>> },
+    List {
+        ordered: bool,
+        start: u32,
+        items: Vec<Vec<Block>>,
+    },
 }
 
 // ---- HTML parsing --------------------------------------------------------------------------
@@ -273,6 +281,17 @@ impl Builder {
 
     fn element(&mut self, tag: &str, attrs: &[(String, String)], children: &[Node], style: &Span) {
         let mut s = style.clone();
+        // Maths: the attribute holds the TeX; the children are a fallback we replace.
+        if let Some(tex) = attr(attrs, "data-mx-maths") {
+            let text = crate::highlight::tex_to_unicode(tex);
+            if tag == "div" {
+                self.flush();
+                self.blocks.push(Block::Maths(text));
+            } else {
+                self.para.push(Inline::Text(Span { text, italic: true, ..style.clone() }));
+            }
+            return;
+        }
         match tag {
             // Reply fallbacks repeat the quoted message; the reply quote shows it already.
             "mx-reply" | "script" | "style" | "head" => {}
@@ -308,7 +327,13 @@ impl Builder {
                 }
                 let mut code = String::new();
                 raw(children, &mut code);
-                self.blocks.push(Block::Code(code.trim_end_matches('\n').to_owned()));
+                let lang = children.iter().find_map(|n| match n {
+                    Node::El { tag, attrs, .. } if tag == "code" => attr(attrs, "class").and_then(|c| {
+                        c.split_whitespace().find_map(|c| c.strip_prefix("language-")).map(str::to_lowercase)
+                    }),
+                    _ => None,
+                });
+                self.blocks.push(Block::Code(code.trim_end_matches('\n').to_owned(), lang));
             }
             "blockquote" => {
                 self.flush();
@@ -419,7 +444,7 @@ pub fn web_links(blocks: &[Block]) -> Vec<String> {
                 }
                 Block::Quote(b) => walk(b, out),
                 Block::List { items, .. } => items.iter().for_each(|i| walk(i, out)),
-                Block::Code(_) => {}
+                Block::Code(..) | Block::Maths(_) => {}
             }
         }
     }
@@ -445,6 +470,8 @@ pub struct RenderCtx {
     pub link_color: Hsla,
     pub mention_bg: Hsla,
     pub code_bg: Hsla,
+    /// Code colours: keyword, string, comment, number, function call.
+    pub syntax: [Hsla; 5],
     /// Spoilers already revealed in this message.
     pub revealed: HashSet<usize>,
     pub on_action: OnTextAction,
@@ -574,15 +601,53 @@ fn render_blocks(blocks: &[Block], key: &str, ctx: &RenderCtx, window: &mut Wind
                 };
                 div().text_size(px(size)).child(render_inlines(inl, &key, ctx, size, window, cx)).into_any_element()
             }
-            Block::Code(code) => div()
-                .px(px(12.))
-                .py(px(8.))
-                .rounded(px(12.))
-                .bg(ctx.code_bg)
-                .font_family("monospace")
-                .text_size(px(13.))
-                .line_height(px(19.))
-                .child(code.clone())
+            Block::Code(code, lang) => {
+                let base: Font = Font { family: "monospace".into(), ..window.text_style().font() };
+                let run = |len: usize, color: Hsla, italic: bool| TextRun {
+                    len,
+                    font: Font { style: if italic { FontStyle::Italic } else { FontStyle::Normal }, ..base.clone() },
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let mut runs = Vec::new();
+                let mut at = 0;
+                for (range, tok) in crate::highlight::highlight(code, lang.as_deref()) {
+                    if range.start > at {
+                        runs.push(run(range.start - at, ctx.text_color, false));
+                    }
+                    let (color, italic) = match tok {
+                        crate::highlight::Tok::Keyword => (ctx.syntax[0], false),
+                        crate::highlight::Tok::String => (ctx.syntax[1], false),
+                        crate::highlight::Tok::Comment => (ctx.syntax[2], true),
+                        crate::highlight::Tok::Number => (ctx.syntax[3], false),
+                        crate::highlight::Tok::Function => (ctx.syntax[4], false),
+                    };
+                    runs.push(run(range.len(), color, italic));
+                    at = range.end;
+                }
+                if at < code.len() {
+                    runs.push(run(code.len() - at, ctx.text_color, false));
+                }
+                div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(12.))
+                    .bg(ctx.code_bg)
+                    .text_size(px(13.))
+                    .line_height(px(19.))
+                    .child(StyledText::new(SharedString::from(code.clone())).with_runs(runs))
+                    .into_any_element()
+            }
+            Block::Maths(text) => div()
+                .w_full()
+                .py(px(4.))
+                .flex()
+                .justify_center()
+                .text_size(px(17.))
+                .italic()
+                .child(text.clone())
                 .into_any_element(),
             Block::Quote(inner) => div()
                 .pl(px(12.))
@@ -648,7 +713,7 @@ pub fn mentions_me(blocks: &[Block], own_user: &str, plain: &str) -> bool {
                 }
                 Block::Quote(b) => walk(b, own, hit),
                 Block::List { items, .. } => items.iter().for_each(|i| walk(i, own, hit)),
-                Block::Code(_) => {}
+                Block::Code(..) | Block::Maths(_) => {}
             }
         }
     }
@@ -686,7 +751,7 @@ mod tests {
                 (" & more".into(), false, false, None),
             ]
         );
-        assert_eq!(b[1], Block::Code("let x = 1;\nx".into()));
+        assert_eq!(b[1], Block::Code("let x = 1;\nx".into(), None));
     }
 
     #[test]

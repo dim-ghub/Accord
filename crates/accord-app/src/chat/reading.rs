@@ -27,6 +27,13 @@ impl ChatView {
             link_color: c(PRIMARY).into(),
             mention_bg: c(ColorRole::TERTIARY_CONTAINER).into(),
             code_bg: c(SURFACE_HIER).into(),
+            syntax: [
+                c(ColorRole::PRIMARY).into(),
+                c(ColorRole::TERTIARY).into(),
+                c(ColorRole::OUTLINE).into(),
+                c(ColorRole::SECONDARY).into(),
+                c(ColorRole::ON_SURFACE_VARIANT).into(),
+            ],
             revealed: self.revealed.get(key).cloned().unwrap_or_default(),
             on_action: Rc::new(move |action, _window, cx| {
                 let msg_key = msg_key.clone();
