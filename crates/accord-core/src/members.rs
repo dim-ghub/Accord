@@ -163,6 +163,27 @@ impl Account {
         Ok(())
     }
 
+    /// Your picture in this room only (`None` goes back to your usual one).
+    pub async fn set_room_avatar_for_me(&self, room: &RoomId, path: Option<&Path>) -> Result<()> {
+        use matrix_sdk::ruma::events::room::member::{MembershipState, RoomMemberEventContent};
+        let r = self.room(room)?;
+        let me = r.own_user_id().to_owned();
+        let url = match path {
+            Some(path) => {
+                let data = tokio::fs::read(path).await.map_err(|e| Error::Other(e.to_string()))?;
+                Some(self.client.media().upload(&mime_for(path), data, None).await?.content_uri)
+            }
+            None => self.client.account().get_avatar_url().await?,
+        };
+        let mut content = RoomMemberEventContent::new(MembershipState::Join);
+        content.avatar_url = url;
+        if let Ok(Some(m)) = r.get_member_no_sync(&me).await {
+            content.displayname = m.display_name().map(ToOwned::to_owned);
+        }
+        r.send_state_event_for_key(&me, content).await?;
+        Ok(())
+    }
+
     pub async fn set_room_name(&self, room: &RoomId, name: &str) -> Result<()> {
         self.room(room)?.set_name(name.trim().to_owned()).await?;
         Ok(())

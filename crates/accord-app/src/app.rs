@@ -143,12 +143,31 @@ impl AppView {
         })
         .detach();
 
+        // Hidden online status: tell each server once its account is up.
+        if !demo && !crate::prefs::Prefs::get(cx).share_presence {
+            for a in mgr.accounts() {
+                rt.spawn(async move {
+                    if a.wait_ready(Duration::from_secs(120)).await.is_ok() {
+                        let _ = a.set_presence(false).await;
+                    }
+                });
+            }
+        }
+
         // Backend events.
         let mut events = mgr.subscribe();
-        cx.spawn(async move |this, cx| loop {
+        cx.spawn_in(window, async move |this, cx| loop {
             match events.recv().await {
                 Ok(e) => {
-                    if this.update(cx, |t, cx| t.on_event(e, cx)).is_err() {
+                    // A clicked notification brings the window forward (from the tray too).
+                    let raise = matches!(e, BackendEvent::OpenRoom(_));
+                    let res = this.update_in(cx, |t, window, cx| {
+                        if raise {
+                            window.activate_window();
+                        }
+                        t.on_event(e, cx)
+                    });
+                    if res.is_err() {
                         break;
                     }
                 }

@@ -35,6 +35,8 @@ pub struct Prefs {
     /// Send read receipts privately (others don't see what you've read).
     pub private_receipts: bool,
     pub send_typing: bool,
+    /// Tell servers you're online (presence).
+    pub share_presence: bool,
     pub autoload_images: bool,
     pub notification_sounds: bool,
     /// Start Accord when you log in (Linux autostart entry).
@@ -56,6 +58,7 @@ impl Default for Prefs {
             show_receipts: true,
             private_receipts: false,
             send_typing: true,
+            share_presence: true,
             autoload_images: true,
             notification_sounds: true,
             autostart: false,

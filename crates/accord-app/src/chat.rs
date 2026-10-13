@@ -163,6 +163,8 @@ pub struct ChatView {
     typing: Vec<String>,
     /// People whose identity changed (shown above the composer until acknowledged).
     identity_warnings: Vec<accord_core::IdentityWarning>,
+    /// The other person's online status in a DM, when their server shares it.
+    presence: Option<accord_core::PresenceInfo>,
     /// Pinned message IDs.
     pinned: Vec<String>,
     lightbox: Option<reading::Lightbox>,
@@ -355,6 +357,31 @@ impl ChatView {
             .detach();
         }
 
+        // Online status in DMs, refreshed every minute while the chat is open.
+        if summary.is_dm && thread_root.is_none() {
+            let (mgr, key, rt) = (mgr.clone(), key.clone(), rt.clone());
+            cx.spawn(async move |this, cx| loop {
+                let (mgr, key) = (mgr.clone(), key.clone());
+                let task = on_backend(&rt, async move {
+                    Ok::<_, accord_core::Error>(mgr.account(&key.account)?.dm_presence(&key.room).await)
+                });
+                let p = task.await.and_then(Result::ok).flatten();
+                if this
+                    .update(cx, |this, cx| {
+                        if this.presence != p {
+                            this.presence = p;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor().timer(std::time::Duration::from_secs(60)).await;
+            })
+            .detach();
+        }
+
         // Members, for @-autocomplete.
         {
             let (mgr, key) = (mgr.clone(), key.clone());
@@ -454,6 +481,7 @@ impl ChatView {
             flash: None,
             typing: Vec::new(),
             identity_warnings: Vec::new(),
+            presence: None,
             pinned: Vec::new(),
             lightbox: None,
             expanded_states: Default::default(),
@@ -1766,6 +1794,18 @@ impl Render for ChatView {
             subtitle.push(s.merged_networks.iter().map(|b| b.network_name.clone()).collect::<Vec<_>>().join(" + "));
         } else if let Some(b) = &s.bridge {
             subtitle.push(b.network_name.clone());
+        }
+        if let Some(p) = &self.presence {
+            let ago = p.last_active_ms_ago.map(|ms| crate::info::fmt_duration(ms.max(60_000)));
+            subtitle.push(match (p.online, p.away, ago) {
+                (true, _, _) => "Online".into(),
+                (_, true, _) => "Away".into(),
+                (_, _, Some(a)) => format!("Active {a} ago"),
+                _ => "Offline".into(),
+            });
+            if let Some(st) = &p.status {
+                subtitle.push(st.clone());
+            }
         }
         subtitle.push(format!("via {}", self.account_label));
         if s.joined_members > 2 && !merged {

@@ -192,3 +192,47 @@ impl Account {
         self.client.subscribe_to_ignore_user_list_changes().get().iter().map(|u| u.to_string()).collect()
     }
 }
+
+/// Someone's online status, as their server reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresenceInfo {
+    pub online: bool,
+    /// Away / idle.
+    pub away: bool,
+    pub last_active_ms_ago: Option<u64>,
+    pub status: Option<String>,
+}
+
+impl Account {
+    /// The other person's status in a direct chat. `None` when the room isn't a DM, the server
+    /// doesn't share presence (Beeper and matrix.org don't), or nothing is known.
+    pub async fn dm_presence(&self, room: &matrix_sdk::ruma::RoomId) -> Option<PresenceInfo> {
+        use matrix_sdk::ruma::{api::client::presence::get_presence, presence::PresenceState};
+        let r = self.client.get_room(room)?;
+        let targets = r.direct_targets();
+        let user = targets.iter().find_map(|t| t.as_user_id())?.to_owned();
+        let res = self.client.send(get_presence::v3::Request::new(user)).await.ok()?;
+        #[allow(deprecated)]
+        let status = res.status_msg.filter(|s| !s.is_empty());
+        let last = res.last_active_ago.map(|d| d.as_millis() as u64);
+        // Servers without presence answer "offline" with nothing else; treat that as unknown.
+        if res.presence == PresenceState::Offline && last.is_none() && status.is_none() {
+            return None;
+        }
+        Some(PresenceInfo {
+            online: res.presence == PresenceState::Online || res.currently_active == Some(true),
+            away: res.presence == PresenceState::Unavailable,
+            last_active_ms_ago: last,
+            status,
+        })
+    }
+
+    /// Share (or stop sharing) that you're online.
+    pub async fn set_presence(&self, share: bool) -> Result<()> {
+        use matrix_sdk::ruma::{api::client::presence::set_presence, presence::PresenceState};
+        let user = self.client.user_id().ok_or_else(|| Error::Other("not signed in".into()))?.to_owned();
+        let state = if share { PresenceState::Online } else { PresenceState::Offline };
+        self.client.send(set_presence::v3::Request::new(user, state)).await?;
+        Ok(())
+    }
+}

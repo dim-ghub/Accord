@@ -1167,7 +1167,23 @@ impl SettingsView {
                 "Let others see when you're typing",
                 p.send_typing,
                 |p| p.send_typing = !p.send_typing,
-            ));
+            ))
+            .child({
+                let on = p.share_presence;
+                ListItem::new("c-presence", "Share online status")
+                    .supporting("Show people when you're online, on servers that support it")
+                    .trailing(ListTrailing::Switch(on))
+                    .container(SURFACE_HI)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        Prefs::update(window, cx, |p| p.share_presence = !on);
+                        let mgr = this.mgr.clone();
+                        this.rt.spawn(async move {
+                            for a in mgr.accounts() {
+                                let _ = a.set_presence(!on).await;
+                            }
+                        });
+                    }))
+            });
         // Ignored people, per account.
         col = col
             .child(typo(div().pt(px(16.)).text_color(c(PRIMARY)), TypeRole::TitleSmall).child("Ignored people"))

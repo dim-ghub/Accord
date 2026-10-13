@@ -285,6 +285,40 @@ impl ChatView {
             "myroomnick" if !arg.is_empty() => {
                 Box::pin(async move { mgr.account(&key.account)?.set_room_nick(&key.room, &arg).await })
             }
+            "myroomavatar" => {
+                // Pick a picture (or, with "reset", go back to your usual one).
+                if arg == "reset" {
+                    Box::pin(async move { mgr.account(&key.account)?.set_room_avatar_for_me(&key.room, None).await })
+                } else {
+                    let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                        files: true,
+                        directories: false,
+                        multiple: false,
+                        prompt: Some("Use in this room".into()),
+                    });
+                    let rt = self.rt.clone();
+                    cx.spawn(async move |this, cx| {
+                        let Ok(Ok(Some(mut paths))) = rx.await else { return };
+                        let Some(path) = paths.pop() else { return };
+                        let task = crate::bridge::on_backend(&rt, async move {
+                            mgr.account(&key.account)?.set_room_avatar_for_me(&key.room, Some(&path)).await
+                        });
+                        let res = task.await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.composer_notice = Some(match res {
+                                Some(Ok(())) => "Your picture in this room changed.".into(),
+                                Some(Err(e)) => format!("Couldn't change it: {e}"),
+                                None => "Couldn't change it.".into(),
+                            });
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                    self.input.update(cx, |s, cx| s.set_value("", window, cx));
+                    save_draft(&self.summary.key, "");
+                    return true;
+                }
+            }
             "topic" => Box::pin(async move { mgr.account(&key.account)?.set_room_topic(&key.room, &arg).await }),
             "roomname" if !arg.is_empty() => {
                 Box::pin(async move { mgr.account(&key.account)?.set_room_name(&key.room, &arg).await })
@@ -299,7 +333,7 @@ impl ChatView {
             "help" => {
                 notice(
                     self,
-                    "Commands: /me, /shrug, /tableflip, /unflip, /lenny, /plain, /join, /invite, /nick, /myroomnick, /topic, \
+                    "Commands: /me, /shrug, /tableflip, /unflip, /lenny, /plain, /join, /invite, /nick, /myroomnick, /myroomavatar, /topic, \
                      /roomname, /leave, /ignore, /unignore. Start with // to send a slash.",
                 );
                 self.input.update(cx, |s, cx| s.set_value("", window, cx));
