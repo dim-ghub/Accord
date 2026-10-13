@@ -131,6 +131,34 @@ impl RoomTimeline {
         .boxed()
     }
 
+    /// Like [`Self::send_file`], reporting upload progress as a fraction (0–1). Dropping the
+    /// future cancels the upload.
+    pub async fn send_file_with_progress(
+        &self,
+        path: &Path,
+        caption: Option<String>,
+        progress: impl Fn(f32) + Send + 'static,
+    ) -> Result<()> {
+        let mime = mime_for(path);
+        let config = AttachmentConfig {
+            caption: caption.map(matrix_sdk::ruma::events::room::message::TextMessageEventContent::markdown),
+            ..Default::default()
+        };
+        let send = self.inner.send_attachment(path.to_owned(), mime, config);
+        let mut sub = send.subscribe_to_send_progress();
+        let watch = tokio::spawn(async move {
+            while let Some(p) = sub.next().await {
+                if p.total > 0 {
+                    progress(p.current as f32 / p.total as f32);
+                }
+            }
+        });
+        let res = send.into_future().await;
+        watch.abort();
+        res.map_err(Error::from)?;
+        Ok(())
+    }
+
     /// Send a read receipt for the latest event and clear the unread marker.
     pub fn mark_read<'a>(&'a self) -> futures_util::future::BoxFuture<'a, Result<bool>> {
         async move { Ok(self.inner.mark_as_read(ReceiptType::Read).await?) }.boxed()

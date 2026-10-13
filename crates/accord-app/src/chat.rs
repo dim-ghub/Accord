@@ -45,6 +45,15 @@ enum TimelineMsg {
 }
 
 /// One underlying room. A normal chat has one; a merged chat has one per member.
+/// A file on its way up.
+struct Upload {
+    id: u64,
+    name: String,
+    /// 0–1.
+    progress: f32,
+    abort: tokio::task::AbortHandle,
+}
+
 struct Source {
     key: RoomKey,
     network: Option<String>,
@@ -146,7 +155,7 @@ pub struct ChatView {
     composer_notice: Option<String>,
     notice_tx: mpsc::UnboundedSender<String>,
     /// Files being uploaded (names).
-    uploads: Vec<String>,
+    uploads: Vec<Upload>,
     emoji_open: Option<EmojiTarget>,
     emoji_query: Entity<InputState>,
     emoji_group: usize,
@@ -2090,21 +2099,51 @@ impl Render for ChatView {
             })));
         // Files on their way up, and the composer's notice line.
         let uploads = (!self.uploads.is_empty()).then(|| {
-            div().mx(px(12.)).mb(px(6.)).flex().flex_wrap().gap(px(6.)).children(self.uploads.iter().map(|name| {
+            div().mx(px(12.)).mb(px(6.)).flex().flex_wrap().gap(px(6.)).children(self.uploads.iter().map(|u| {
+                let id = u.id;
+                // The chip fills from the left as the file goes up.
                 div()
-                    .h(px(32.))
-                    .px(px(12.))
+                    .relative()
+                    .h(px(36.))
+                    .pl(px(14.))
+                    .pr(px(4.))
                     .rounded_full()
+                    .overflow_hidden()
                     .bg(c(SURFACE_HIER))
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .text_size(px(12.))
-                    .child(gpui_kit_material::prelude::LoadingIndicator::new(
-                        SharedString::from(format!("up-{name}")),
-                        "Uploading",
-                    ))
-                    .child(format!("Uploading {name}"))
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(gpui::relative(u.progress.clamp(0., 1.)))
+                            .rounded_full()
+                            .bg(c(ColorRole::PRIMARY_CONTAINER)),
+                    )
+                    .child(typo(div().relative().max_w(px(260.)).truncate(), TypeRole::LabelMedium).child(format!(
+                        "{} · {}%",
+                        u.name,
+                        (u.progress * 100.).round() as u32
+                    )))
+                    .child(
+                        div().relative().child(
+                            IconButton::new(
+                                SharedString::from(format!("up-cancel-{id}")),
+                                sym("close"),
+                                "Cancel upload",
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(i) = this.uploads.iter().position(|u| u.id == id) {
+                                    this.uploads.remove(i).abort.abort();
+                                    this.composer_notice = Some("Upload cancelled.".into());
+                                }
+                                cx.notify();
+                            })),
+                        ),
+                    )
             }))
         });
         let notice = self

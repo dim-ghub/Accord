@@ -387,18 +387,46 @@ impl ChatView {
     pub(super) fn send_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let src = self.send_target();
         let Some(tl) = self.sources[src].timeline.clone() else { return };
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         for path in paths {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            self.uploads.push(name.clone());
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let tl = tl.clone();
-            let task = crate::bridge::on_backend(&self.rt, async move { tl.send_file(&path, None).await });
+            let (ptx, mut prx) = futures::channel::mpsc::unbounded::<f32>();
+            let (done_tx, done_rx) = futures::channel::oneshot::channel();
+            let handle = self.rt.spawn(async move {
+                let res = tl
+                    .send_file_with_progress(&path, None, move |p| {
+                        let _ = ptx.unbounded_send(p);
+                    })
+                    .await;
+                let _ = done_tx.send(res);
+            });
+            self.uploads.push(super::Upload { id, name: name.clone(), progress: 0., abort: handle.abort_handle() });
+            // Progress (coalesced by the channel) until the upload ends.
             cx.spawn(async move |this, cx| {
-                let res = task.await;
-                let _ = this.update(cx, |this, cx| {
-                    if let Some(i) = this.uploads.iter().position(|n| *n == name) {
-                        this.uploads.remove(i);
+                while let Some(mut p) = futures::StreamExt::next(&mut prx).await {
+                    while let Ok(q) = prx.try_recv() {
+                        p = q;
                     }
-                    if let Some(Err(e)) = res {
+                    let alive = this.update(cx, |this, cx| {
+                        if let Some(u) = this.uploads.iter_mut().find(|u| u.id == id) {
+                            u.progress = p;
+                            cx.notify();
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            cx.spawn(async move |this, cx| {
+                // A cancelled upload drops the sender: nothing more to say.
+                let Ok(res) = done_rx.await else { return };
+                let _ = this.update(cx, |this, cx| {
+                    this.uploads.retain(|u| u.id != id);
+                    if let Err(e) = res {
                         this.composer_notice = Some(format!("Couldn't send {name}: {e}"));
                     }
                     cx.notify();
