@@ -56,6 +56,8 @@ pub struct RoomInfoView {
     banned: Vec<MemberInfo>,
     perms: RoomPermissions,
     settings: Option<RoomSettings>,
+    /// The level each action needs (see `Account::role_levels`).
+    levels: Vec<(String, i64)>,
     filter: Entity<InputState>,
     selected: Option<MemberInfo>,
     name: Entity<InputState>,
@@ -106,6 +108,7 @@ impl RoomInfoView {
             members: Vec::new(),
             banned: Vec::new(),
             perms: RoomPermissions::default(),
+            levels: Vec::new(),
             settings: None,
             filter,
             selected: None,
@@ -137,10 +140,11 @@ impl RoomInfoView {
                 a.banned(&key.room).await.unwrap_or_default(),
                 a.permissions(&key.room).await.unwrap_or_default(),
                 a.room_settings(&key.room).await.ok(),
+                a.role_levels(&key.room).await.unwrap_or_default(),
             ))
         });
         cx.spawn_in(window, async move |this, cx| {
-            if let Some(Ok((members, banned, perms, settings))) = task.await {
+            if let Some(Ok((members, banned, perms, settings, levels))) = task.await {
                 let _ = this.update_in(cx, |this, window, cx| {
                     if let Some(s) = &settings {
                         this.name.update(cx, |i, cx| i.set_value(s.name.clone(), window, cx));
@@ -150,6 +154,7 @@ impl RoomInfoView {
                     this.banned = banned;
                     this.perms = perms;
                     this.settings = settings;
+                    this.levels = levels;
                     cx.notify();
                 });
             }
@@ -680,6 +685,64 @@ impl RoomInfoView {
                     });
                 }),
         );
+
+        // Who can do what.
+        if !self.levels.is_empty() {
+            col = col.child(heading("Permissions"));
+            for (key, level) in &self.levels {
+                let label = match key.as_str() {
+                    "events_default" => "Send messages",
+                    "invite" => "Invite people",
+                    "kick" => "Remove people",
+                    "ban" => "Ban people",
+                    "redact" => "Delete others' messages",
+                    "room_name" => "Change the name",
+                    "room_topic" => "Change the topic",
+                    "room_avatar" => "Change the picture",
+                    "state_default" => "Change settings",
+                    "space_child" => "Manage rooms in a space",
+                    "users_default" => "New members are",
+                    _ => continue,
+                };
+                let roles: Vec<(String, String)> = {
+                    let mut v = vec![
+                        ("0".to_owned(), if key == "users_default" { "Members" } else { "Everyone" }.to_owned()),
+                        ("50".to_owned(), "Moderators".to_owned()),
+                        ("100".to_owned(), "Admins".to_owned()),
+                    ];
+                    if ![0, 50, 100].contains(level) {
+                        v.push((level.to_string(), format!("Level {level}")));
+                    }
+                    v
+                };
+                let (this, k) = (this.clone(), key.clone());
+                col = col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(typo(div().text_color(c(ON_VAR)), TypeRole::LabelLarge).child(label))
+                        .child(
+                            ConnectedButtonGroup::new(SharedString::from(format!("pl-{key}")), label)
+                                .options(roles)
+                                .selected(level.to_string())
+                                .full_width()
+                                .on_change(move |v, window, cx| {
+                                    let Ok(n) = v.parse::<i64>() else { return };
+                                    if !can_pl {
+                                        return;
+                                    }
+                                    let k = k.clone();
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.act("Permission changed", window, cx, move |a, room| {
+                                            Box::pin(async move { a.set_role_level(&room.room, &k, n).await })
+                                        });
+                                    });
+                                }),
+                        ),
+                );
+            }
+        }
 
         // Room version upgrade.
         if can_pl {

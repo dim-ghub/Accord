@@ -149,6 +149,52 @@ impl Account {
         Ok(())
     }
 
+    /// The power level each action needs, by key: `ban`, `invite`, `kick`, `redact`,
+    /// `events_default` (send messages), `state_default` (change settings), `users_default`
+    /// (new members' level), `room_name`, `room_avatar`, `room_topic`, `space_child`.
+    pub async fn role_levels(&self, room: &RoomId) -> Result<Vec<(String, i64)>> {
+        use matrix_sdk::room::power_levels::RoomPowerLevelChanges;
+        let pl = self.room(room)?.power_levels().await.map_err(Error::other)?;
+        let c = RoomPowerLevelChanges::from(pl);
+        let pairs = [
+            ("events_default", c.events_default),
+            ("invite", c.invite),
+            ("kick", c.kick),
+            ("ban", c.ban),
+            ("redact", c.redact),
+            ("room_name", c.room_name),
+            ("room_topic", c.room_topic),
+            ("room_avatar", c.room_avatar),
+            ("state_default", c.state_default),
+            ("space_child", c.space_child),
+            ("users_default", c.users_default),
+        ];
+        Ok(pairs.into_iter().filter_map(|(k, v)| v.map(|v| (k.to_owned(), v))).collect())
+    }
+
+    /// Change the level one action needs (keys as in [`Self::role_levels`]).
+    pub async fn set_role_level(&self, room: &RoomId, key: &str, level: i64) -> Result<()> {
+        use matrix_sdk::room::power_levels::RoomPowerLevelChanges;
+        let mut c = RoomPowerLevelChanges::new();
+        let slot = match key {
+            "ban" => &mut c.ban,
+            "invite" => &mut c.invite,
+            "kick" => &mut c.kick,
+            "redact" => &mut c.redact,
+            "events_default" => &mut c.events_default,
+            "state_default" => &mut c.state_default,
+            "users_default" => &mut c.users_default,
+            "room_name" => &mut c.room_name,
+            "room_avatar" => &mut c.room_avatar,
+            "room_topic" => &mut c.room_topic,
+            "space_child" => &mut c.space_child,
+            _ => return Err(Error::Invalid(format!("unknown permission {key}"))),
+        };
+        *slot = Some(level);
+        self.room(room)?.apply_power_level_changes(c).await?;
+        Ok(())
+    }
+
     /// Your display name in one room only.
     pub async fn set_room_nick(&self, room: &RoomId, name: &str) -> Result<()> {
         use matrix_sdk::ruma::events::room::member::{MembershipState, RoomMemberEventContent};
