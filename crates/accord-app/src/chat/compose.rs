@@ -367,6 +367,82 @@ impl ChatView {
         self.update_typing(false);
     }
 
+    /// Wrap the selection (or the cursor) in Markdown: `**bold**`, `_italic_`, and so on; line
+    /// formats (quote, lists) prefix each selected line.
+    pub(super) fn apply_format(&mut self, f: Format, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |s, cx| {
+            let text = s.value().to_string();
+            let range = s.selected_range();
+            let range = range.start.min(text.len())..range.end.min(text.len());
+            let sel = &text[range.clone()];
+            let (wrapped, inner) = match f {
+                Format::Bold => wrap(sel, "**", "**"),
+                Format::Italic => wrap(sel, "_", "_"),
+                Format::Strike => wrap(sel, "~~", "~~"),
+                Format::Code => wrap(sel, "`", "`"),
+                Format::Link => {
+                    let label = if sel.is_empty() { "text" } else { sel };
+                    let out = format!("[{label}](https://)");
+                    // Leave the cursor in the address.
+                    let at = out.len() - 1;
+                    (out, at..at)
+                }
+                Format::CodeBlock => wrap(sel, "```\n", "\n```"),
+                Format::Quote | Format::Bullets | Format::Numbers => {
+                    // Whole lines: extend the selection to line starts.
+                    let start = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
+                    let lines = &text[start..range.end];
+                    let out = lines
+                        .split('\n')
+                        .enumerate()
+                        .map(|(i, l)| match f {
+                            Format::Quote => format!("> {l}"),
+                            Format::Bullets => format!("- {l}"),
+                            _ => format!("{}. {l}", i + 1),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    s.set_selected_range(start..range.end, cx);
+                    let end = out.len();
+                    s.replace(out, window, cx);
+                    s.set_selected_range(start + end..start + end, cx);
+                    return;
+                }
+            };
+            s.replace(wrapped, window, cx);
+            s.set_selected_range(range.start + inner.start..range.start + inner.end, cx);
+        });
+        self.input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    /// The row of formatting buttons shown above the composer.
+    pub(super) fn render_format_bar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use gpui_kit_material::prelude::IconButton;
+        const BUTTONS: [(Format, &str, &str); 9] = [
+            (Format::Bold, "format_bold", "Bold (Ctrl+B)"),
+            (Format::Italic, "format_italic", "Italic (Ctrl+I)"),
+            (Format::Strike, "strikethrough_s", "Strikethrough"),
+            (Format::Code, "code", "Inline code"),
+            (Format::Link, "link", "Link"),
+            (Format::Quote, "format_quote", "Quote"),
+            (Format::Bullets, "format_list_bulleted", "Bulleted list"),
+            (Format::Numbers, "format_list_numbered", "Numbered list"),
+            (Format::CodeBlock, "data_object", "Code block"),
+        ];
+        enter(
+            div().mx(px(12.)).mb(px(6.)).p(px(2.)).rounded_full().bg(c(SURFACE_HI)).flex().flex_wrap().children(
+                BUTTONS.iter().map(|&(f, name, label)| {
+                    IconButton::new(SharedString::from(format!("fmt-{name}")), sym(name), label)
+                        .on_click(cx.listener(move |this, _, window, cx| this.apply_format(f, window, cx)))
+                }),
+            ),
+            "format-bar",
+            4.,
+        )
+        .into_any_element()
+    }
+
     /// Open the system file picker and send what is chosen.
     pub(super) fn pick_files(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
@@ -849,4 +925,27 @@ impl ChatView {
         }
         None
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Format {
+    Bold,
+    Italic,
+    Strike,
+    Code,
+    Link,
+    Quote,
+    Bullets,
+    Numbers,
+    CodeBlock,
+}
+
+/// Wrap `sel` in markers; returns the new text and where the original text sits in it.
+fn wrap(sel: &str, open: &str, close: &str) -> (String, std::ops::Range<usize>) {
+    // Already wrapped: unwrap instead (so the button toggles).
+    if sel.len() >= open.len() + close.len() && sel.starts_with(open) && sel.ends_with(close) {
+        let inner = &sel[open.len()..sel.len() - close.len()];
+        return (inner.to_owned(), 0..inner.len());
+    }
+    (format!("{open}{sel}{close}"), open.len()..open.len() + sel.len())
 }

@@ -156,6 +156,8 @@ pub struct ChatView {
     notice_tx: mpsc::UnboundedSender<String>,
     /// Files being uploaded (names).
     uploads: Vec<Upload>,
+    /// The formatting toolbar above the composer.
+    format_open: bool,
     emoji_open: Option<EmojiTarget>,
     emoji_query: Entity<InputState>,
     emoji_group: usize,
@@ -480,6 +482,7 @@ impl ChatView {
             composer_notice: None,
             notice_tx,
             uploads: Vec::new(),
+            format_open: false,
             emoji_open: None,
             emoji_query,
             emoji_group: 0,
@@ -2089,6 +2092,12 @@ impl Render for ChatView {
             })
             .children(target_chip)
             .child(div().flex_1().py(px(8.)).child(Textarea::new(&self.input).appearance(false)))
+            .child(IconButton::new("format", sym("text_format"), "Formatting").selected(self.format_open).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.format_open = !this.format_open;
+                    cx.notify();
+                }),
+            ))
             .child(IconButton::new("emoji", sym("mood"), "Emoji").on_click(cx.listener(|this, _, window, cx| {
                 if this.emoji_open.is_some() {
                     this.emoji_open = None;
@@ -2172,6 +2181,11 @@ impl Render for ChatView {
                         this.accept_suggestion(this.suggest_sel, window, cx);
                         cx.stop_propagation();
                     }
+                    "b" | "i" if k.modifiers.control || k.modifiers.platform => {
+                        let f = if k.key == "b" { compose::Format::Bold } else { compose::Format::Italic };
+                        this.apply_format(f, window, cx);
+                        cx.stop_propagation();
+                    }
                     "escape" => {
                         if !this.suggestions.is_empty() {
                             this.suggestions.clear();
@@ -2199,6 +2213,7 @@ impl Render for ChatView {
             .children(self.render_identity_warning(cx))
             .children(self.render_typing())
             .children(self.render_suggestions(cx))
+            .children(self.format_open.then(|| self.render_format_bar(cx)))
             .children(uploads)
             .children(notice)
             .children(banner)
