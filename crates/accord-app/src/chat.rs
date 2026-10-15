@@ -161,6 +161,8 @@ pub struct ChatView {
     emoji_open: Option<EmojiTarget>,
     emoji_query: Entity<InputState>,
     emoji_group: usize,
+    /// Custom emoji and sticker packs usable here.
+    packs: Vec<accord_core::EmotePack>,
     emoji_tone: emojis::SkinTone,
     /// Spoilers revealed, per message.
     revealed: HashMap<String, std::collections::HashSet<usize>>,
@@ -393,6 +395,20 @@ impl ChatView {
             .detach();
         }
 
+        // Custom emoji and sticker packs.
+        if thread_root.is_none() {
+            let (mgr, key) = (mgr.clone(), key.clone());
+            let task = on_backend(&rt, async move {
+                Ok::<_, accord_core::Error>(mgr.account(&key.account)?.emote_packs(&key.room).await)
+            });
+            cx.spawn(async move |this, cx| {
+                if let Some(Ok(packs)) = task.await {
+                    let _ = this.update(cx, |this, _| this.packs = packs);
+                }
+            })
+            .detach();
+        }
+
         // Members, for @-autocomplete.
         {
             let (mgr, key) = (mgr.clone(), key.clone());
@@ -486,6 +502,7 @@ impl ChatView {
             emoji_open: None,
             emoji_query,
             emoji_group: 0,
+            packs: Vec::new(),
             emoji_tone: emojis::SkinTone::Default,
             revealed: HashMap::new(),
             previews: HashMap::new(),
@@ -623,9 +640,14 @@ impl ChatView {
         cx.notify();
         let mgr = self.mgr.clone();
         let private_receipts = crate::prefs::Prefs::get(cx).private_receipts;
+        let emotes: Vec<(String, String)> = self
+            .packs
+            .iter()
+            .flat_map(|p| p.emotes.iter().filter(|e| e.emoticon).map(|e| (e.shortcode.clone(), e.url.clone())))
+            .collect();
         self.rt.spawn(async move {
             let res = match action {
-                Action::Send => tl.send_text(&text).await,
+                Action::Send => tl.send_text_with_emotes(&text, &emotes).await,
                 Action::Reply(id) => tl.reply_text(&text, id).await,
                 Action::Edit(id) => tl.edit_text(&id, &text).await,
             };

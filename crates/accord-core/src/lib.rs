@@ -16,6 +16,7 @@ pub mod beeper;
 pub mod bridge;
 mod client;
 mod config;
+mod emotes;
 mod encryption;
 mod error;
 mod inbox;
@@ -37,6 +38,7 @@ pub use account::{Account, AccountState, AccountSummary, MessageSendStatus, Sync
 pub use auth::{loopback_redirect, IdentityProvider, LoginMethods, PendingLogin, QrLoginStep};
 pub use beeper::BridgeStatus;
 pub use config::{BackendConfig, OAuthClientConfig, SyncPreference};
+pub use emotes::{html_with_emotes, Emote, EmotePack};
 pub use encryption::{EncryptionStatus, IdentityWarning, RecoveryStatus, SasEmoji, VerificationOutcome};
 pub use error::{Error, Result};
 pub use inbox::{AccountUnread, InboxFilter, NetworkSummary, RoomRead, UnifiedInbox, UnreadTotals};

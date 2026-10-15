@@ -186,16 +186,32 @@ impl ChatView {
                     insert: format!("[{alias}](https://matrix.to/#/{alias}) "),
                 })
                 .collect(),
-            _ => emojis::iter()
-                .filter(|e| e.shortcodes().any(|s| s.starts_with(&q)))
-                .take(8)
-                .map(|e| Suggestion {
-                    label: format!(":{}:", e.shortcode().unwrap_or_default()),
-                    detail: e.name().to_owned(),
-                    glyph: e.as_str().to_owned(),
-                    insert: format!("{} ", e.as_str()),
-                })
-                .collect(),
+            _ => {
+                // The room's custom emoji first, then Unicode.
+                let custom = self
+                    .packs
+                    .iter()
+                    .flat_map(|p| p.emotes.iter().filter(|e| e.emoticon).map(move |e| (p, e)))
+                    .filter(|(_, e)| e.shortcode.to_lowercase().starts_with(&q))
+                    .take(4)
+                    .map(|(p, e)| Suggestion {
+                        label: format!(":{}:", e.shortcode),
+                        detail: p.name.clone(),
+                        glyph: String::new(),
+                        insert: format!(":{}: ", e.shortcode),
+                    });
+                custom
+                    .chain(emojis::iter().filter(|e| e.shortcodes().any(|s| s.starts_with(&q))).take(8).map(|e| {
+                        Suggestion {
+                            label: format!(":{}:", e.shortcode().unwrap_or_default()),
+                            detail: e.name().to_owned(),
+                            glyph: e.as_str().to_owned(),
+                            insert: format!("{} ", e.as_str()),
+                        }
+                    }))
+                    .take(8)
+                    .collect()
+            }
         };
         let _ = cx;
     }
@@ -594,13 +610,103 @@ impl ChatView {
         cx.notify();
     }
 
+    /// A custom emoji goes in the composer as `:shortcode:` (sent as the image); a sticker is
+    /// sent straight away.
+    fn pick_custom(&mut self, e: accord_core::Emote, sticker: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.emoji_open = None;
+        if sticker {
+            let src = self.send_target();
+            if let Some(tl) = self.sources[src].timeline.clone() {
+                let tx = self.notice_tx.clone();
+                self.rt.spawn(async move {
+                    if let Err(err) = tl.send_sticker(&e).await {
+                        let _ = tx.unbounded_send(format!("Couldn't send the sticker: {err}"));
+                    }
+                });
+            }
+        } else {
+            self.input.update(cx, |s, cx| {
+                s.insert(format!(":{}: ", e.shortcode), window, cx);
+                s.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
     /// The emoji picker: search, recently used, the nine groups and a skin-tone choice.
     pub(super) fn render_emoji_picker(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         self.emoji_open.as_ref()?;
         let query = self.emoji_query.read(cx).value().to_string();
-        let (group, _, group_name) = GROUPS[self.emoji_group];
+        // Custom packs: emoji go in the composer; stickers send at once. Not for reactions.
+        let custom_ok = matches!(self.emoji_open, Some(EmojiTarget::Composer));
+        let has_emotes = custom_ok && self.packs.iter().any(|p| p.emotes.iter().any(|e| e.emoticon));
+        let has_stickers = custom_ok && self.packs.iter().any(|p| p.emotes.iter().any(|e| e.sticker));
+        let (custom_tab, sticker_tab) = (GROUPS.len(), GROUPS.len() + 1);
+        let tab = match self.emoji_group {
+            t if t == custom_tab && has_emotes => t,
+            t if t == sticker_tab && has_stickers => t,
+            t if t < GROUPS.len() => t,
+            _ => 0,
+        };
+        let (group, _, group_name) = GROUPS[tab.min(GROUPS.len() - 1)];
+        let q = query.trim().to_lowercase();
+        let account = self.summary.key.account;
+        let custom_grid = |stickers: bool, this: &Self, cx: &mut Context<Self>| {
+            let mut grid =
+                div().id("emoji-grid").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap(px(8.));
+            for pack in &this.packs {
+                let list: Vec<&accord_core::Emote> = pack
+                    .emotes
+                    .iter()
+                    .filter(|e| if stickers { e.sticker } else { e.emoticon })
+                    .filter(|e| q.is_empty() || e.shortcode.to_lowercase().contains(&q))
+                    .collect();
+                if list.is_empty() {
+                    continue;
+                }
+                grid = grid.child(
+                    typo(div().px(px(4.)).text_color(c(ON_VAR)), TypeRole::LabelMedium).child(pack.name.clone()),
+                );
+                let mut cells = div().flex().flex_wrap();
+                for e in list {
+                    let image = this.avatars.update(cx, |a, cx| a.get(account, Some(&e.url), cx));
+                    let size = if stickers { 84. } else { 40. };
+                    let pick = e.clone();
+                    cells = cells.child(
+                        gpui_kit_material::prelude::MaterialTooltip::plain(
+                            SharedString::from(format!("ce-tip-{}-{}", pack.name, e.shortcode)),
+                            format!(":{}:", e.shortcode),
+                        )
+                        .trigger(
+                            div()
+                                .id(SharedString::from(format!("ce-{}-{}", pack.name, e.shortcode)))
+                                .size(px(size))
+                                .p(px(4.))
+                                .rounded(px(12.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|d| d.bg(c(SELECTED)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.pick_custom(pick.clone(), stickers, window, cx)
+                                }))
+                                .child(match image {
+                                    Some(img) => gpui::img(img).size_full().into_any_element(),
+                                    None => typo(div().truncate(), TypeRole::LabelSmall)
+                                        .child(e.shortcode.clone())
+                                        .into_any_element(),
+                                }),
+                        ),
+                    );
+                }
+                grid = grid.child(cells);
+            }
+            grid
+        };
         let mut sections: Vec<(String, Vec<String>)> = Vec::new();
-        if query.trim().is_empty() {
+        if tab >= GROUPS.len() {
+        } else if query.trim().is_empty() {
             let recent = recent_emoji();
             if !recent.is_empty() {
                 sections.push(("Recently used".into(), recent));
@@ -609,7 +715,11 @@ impl ChatView {
         } else {
             sections.push(("Results".into(), emoji_matches(&query, group, self.emoji_tone)));
         }
-        let mut grid = div().id("emoji-grid").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap(px(8.));
+        let mut grid = if tab >= GROUPS.len() {
+            custom_grid(tab == sticker_tab, self, cx)
+        } else {
+            div().id("emoji-grid").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap(px(8.))
+        };
         for (title, list) in sections {
             grid = grid.child(typo(div().px(px(4.)).text_color(c(ON_VAR)), TypeRole::LabelMedium).child(title));
             let mut cells = div().flex().flex_wrap();
@@ -632,11 +742,19 @@ impl ChatView {
             }
             grid = grid.child(cells);
         }
-        let mut tabs = div().flex().gap(px(2.));
-        for (i, (_, ic, name)) in GROUPS.iter().enumerate() {
-            let selected = i == self.emoji_group;
+        let mut tabs = div().flex().flex_wrap().gap(px(2.));
+        let mut all_tabs: Vec<(usize, &str, &str)> =
+            GROUPS.iter().enumerate().map(|(i, (_, ic, name))| (i, *ic, *name)).collect();
+        if has_emotes {
+            all_tabs.push((custom_tab, "add_reaction", "Custom emoji"));
+        }
+        if has_stickers {
+            all_tabs.push((sticker_tab, "sticky_note_2", "Stickers"));
+        }
+        for (i, ic, name) in all_tabs {
+            let selected = i == tab;
             tabs = tabs.child(
-                gpui_kit_material::prelude::MaterialTooltip::plain(SharedString::from(format!("etab-tip-{i}")), *name)
+                gpui_kit_material::prelude::MaterialTooltip::plain(SharedString::from(format!("etab-tip-{i}")), name)
                     .trigger(
                         div()
                             .id(SharedString::from(format!("etab-{i}")))
