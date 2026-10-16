@@ -662,9 +662,19 @@ impl ChatView {
         if let Some(s) = &mut self.search {
             s.2 = true;
         }
-        let (mgr, key) = (self.mgr.clone(), self.sources[0].key.clone());
-        let task =
-            on_backend(&self.rt, async move { mgr.account(&key.account)?.search_messages(&key.room, &term).await });
+        let (mgr, key, encrypted) = (self.mgr.clone(), self.sources[0].key.clone(), self.summary.is_encrypted);
+        // Encrypted rooms are searched here (the server can't read them); others on the server,
+        // falling back to here if the server can't.
+        let task = on_backend(&self.rt, async move {
+            let a = mgr.account(&key.account)?;
+            if encrypted {
+                return a.search_local(&key.room, &term).await;
+            }
+            match a.search_messages(&key.room, &term).await {
+                Ok(hits) => Ok(hits),
+                Err(_) => a.search_local(&key.room, &term).await,
+            }
+        });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -683,7 +693,7 @@ impl ChatView {
         cx.notify();
     }
 
-    /// Message search dialog (server-side; the server cannot search encrypted rooms).
+    /// Message search dialog (on the server, or on this device for encrypted rooms).
     pub(super) fn render_search(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (field, hits, loading) = self.search.as_ref()?;
         let n = hits.len();
@@ -735,7 +745,7 @@ impl ChatView {
                         .when(encrypted, |d| {
                             d.child(
                                 typo(div().text_color(c(ON_VAR)), TypeRole::BodySmall)
-                                    .child("This room is encrypted, so your server can't search it. Only messages it can read will show."),
+                                    .child("Encrypted: searched on this device, through recent history (about the last thousand messages)."),
                             )
                         })
                         .when(*loading, |d| {

@@ -361,6 +361,46 @@ impl Account {
         Ok(out)
     }
 
+    /// Search messages on this device (works in encrypted rooms): the history already loaded,
+    /// then up to about a thousand older messages fetched for the purpose. Newest first.
+    pub async fn search_local(&self, room: &RoomId, term: &str) -> Result<Vec<SearchHit>> {
+        const WANT: usize = 50;
+        let term = term.trim().to_lowercase();
+        if term.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cache = self.client.event_cache().ok_or_else(|| Error::Other("no event cache".into()))?;
+        let (room_cache, _handles) = cache.room(room).await.map_err(Error::other)?;
+        let hit = |e: &matrix_sdk::deserialized_responses::TimelineEvent| -> Option<SearchHit> {
+            let v: serde_json::Value = e.raw().deserialize_as().ok()?;
+            if v["type"] != "m.room.message" || v["content"]["m.new_content"].is_object() {
+                return None;
+            }
+            let body = v["content"]["body"].as_str()?;
+            body.to_lowercase().contains(&term).then(|| SearchHit {
+                event_id: v["event_id"].as_str().unwrap_or_default().to_owned(),
+                sender: v["sender"].as_str().unwrap_or_default().to_owned(),
+                body: body.to_owned(),
+                timestamp_ms: v["origin_server_ts"].as_u64().unwrap_or_default(),
+            })
+        };
+        let mut out: Vec<SearchHit> =
+            room_cache.events().await.map_err(Error::other)?.iter().rev().filter_map(hit).collect();
+        let pagination = room_cache.pagination();
+        for _ in 0..10 {
+            if out.len() >= WANT {
+                break;
+            }
+            let Ok(page) = pagination.run_backwards_once(100).await else { break };
+            out.extend(page.events.iter().filter_map(hit));
+            if page.reached_start {
+                break;
+            }
+        }
+        out.truncate(WANT);
+        Ok(out)
+    }
+
     /// The homeserver's preview of a web link.
     pub async fn url_preview(&self, url: &str) -> Result<UrlPreview> {
         use matrix_sdk::ruma::api::client::authenticated_media::get_media_preview::v1::Request;
