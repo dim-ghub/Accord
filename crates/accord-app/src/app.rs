@@ -43,6 +43,18 @@ enum Server {
     Space(RoomKey),
 }
 
+/// One entry of the (virtualised) room list.
+#[derive(Clone, PartialEq)]
+enum PanelItem {
+    Label(String),
+    /// Index into `rooms`; the key guards against reordering.
+    Invite(usize, RoomKey, OuterCorners),
+    Room(usize, RoomKey, OuterCorners, bool),
+    /// Index into the space's `space_children`.
+    Child(usize, RoomKey, OuterCorners),
+    Bottom,
+}
+
 enum VerifyStage {
     Waiting,
     /// Waiting, with a QR code the other device can scan.
@@ -114,6 +126,10 @@ pub struct AppView {
     space_children: std::collections::HashMap<RoomKey, Vec<SpaceEntry>>,
     /// Bumped on every rail selection, so the panel's content plays its entrance.
     nav_gen: u64,
+    /// The room list: measured rows, only the visible ones built.
+    panel_list: gpui::ListState,
+    panel_items: Vec<PanelItem>,
+    panel_gen: u64,
     login: Option<(Entity<LoginView>, Subscription)>,
     create: Option<(Entity<CreateView>, Subscription)>,
     verify: Option<VerifyPrompt>,
@@ -344,6 +360,9 @@ impl AppView {
             tray,
             space_children: Default::default(),
             nav_gen: 0,
+            panel_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(400.)),
+            panel_items: Vec::new(),
+            panel_gen: 0,
             login: None,
             create: None,
             verify: None,
@@ -1656,23 +1675,124 @@ impl AppView {
     }
 
     /// A titled M3 Expressive segmented group: rows 2 px apart, outer corners rounded.
-    fn room_group(
-        &self,
-        title: &str,
-        rooms: &[&RoomSummary],
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let n = rooms.len();
-        div().flex().flex_col().when(n > 0, |d| {
-            d.child(section_label(title.to_owned())).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .children(rooms.iter().enumerate().map(|(i, r)| self.room_row(r, list_corners(i, n), window, cx))),
-            )
-        })
+    /// The room list's entries for the current view and filter.
+    fn build_panel_items(&self) -> Vec<PanelItem> {
+        let filter = self.filter;
+        let shown: Vec<(usize, &RoomSummary)> = self
+            .rooms
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| match filter {
+                RoomFilter::All => true,
+                RoomFilter::Unread => r.has_unread() || r.membership == accord_core::Membership::Invited,
+                RoomFilter::People => r.is_dm,
+                RoomFilter::Rooms => !r.is_dm,
+                RoomFilter::Favourites => r.is_favourite,
+                RoomFilter::Archived => true,
+            })
+            .collect();
+        let mut out = Vec::new();
+        let group = |out: &mut Vec<PanelItem>, title: &str, rooms: &[(usize, &RoomSummary)]| {
+            if rooms.is_empty() {
+                return;
+            }
+            out.push(PanelItem::Label(title.to_owned()));
+            let n = rooms.len();
+            for (i, (ix, r)) in rooms.iter().enumerate() {
+                out.push(PanelItem::Room(*ix, r.key.clone(), list_corners(i, n), r.preview.is_some()));
+            }
+        };
+        let (invites, joined): (Vec<_>, Vec<_>) =
+            shown.into_iter().partition(|(_, r)| r.membership == accord_core::Membership::Invited);
+        if !invites.is_empty() {
+            out.push(PanelItem::Label(format!("Invites · {}", invites.len())));
+            let n = invites.len();
+            for (i, (ix, r)) in invites.iter().enumerate() {
+                out.push(PanelItem::Invite(*ix, r.key.clone(), list_corners(i, n)));
+            }
+        }
+        let favourites: Vec<_> = joined.iter().copied().filter(|(_, r)| r.is_favourite).collect();
+        let low: Vec<_> = joined.iter().copied().filter(|(_, r)| !r.is_favourite && r.is_low_priority).collect();
+        let rest: Vec<_> = joined.iter().copied().filter(|(_, r)| !r.is_favourite && !r.is_low_priority).collect();
+        group(&mut out, if matches!(self.server, Server::Bridge(_)) { "Pinned" } else { "Favourites" }, &favourites);
+        match &self.server {
+            Server::Home => {
+                let (dms, rooms): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(_, r)| r.is_dm);
+                group(&mut out, "Direct messages", &dms);
+                group(&mut out, "Rooms not in a space", &rooms);
+            }
+            Server::Bridge(_) => {
+                let (dms, groups): (Vec<_>, Vec<_>) =
+                    rest.into_iter().partition(|(_, r)| r.is_dm || r.joined_members <= 2);
+                group(&mut out, "Groups", &groups);
+                group(&mut out, "Direct messages", &dms);
+            }
+            Server::Space(k) => {
+                group(&mut out, "Rooms", &rest);
+                // The rest of the space's hierarchy.
+                if let Some(children) = self.space_children.get(k) {
+                    let subspaces: Vec<usize> =
+                        (0..children.len()).filter(|&i| children[i].is_space && children[i].key != *k).collect();
+                    let more: Vec<usize> =
+                        (0..children.len()).filter(|&i| !children[i].joined && !children[i].is_space).collect();
+                    for (title, entries) in [("Subspaces", subspaces), ("More rooms in this space", more)] {
+                        if entries.is_empty() {
+                            continue;
+                        }
+                        out.push(PanelItem::Label(title.to_owned()));
+                        let n = entries.len();
+                        for (i, ix) in entries.into_iter().enumerate() {
+                            out.push(PanelItem::Child(ix, children[ix].key.clone(), list_corners(i, n)));
+                        }
+                    }
+                }
+            }
+        }
+        group(&mut out, "Low priority", &low);
+        out.push(PanelItem::Bottom);
+        out
+    }
+
+    /// Rebuild the room list's entries when they changed (and go back to the top on a new view).
+    fn sync_panel_list(&mut self) {
+        let items = self.build_panel_items();
+        if items != self.panel_items {
+            self.panel_list.reset(items.len());
+            self.panel_items = items;
+        }
+        if self.panel_gen != self.nav_gen {
+            self.panel_gen = self.nav_gen;
+            self.panel_list.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: px(0.) });
+        }
+    }
+
+    fn render_panel_item(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(item) = self.panel_items.get(ix).cloned() else { return div().into_any_element() };
+        // Rows are 2 px apart; groups get a little more room.
+        match item {
+            PanelItem::Label(t) => section_label(t).into_any_element(),
+            PanelItem::Invite(i, key, corners) => match self.rooms.get(i).filter(|r| r.key == key).cloned() {
+                Some(r) => div().pb(px(2.)).child(self.invite_row(&r, corners, cx)).into_any_element(),
+                None => div().into_any_element(),
+            },
+            PanelItem::Room(i, key, corners, _) => match self.rooms.get(i).filter(|r| r.key == key).cloned() {
+                Some(r) => div().pb(px(2.)).child(self.room_row(&r, corners, window, cx)).into_any_element(),
+                None => div().into_any_element(),
+            },
+            PanelItem::Child(i, key, corners) => {
+                let entry = match &self.server {
+                    Server::Space(k) => {
+                        self.space_children.get(k).and_then(|c| c.get(i)).filter(|e| e.key == key).cloned()
+                    }
+                    _ => None,
+                };
+                match entry {
+                    Some(e) => div().pb(px(2.)).child(self.space_child_row(&e, corners, cx)).into_any_element(),
+                    None => div().into_any_element(),
+                }
+            }
+            PanelItem::Bottom => div().h(px(8.)).into_any_element(),
+        }
     }
 
     fn render_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1703,85 +1823,14 @@ impl AppView {
             }
         };
 
-        let mut list =
-            div().id("room-list").flex_1().overflow_y_scroll().px(px(8.)).pb(px(8.)).flex().flex_col().gap(px(4.));
-        // The filter chips narrow every view the same way.
+        let list = div().id("room-list").flex_1().min_h(px(0.)).px(px(8.)).child(
+            gpui::list(
+                self.panel_list.clone(),
+                cx.processor(|this, ix, window, cx| this.render_panel_item(ix, window, cx)),
+            )
+            .size_full(),
+        );
         let filter = self.filter;
-        let shown: Vec<&RoomSummary> = self
-            .rooms
-            .iter()
-            .filter(|r| match filter {
-                RoomFilter::All => true,
-                RoomFilter::Unread => r.has_unread() || r.membership == accord_core::Membership::Invited,
-                RoomFilter::People => r.is_dm,
-                RoomFilter::Rooms => !r.is_dm,
-                RoomFilter::Favourites => r.is_favourite,
-                RoomFilter::Archived => true,
-            })
-            .collect();
-        let (invites, joined): (Vec<&RoomSummary>, Vec<&RoomSummary>) =
-            shown.into_iter().partition(|r| r.membership == accord_core::Membership::Invited);
-        if !invites.is_empty() {
-            list = list.child(section_label(format!("Invites · {}", invites.len()))).child(
-                div().flex().flex_col().gap(px(2.)).children(
-                    invites.iter().enumerate().map(|(i, r)| self.invite_row(r, list_corners(i, invites.len()), cx)),
-                ),
-            );
-        }
-        let favourites: Vec<&RoomSummary> = joined.iter().copied().filter(|r| r.is_favourite).collect();
-        let low: Vec<&RoomSummary> = joined.iter().copied().filter(|r| !r.is_favourite && r.is_low_priority).collect();
-        let rest: Vec<&RoomSummary> =
-            joined.iter().copied().filter(|r| !r.is_favourite && !r.is_low_priority).collect();
-        list = list.child(self.room_group(
-            if matches!(self.server, Server::Bridge(_)) { "Pinned" } else { "Favourites" },
-            &favourites,
-            window,
-            cx,
-        ));
-        match &self.server {
-            Server::Home => {
-                let (dms, rooms): (Vec<&RoomSummary>, Vec<&RoomSummary>) = rest.into_iter().partition(|r| r.is_dm);
-                list = list.child(self.room_group("Direct messages", &dms, window, cx));
-                list = list.child(self.room_group("Rooms not in a space", &rooms, window, cx));
-            }
-            Server::Bridge(_) => {
-                let (dms, groups): (Vec<&RoomSummary>, Vec<&RoomSummary>) =
-                    rest.into_iter().partition(|r| r.is_dm || r.joined_members <= 2);
-                list = list.child(self.room_group("Groups", &groups, window, cx)).child(self.room_group(
-                    "Direct messages",
-                    &dms,
-                    window,
-                    cx,
-                ));
-            }
-            Server::Space(_) => {
-                list = list.child(self.room_group("Rooms", &rest, window, cx));
-                // The rest of the space's hierarchy.
-                if let Server::Space(k) = &self.server {
-                    if let Some(children) = self.space_children.get(k) {
-                        let subspaces: Vec<&SpaceEntry> =
-                            children.iter().filter(|e| e.is_space && e.key != *k).collect();
-                        let more: Vec<&SpaceEntry> = children.iter().filter(|e| !e.joined && !e.is_space).collect();
-                        for (title, entries) in [("Subspaces", subspaces), ("More rooms in this space", more)] {
-                            if entries.is_empty() {
-                                continue;
-                            }
-                            let n = entries.len();
-                            list = list.child(section_label(title)).child(
-                                div().flex().flex_col().gap(px(2.)).children(
-                                    entries
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(i, e)| self.space_child_row(e, list_corners(i, n), cx)),
-                                ),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        list = list.child(self.room_group("Low priority", &low, window, cx));
-
         let chip = |id: &'static str, label: &'static str, f: RoomFilter, this: gpui::WeakEntity<Self>| {
             FilterChip::new(id, label).selected(filter == f).on_toggle(move |on, _, cx| {
                 let _ = this.update(cx, |this, cx| {
@@ -2375,6 +2424,7 @@ impl Render for AppView {
         if let Some(key) = self.pending_open.take() {
             self.open_room(key, window, cx);
         }
+        self.sync_panel_list();
         // A newly opened conversation (or the empty state) fades and rises into the card.
         let main = match (&self.chat, &self.room) {
             (Some(chat), Some(key)) => card()
