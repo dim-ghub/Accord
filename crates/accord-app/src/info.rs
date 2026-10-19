@@ -610,6 +610,7 @@ impl RoomInfoView {
                         .supporting("People can find it when they explore your server")
                         .trailing(ListTrailing::Switch(s.published))
                         .container(SURFACE_HI)
+                        .segment([true; 4])
                         .on_click({
                             let this = this.clone();
                             let on = !s.published;

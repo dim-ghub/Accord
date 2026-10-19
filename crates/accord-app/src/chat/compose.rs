@@ -924,6 +924,7 @@ impl ChatView {
                                 ListItem::new("poll-multi", "Allow several answers")
                                     .trailing(ListTrailing::Switch(multiple))
                                     .container(SURFACE_HI)
+                                    .segment([true; 4])
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(d) = &mut this.poll_draft {
                                             d.multiple = !d.multiple;

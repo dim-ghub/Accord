@@ -335,6 +335,7 @@ impl SettingsView {
                             .supporting("Paused accounts keep their data but don't sync or notify")
                             .trailing(ListTrailing::Switch(enabled))
                             .container(SURFACE_HIER)
+                            .segment([true; 4])
                             .on_click({
                                 let this = cx.entity().downgrade();
                                 move |_, window, cx| {
@@ -566,6 +567,7 @@ impl SettingsView {
                     .supporting("Asks the server to hide what you sent from people who join later")
                     .trailing(ListTrailing::Switch(erase))
                     .container(SURFACE_HI)
+                    .segment([true; 4])
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.erase = !this.erase;
                         cx.notify();
@@ -998,23 +1000,31 @@ impl SettingsView {
             .flex_col()
             .gap(px(12.))
             .child(
-                ListItem::new("n-dnd", "Do not disturb")
-                    .supporting("No desktop notifications from any account")
-                    .trailing(ListTrailing::Switch(dnd))
-                    .container(SURFACE_HI)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let n = this.mgr.notifications();
-                        n.set_do_not_disturb(!n.do_not_disturb());
-                        cx.notify();
-                    })),
-            )
-            .child(
-                ListItem::new("n-sounds", "Notification sounds")
-                    .trailing(ListTrailing::Switch(sounds))
-                    .container(SURFACE_HI)
-                    .on_click(move |_, window, cx| {
-                        Prefs::update(window, cx, |p| p.notification_sounds = !p.notification_sounds)
-                    }),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        ListItem::new("n-dnd", "Do not disturb")
+                            .supporting("No desktop notifications from any account")
+                            .trailing(ListTrailing::Switch(dnd))
+                            .container(SURFACE_HI)
+                            .segment(list_corners(0, 2))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let n = this.mgr.notifications();
+                                n.set_do_not_disturb(!n.do_not_disturb());
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        ListItem::new("n-sounds", "Notification sounds")
+                            .trailing(ListTrailing::Switch(sounds))
+                            .container(SURFACE_HI)
+                            .segment(list_corners(1, 2))
+                            .on_click(move |_, window, cx| {
+                                Prefs::update(window, cx, |p| p.notification_sounds = !p.notification_sounds)
+                            }),
+                    ),
             )
             .children(self.account_picker(cx))
             .child(heading("Direct messages"))
@@ -1126,17 +1136,20 @@ impl SettingsView {
 
     fn chat_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = Prefs::get(cx).clone();
+        // Six switches in one segmented group.
         let toggle = |id: &'static str, title: &'static str, sub: &'static str, on: bool, f: fn(&mut Prefs)| {
+            let i = ["c-previews", "c-images", "c-receipts", "c-private", "c-typing"].iter().position(|x| *x == id);
             ListItem::new(id, title)
                 .supporting(sub)
                 .trailing(ListTrailing::Switch(on))
                 .container(SURFACE_HI)
+                .segment(list_corners(i.unwrap_or(0), 6))
                 .on_click(move |_, window, cx| Prefs::update(window, cx, f))
         };
         let mut col = div()
             .flex()
             .flex_col()
-            .gap(px(4.))
+            .gap(px(2.))
             .child(toggle(
                 "c-previews",
                 "Link previews",
@@ -1174,6 +1187,7 @@ impl SettingsView {
                     .supporting("Show people when you're online, on servers that support it")
                     .trailing(ListTrailing::Switch(on))
                     .container(SURFACE_HI)
+                    .segment(list_corners(5, 6))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         Prefs::update(window, cx, |p| p.share_presence = !on);
                         let mgr = this.mgr.clone();
@@ -1186,18 +1200,22 @@ impl SettingsView {
             });
         // Ignored people, per account.
         col = col
-            .child(typo(div().pt(px(16.)).text_color(c(PRIMARY)), TypeRole::TitleSmall).child("Ignored people"))
+            .child(
+                typo(div().pt(px(18.)).pb(px(2.)).text_color(c(PRIMARY)), TypeRole::TitleSmall).child("Ignored people"),
+            )
             .children(self.account_picker(cx));
         if self.data.ignored.is_empty() {
             col =
                 col.child(typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium).child("You aren't ignoring anyone."));
         }
-        for u in &self.data.ignored {
+        let n = self.data.ignored.len();
+        for (i, u) in self.data.ignored.iter().enumerate() {
             let u2 = u.clone();
             col = col.child(
                 ListItem::new(SharedString::from(format!("ign-{u}")), u.clone())
                     .trailing_text("Stop ignoring")
                     .container(SURFACE_HI)
+                    .segment(list_corners(i, n))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let u = u2.clone();
                         this.act("No longer ignored", window, cx, move |a| {
@@ -1257,21 +1275,31 @@ impl SettingsView {
             .flex_col()
             .gap(px(12.))
             .child(typo(div(), TypeRole::HeadlineSmall).child(format!("Accord {}", env!("CARGO_PKG_VERSION"))))
-            .child({
-                let on = Prefs::get(cx).autostart;
-                ListItem::new("about-autostart", "Start Accord when you log in")
-                    .trailing(ListTrailing::Switch(on))
-                    .container(SURFACE_HI)
-                    .on_click(|_, window, cx| Prefs::update(window, cx, |p| p.autostart = !p.autostart))
-            })
-            .child({
-                let on = Prefs::get(cx).start_minimised;
-                ListItem::new("about-minimised", "Start minimised")
-                    .supporting("Open in the background; the tray icon brings it back")
-                    .trailing(ListTrailing::Switch(on))
-                    .container(SURFACE_HI)
-                    .on_click(|_, window, cx| Prefs::update(window, cx, |p| p.start_minimised = !p.start_minimised))
-            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child({
+                        let on = Prefs::get(cx).autostart;
+                        ListItem::new("about-autostart", "Start Accord when you log in")
+                            .trailing(ListTrailing::Switch(on))
+                            .container(SURFACE_HI)
+                            .segment(list_corners(0, 2))
+                            .on_click(|_, window, cx| Prefs::update(window, cx, |p| p.autostart = !p.autostart))
+                    })
+                    .child({
+                        let on = Prefs::get(cx).start_minimised;
+                        ListItem::new("about-minimised", "Start minimised")
+                            .supporting("Open in the background; the tray icon brings it back")
+                            .trailing(ListTrailing::Switch(on))
+                            .container(SURFACE_HI)
+                            .segment(list_corners(1, 2))
+                            .on_click(|_, window, cx| {
+                                Prefs::update(window, cx, |p| p.start_minimised = !p.start_minimised)
+                            })
+                    }),
+            )
             .child(
                 typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium)
                     .child("A Material 3 Matrix client for several accounts at once, with Beeper bridges built in."),
