@@ -1308,7 +1308,7 @@ impl SettingsView {
 
     // ---- navigation --------------------------------------------------------------------------
 
-    fn render_nav(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_nav(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let q = self.search.read(cx).value().trim().to_lowercase();
         let matches = |e: &NavEntry| q.is_empty() || [e.2, e.3, e.4].iter().any(|t| t.to_lowercase().contains(&q));
         let mut list =
@@ -1328,6 +1328,14 @@ impl SettingsView {
             let mut col = div().flex().flex_col().gap(px(4.));
             for (i, &&(s, ic, name, sub, _)) in shown.iter().enumerate() {
                 let selected = s == self.section;
+                // The selected card rounds all its corners, as the selected room does.
+                let morph = tween(
+                    SharedString::from(format!("nav-morph-{name}")),
+                    if selected { 1. } else { 0. },
+                    MotionToken::FastSpatial,
+                    window,
+                    cx,
+                );
                 col = col.child(nav_item(
                     SharedString::from(format!("nav-{name}")),
                     ic,
@@ -1335,7 +1343,7 @@ impl SettingsView {
                     sub,
                     selected,
                     false,
-                    (i == 0, i + 1 == n),
+                    (i == 0, i + 1 == n, morph),
                     cx.listener(move |this, _, _, cx| {
                         this.section = s;
                         this.notice = None;
@@ -1359,7 +1367,7 @@ impl SettingsView {
                     &format!("Sign {label} out and remove it"),
                     false,
                     true,
-                    (true, true),
+                    (true, true, 0.),
                     cx.listener(move |this, _, _, cx| {
                         this.confirm = Some((
                             "Sign this account out and remove it from Accord? Its local data is deleted. \
@@ -1731,7 +1739,7 @@ fn nav_item(
     sub: &str,
     selected: bool,
     danger: bool,
-    (first, last): (bool, bool),
+    (first, last, morph): (bool, bool, f32),
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     let (bg, fg) = if selected {
@@ -1740,47 +1748,48 @@ fn nav_item(
         (ColorRole::SURFACE_CONTAINER, ON_VAR)
     };
     let (title_c, sub_c) = if danger { (DANGER, DANGER) } else { (ON, ON_VAR) };
-    shape(
-        div()
-            .id(id)
-            .w_full()
-            .min_h(px(64.))
-            .px(px(16.))
-            .py(px(12.))
-            .bg(c(bg))
-            .cursor_pointer()
-            .when(!selected, |d| d.hover(|s| s.bg(c(ColorRole::SURFACE_CONTAINER_HIGH))))
-            .flex()
-            .items_center()
-            .gap(px(16.))
-            .on_click(on_click)
-            .child(div().size(px(32.)).flex_none().flex().items_center().justify_center().child(icon(
-                ic,
-                24.,
-                if danger { DANGER } else { fg },
-            )))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        typo(div().truncate().text_color(c(title_c)), TypeRole::BodyLarge)
-                            .when(selected, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-                            .child(title.to_owned()),
-                    )
-                    .child(typo(div().truncate().text_color(c(sub_c)), TypeRole::BodyMedium).child(sub.to_owned())),
-            ),
-        first,
-        last,
-    )
-    .into_any_element()
+    let radius = |outer: bool| px(lerp(if outer { OUTER_R } else { INNER_R }, OUTER_R, morph));
+    div()
+        .id(id)
+        .w_full()
+        .min_h(px(64.))
+        .px(px(16.))
+        .py(px(12.))
+        .bg(c(bg))
+        .cursor_pointer()
+        .when(!selected, |d| d.hover(|s| s.bg(c(ColorRole::SURFACE_CONTAINER_HIGH))))
+        .flex()
+        .items_center()
+        .gap(px(16.))
+        .on_click(on_click)
+        .child(div().size(px(32.)).flex_none().flex().items_center().justify_center().child(icon(
+            ic,
+            24.,
+            if danger { DANGER } else { fg },
+        )))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    typo(div().truncate().text_color(c(title_c)), TypeRole::BodyLarge)
+                        .when(selected, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                        .child(title.to_owned()),
+                )
+                .child(typo(div().truncate().text_color(c(sub_c)), TypeRole::BodyMedium).child(sub.to_owned())),
+        )
+        .rounded_tl(radius(first))
+        .rounded_tr(radius(first))
+        .rounded_bl(radius(last))
+        .rounded_br(radius(last))
+        .into_any_element()
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = section_title(self.section);
         let body = match self.section {
             Section::Accounts => self.accounts_section(cx),
@@ -1833,7 +1842,7 @@ impl Render for SettingsView {
                     }),
                 ))
         });
-        let nav = self.render_nav(cx);
+        let nav = self.render_nav(window, cx);
         let notice = self.notice.clone().map(|n| {
             div().px(px(16.)).pt(px(16.)).child(
                 typo(
