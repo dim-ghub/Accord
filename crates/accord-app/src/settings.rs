@@ -1,15 +1,12 @@
 //! The Settings page: accounts, profile, encryption and sessions, notifications, appearance,
 //! chat behaviour, keyboard shortcuts and about.
 
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
 use accord_core::{AccountId, AccountManager, AccountState, AccountSummary, DeviceInfo, EncryptionStatus};
 use gpui::{div, prelude::*, px, AnyElement, Context, Entity, EventEmitter, SharedString, Window};
 use gpui_kit::component::input::InputState;
-use gpui_kit_material::{
-    prelude::*,
-    tokens::{shape::list_corners, typography::TypeRole},
-};
+use gpui_kit_material::{prelude::*, tokens::typography::TypeRole};
 use tokio::runtime::Handle;
 
 use crate::{
@@ -35,17 +32,6 @@ enum Section {
     Shortcuts,
     About,
 }
-
-const SECTIONS: [(Section, &str, &str); 8] = [
-    (Section::Accounts, "group", "Accounts"),
-    (Section::Profile, "person", "Profile"),
-    (Section::Security, "shield_lock", "Encryption & sessions"),
-    (Section::Notifications, "notifications", "Notifications"),
-    (Section::Appearance, "palette", "Appearance"),
-    (Section::Chat, "chat", "Chat"),
-    (Section::Shortcuts, "keyboard", "Keyboard shortcuts"),
-    (Section::About, "info", "About"),
-];
 
 /// Account colours offered for the rail dots and tags.
 const ACCOUNT_COLORS: [u32; 8] = [0x9C8CFF, 0x5BC0EB, 0x43A047, 0xF9A825, 0xF4511E, 0xE91E63, 0x26A69A, 0x8D6E63];
@@ -85,6 +71,8 @@ pub struct SettingsView {
     rename: Entity<InputState>,
     renaming: Option<String>,
     confirm: Option<(String, Confirmed)>,
+    /// Filters the navigation.
+    search: Entity<InputState>,
 }
 
 type Confirmed = Box<dyn Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>)>;
@@ -122,8 +110,10 @@ impl SettingsView {
             rename: input(cx, window),
             renaming: None,
             confirm: None,
+            search: cx.new(|cx| InputState::new(window, cx).placeholder("Search settings")),
             mgr,
         };
+        cx.observe(&this.search, |_, _, cx| cx.notify()).detach();
         this.load(window, cx);
         this
     }
@@ -189,6 +179,9 @@ impl SettingsView {
         .detach();
     }
 
+    // ---- sections ----------------------------------------------------------------------------
+
+    /// Which account a per-account page is about (only with more than one account).
     fn account_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.accounts.len() < 2 {
             return None;
@@ -196,31 +189,38 @@ impl SettingsView {
         let this = cx.entity().downgrade();
         let options: Vec<(String, String)> =
             self.accounts.iter().map(|a| (a.meta.id.to_string(), a.meta.label.clone())).collect();
-        Some(
-            ConnectedButtonGroup::new("settings-account", "Account")
-                .options(options)
-                .selected(self.account.map(|a| a.to_string()).unwrap_or_default())
-                .on_change(move |v, window, cx| {
-                    let v = v.to_string();
-                    let _ = this.update(cx, |this, cx| {
-                        this.account = this.accounts.iter().find(|a| a.meta.id.to_string() == v).map(|a| a.meta.id);
-                        this.data = AccountData::default();
-                        this.load(window, cx);
-                        cx.notify();
-                    });
-                })
-                .into_any_element(),
-        )
+        let picker = ConnectedButtonGroup::new("settings-account", "Account")
+            .options(options)
+            .selected(self.account.map(|a| a.to_string()).unwrap_or_default())
+            .on_change(move |v, window, cx| {
+                let v = v.to_string();
+                let _ = this.update(cx, |this, cx| {
+                    this.account = this.accounts.iter().find(|a| a.meta.id.to_string() == v).map(|a| a.meta.id);
+                    this.data = AccountData::default();
+                    this.load(window, cx);
+                    cx.notify();
+                });
+            });
+        Some(group(
+            None,
+            vec![card(
+                "picker-card",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(16.))
+                    .child(title_text("Account").flex_1())
+                    .child(picker)
+                    .into_any_element(),
+            )],
+        ))
     }
 
-    // ---- sections ----------------------------------------------------------------------------
-
     fn accounts_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut col = div().flex().flex_col().gap(px(16.));
         let n = self.accounts.len();
+        let mut rows = Vec::new();
         for (i, a) in self.accounts.iter().enumerate() {
             let id = a.meta.id;
-            let selected = Some(id) == self.account;
             let status = match &a.state {
                 AccountState::Syncing => "Online",
                 AccountState::Initialising => "Connecting",
@@ -229,179 +229,907 @@ impl SettingsView {
                 AccountState::Disabled => "Paused",
                 AccountState::Error(_) => "Error",
             };
-            let mut card = div()
-                .id(SharedString::from(format!("acct-{id}")))
-                .p(px(16.))
-                .rounded(px(24.))
-                .bg(c(SURFACE_HI))
+            let arrows = div()
                 .flex()
-                .flex_col()
-                .gap(px(12.))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if this.account != Some(id) {
-                        this.account = Some(id);
-                        this.load(window, cx);
-                        cx.notify();
-                    }
-                }))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .child(div().size(px(14.)).rounded_full().bg(hex(a.meta.color & 0xFFFFFF)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .child(typo(div(), TypeRole::TitleMedium).child(a.meta.label.clone()))
-                                .child(
-                                    typo(div().text_color(c(ON_VAR)), TypeRole::BodySmall)
-                                        .child(format!("{} · {status}", a.meta.user_id)),
-                                ),
-                        )
-                        .child(
-                            IconButton::new(SharedString::from(format!("up-{id}")), sym("arrow_upward"), "Move up")
-                                .disabled(i == 0)
-                                .on_click(
-                                    cx.listener(move |this, _, window, cx| this.move_account(id, -1, window, cx)),
-                                ),
-                        )
-                        .child(
-                            IconButton::new(
-                                SharedString::from(format!("down-{id}")),
-                                sym("arrow_downward"),
-                                "Move down",
-                            )
-                            .disabled(i + 1 == n)
-                            .on_click(cx.listener(move |this, _, window, cx| this.move_account(id, 1, window, cx))),
-                        ),
+                    IconButton::new(SharedString::from(format!("up-{id}")), sym("arrow_upward"), "Move up")
+                        .disabled(i == 0)
+                        .on_click(cx.listener(move |this, _, window, cx| this.move_account(id, -1, window, cx))),
+                )
+                .child(
+                    IconButton::new(SharedString::from(format!("down-{id}")), sym("arrow_downward"), "Move down")
+                        .disabled(i + 1 == n)
+                        .on_click(cx.listener(move |this, _, window, cx| this.move_account(id, 1, window, cx))),
                 );
-            if selected {
-                let enabled = a.meta.enabled;
-                card = card
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(div().flex_1().child(TextField::new("acct-label", &self.label).outlined().label("Name in Accord").w_full()))
-                            .child(MaterialButton::new("acct-label-save").variant(ButtonVariant::Tonal).child("Rename").on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    let label = this.label.read(cx).value().trim().to_owned();
-                                    this.update_meta(id, window, cx, move |m| m.label = label);
-                                }),
-                            )),
-                    )
-                    .child(div().flex().gap(px(8.)).children(ACCOUNT_COLORS.iter().map(|col| {
-                        let col = *col;
-                        let current = a.meta.color & 0xFFFFFF == col;
-                        div()
-                            .id(SharedString::from(format!("acol-{col:06x}")))
-                            .size(px(28.))
-                            .rounded_full()
-                            .bg(hex(col))
-                            .cursor_pointer()
-                            .when(current, |d| d.border_2().border_color(c(ON)))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.update_meta(id, window, cx, move |m| m.color = 0xFF00_0000 | col);
-                            }))
-                    })))
-                    .child(typo(div().text_color(c(PRIMARY)), TypeRole::TitleSmall).child("Notifications from this account"))
-                    .child({
-                        use accord_store::NotificationOverride as N;
-                        let this = cx.entity().downgrade();
-                        ConnectedButtonGroup::new("acct-notify", "Notifications from this account")
-                            .options([("default", "All"), ("mentions", "Mentions only"), ("off", "Off")])
-                            .selected(match a.meta.notifications {
-                                N::Default => "default",
-                                N::MentionsOnly => "mentions",
-                                N::Off => "off",
-                            })
-                            .full_width()
-                            .on_change(move |v, window, cx| {
-                                let n = match v.as_ref() {
-                                    "mentions" => N::MentionsOnly,
-                                    "off" => N::Off,
-                                    _ => N::Default,
-                                };
-                                let _ = this.update(cx, |this, cx| this.update_meta(id, window, cx, move |m| m.notifications = n));
-                            })
-                    })
-                    .child(
-                        ListItem::new("acct-enabled", "Keep this account signed in and syncing")
-                            .supporting("Paused accounts keep their data but don't sync or notify")
-                            .trailing(ListTrailing::Switch(enabled))
-                            .container(SURFACE_HIER)
-                            .segment([true; 4])
-                            .on_click({
-                                let this = cx.entity().downgrade();
-                                move |_, window, cx| {
-                                    let _ = this.update(cx, |this, cx| {
-                                        let mgr = this.mgr.clone();
-                                        this.spawn_mgr("Updated", window, cx, move || {
-                                            Box::pin(async move { mgr.set_enabled(&id, !enabled).await })
-                                        });
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(8.))
-                            .when_some(self.data.manage_url.clone(), |d, url| {
-                                d.child(
-                                    MaterialButton::new("acct-manage")
-                                        .variant(ButtonVariant::Tonal)
-                                        .icon(sym("open_in_new"))
-                                        .child("Manage account online")
-                                        .on_click(move |_, _, cx| cx.open_url(&url)),
-                                )
-                            })
-                            .child(
-                                MaterialButton::new("acct-verify")
-                                    .variant(ButtonVariant::Tonal)
-                                    .icon(sym("verified_user"))
-                                    .child("Verify this device")
-                                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(SettingsEvent::Verify(id)))),
-                            )
-                            .child(
-                                MaterialButton::new("acct-remove")
-                                    .variant(ButtonVariant::Outlined)
-                                    .icon(sym("logout"))
-                                    .child("Sign out and remove")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.confirm = Some((
-                                            "Sign this account out and remove it from Accord? Its local data is deleted. \
-                                             Without a recovery key, encrypted history may be unreadable after you sign in again."
-                                                .into(),
-                                            Box::new(move |this, window, cx| {
-                                                let mgr = this.mgr.clone();
-                                                this.account = None;
-                                                this.spawn_mgr("Signed out", window, cx, move || {
-                                                    Box::pin(async move { mgr.remove(&id, true).await })
-                                                });
-                                            }),
-                                        ));
-                                        cx.notify();
-                                    })),
-                            ),
-                    );
-            }
-            col = col.child(card);
+            rows.push(
+                Row::new(format!("acct-{id}"), a.meta.label.clone())
+                    .leading(div().size(px(14.)).rounded_full().bg(hex(a.meta.color & 0xFFFFFF)).into_any_element())
+                    .desc(format!("{} · {status}", a.meta.user_id))
+                    .controls(arrows.into_any_element())
+                    .selected(Some(id) == self.account)
+                    .on_click(handler(cx, move |this, window, cx| {
+                        if this.account != Some(id) {
+                            this.account = Some(id);
+                            this.load(window, cx);
+                            cx.notify();
+                        }
+                    })),
+            );
         }
-        col.child(
-            MaterialButton::new("acct-add")
-                .variant(ButtonVariant::Filled)
-                .icon(sym("person_add"))
-                .child("Add an account")
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::AddAccount))),
-        )
-        .into_any_element()
+        rows.push(
+            Row::new("acct-add", "Add an account")
+                .icon("person_add")
+                .desc("Matrix, matrix.org or Beeper")
+                .chevron()
+                .on_click(handler(cx, |_, _, cx| cx.emit(SettingsEvent::AddAccount))),
+        );
+        let mut page = page().child(group(Some("Your accounts"), rows));
+
+        let Some(a) = self.summary() else { return page.into_any_element() };
+        let id = a.meta.id;
+        let enabled = a.meta.enabled;
+        let color = a.meta.color & 0xFFFFFF;
+        let rename = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .child(TextField::new("acct-label", &self.label).outlined().label("Name in Accord").w_full()),
+            )
+            .child(MaterialButton::new("acct-label-save").variant(ButtonVariant::Tonal).child("Rename").on_click(
+                cx.listener(move |this, _, window, cx| {
+                    let label = this.label.read(cx).value().trim().to_owned();
+                    this.update_meta(id, window, cx, move |m| m.label = label);
+                }),
+            ));
+        let swatches = div().flex().gap(px(8.)).children(ACCOUNT_COLORS.iter().map(|col| {
+            let col = *col;
+            div()
+                .id(SharedString::from(format!("acol-{col:06x}")))
+                .size(px(28.))
+                .rounded_full()
+                .bg(hex(col))
+                .cursor_pointer()
+                .when(color == col, |d| d.border_2().border_color(c(ON)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.update_meta(id, window, cx, move |m| m.color = 0xFF00_0000 | col);
+                }))
+        }));
+        let notify = {
+            use accord_store::NotificationOverride as N;
+            let this = cx.entity().downgrade();
+            ConnectedButtonGroup::new("acct-notify", "Notifications from this account")
+                .options([("default", "All"), ("mentions", "Mentions only"), ("off", "Off")])
+                .selected(match a.meta.notifications {
+                    N::Default => "default",
+                    N::MentionsOnly => "mentions",
+                    N::Off => "off",
+                })
+                .full_width()
+                .on_change(move |v, window, cx| {
+                    let n = match v.as_ref() {
+                        "mentions" => N::MentionsOnly,
+                        "off" => N::Off,
+                        _ => N::Default,
+                    };
+                    let _ = this.update(cx, |this, cx| this.update_meta(id, window, cx, move |m| m.notifications = n));
+                })
+        };
+        let mut rows = vec![
+            card("acct-rename", rename.into_any_element()),
+            choice_card("acct-colour", "Colour", "Its dot on the rail and in lists", swatches.into_any_element()),
+            choice_card(
+                "acct-notify-card",
+                "Notifications",
+                "From every room of this account",
+                notify.into_any_element(),
+            ),
+            switch_row(
+                "acct-enabled",
+                "Keep signed in and syncing",
+                Some("Paused accounts keep their data but don't sync or notify"),
+                enabled,
+                handler(cx, move |this, window, cx| {
+                    let mgr = this.mgr.clone();
+                    this.spawn_mgr("Updated", window, cx, move || {
+                        Box::pin(async move { mgr.set_enabled(&id, !enabled).await })
+                    });
+                }),
+            ),
+        ];
+        if let Some(url) = self.data.manage_url.clone() {
+            rows.push(
+                Row::new("acct-manage", "Manage account online")
+                    .icon("open_in_new")
+                    .desc("Your server's account page")
+                    .chevron()
+                    .on_click(Rc::new(move |_, cx| cx.open_url(&url))),
+            );
+        }
+        rows.push(
+            Row::new("acct-verify", "Verify this device")
+                .icon("verified_user")
+                .desc("Compare emojis or scan a QR code with another device")
+                .chevron()
+                .on_click(handler(cx, move |_, _, cx| cx.emit(SettingsEvent::Verify(id)))),
+        );
+        rows.push(
+            Row::new("acct-remove", "Sign out and remove")
+                .icon("logout")
+                .desc("Deletes this account's local data")
+                .danger()
+                .on_click(handler(cx, move |this, _, cx| {
+                    this.confirm = Some((
+                        "Sign this account out and remove it from Accord? Its local data is deleted. \
+                         Without a recovery key, encrypted history may be unreadable after you sign in again."
+                            .into(),
+                        Box::new(move |this, window, cx| {
+                            let mgr = this.mgr.clone();
+                            this.account = None;
+                            this.spawn_mgr("Signed out", window, cx, move || {
+                                Box::pin(async move { mgr.remove(&id, true).await })
+                            });
+                        }),
+                    ));
+                    cx.notify();
+                })),
+        );
+        page = page.child(group(Some(&a.meta.label), rows));
+        page.into_any_element()
+    }
+
+    fn profile_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let name =
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(div().flex_1().child(
+                    TextField::new("profile-name", &self.display_name).outlined().label("Display name").w_full(),
+                ))
+                .child(MaterialButton::new("profile-save").variant(ButtonVariant::Tonal).child("Save").on_click(
+                    cx.listener(|this, _, window, cx| {
+                        let name = this.display_name.read(cx).value().trim().to_owned();
+                        this.act("Name changed", window, cx, move |a| {
+                            Box::pin(async move {
+                                a.set_display_name(Some(&name).filter(|n| !n.is_empty()).map(|s| s.as_str())).await
+                            })
+                        });
+                    }),
+                ));
+        let picture = Row::new("profile-avatar", "Change picture")
+            .icon("image")
+            .desc("Shown to everyone in every room")
+            .chevron()
+            .on_click(handler(cx, |_, window, cx| {
+                let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("Use as your picture".into()),
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Ok(Ok(Some(mut paths))) = rx.await {
+                        if let Some(path) = paths.pop() {
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                this.act("Picture changed", window, cx, move |a| {
+                                    Box::pin(async move { a.set_own_avatar(&path).await })
+                                });
+                            });
+                        }
+                    }
+                })
+                .detach();
+            }));
+        page()
+            .children(self.account_picker(cx))
+            .child(group(Some("Profile"), vec![card("profile-name-card", name.into_any_element()), picture]))
+            .children(self.account_controls(cx))
+            .into_any_element()
+    }
+
+    /// Password and deactivation. Browser-signed-in accounts (MAS) do both on the account page.
+    fn account_controls(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if let Some(url) = self.data.manage_url.clone() {
+            return vec![group(
+                Some("Account"),
+                vec![Row::new("profile-manage", "Open account page")
+                    .icon("open_in_new")
+                    .desc("Password, email, phone and closing your account")
+                    .chevron()
+                    .on_click(Rc::new(move |_, cx| cx.open_url(&url)))],
+            )];
+        }
+        let password = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(TextField::new("pw-current", &self.password).outlined().label("Current password").w_full())
+            .child(TextField::new("pw-new", &self.new_password).outlined().label("New password").w_full())
+            .child(TextField::new("pw-new2", &self.new_password2).outlined().label("New password again").w_full())
+            .child(div().flex().justify_end().child(
+                MaterialButton::new("pw-change").variant(ButtonVariant::Filled).child("Change password").on_click(
+                    cx.listener(|this, _, window, cx| {
+                        let current = this.password.read(cx).value().to_string();
+                        let (new, again) = (
+                            this.new_password.read(cx).value().to_string(),
+                            this.new_password2.read(cx).value().to_string(),
+                        );
+                        if new.is_empty() || new != again {
+                            this.notice = Some("The new passwords don't match.".into());
+                            cx.notify();
+                            return;
+                        }
+                        for f in [&this.password, &this.new_password, &this.new_password2] {
+                            f.update(cx, |s, cx| s.set_value("", window, cx));
+                        }
+                        this.act("Password changed", window, cx, move |a| {
+                            Box::pin(async move { a.change_password(&current, &new).await })
+                        });
+                    }),
+                ),
+            ));
+        vec![
+            group(Some("Password"), vec![card("pw-card", password.into_any_element())]),
+            group(
+                Some("Close account"),
+                vec![
+                    switch_row(
+                        "deact-erase",
+                        "Also erase my messages",
+                        Some("Asks the server to hide what you sent from people who join later"),
+                        self.erase,
+                        handler(cx, |this, _, cx| {
+                            this.erase = !this.erase;
+                            cx.notify();
+                        }),
+                    ),
+                    Row::new("deact", "Deactivate account")
+                        .icon("person_remove")
+                        .desc("For good: nobody can sign in to it again. Uses the current password above.")
+                        .danger()
+                        .on_click(handler(cx, |this, _, cx| {
+                            this.confirm = Some((
+                                "Deactivate this account for good? Nobody can sign in to it again, and its address \
+                                 can't be reused. Uses the current password above."
+                                    .into(),
+                                Box::new(|this, window, cx| {
+                                    let (Some(id), pass, erase) =
+                                        (this.account, this.password.read(cx).value().to_string(), this.erase)
+                                    else {
+                                        return;
+                                    };
+                                    this.password.update(cx, |s, cx| s.set_value("", window, cx));
+                                    let mgr = this.mgr.clone();
+                                    this.account = None;
+                                    this.spawn_mgr("Account deactivated", window, cx, move || {
+                                        Box::pin(async move {
+                                            mgr.account(&id)?.deactivate(&pass, erase).await?;
+                                            // The server already ended every session.
+                                            mgr.remove(&id, false).await
+                                        })
+                                    });
+                                }),
+                            ));
+                            cx.notify();
+                        })),
+                ],
+            ),
+        ]
+    }
+
+    fn security_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut p = page().children(self.account_picker(cx));
+        if let Some(s) = &self.data.status {
+            let line = |id: &'static str, ok: bool, yes: &'static str, no: &'static str| {
+                Row::new(id, if ok { yes } else { no })
+                    .leading(
+                        icon(if ok { "check_circle" } else { "error" }, 24., if ok { OK } else { WARN })
+                            .into_any_element(),
+                    )
+                    .plain()
+            };
+            p = p.child(group(
+                Some("Status"),
+                vec![
+                    line("st-device", s.device_verified, "This device is verified", "This device isn't verified yet"),
+                    line("st-backup", s.backup_enabled, "Key backup is on", "Key backup is off"),
+                    line(
+                        "st-xsign",
+                        s.cross_signing_complete,
+                        "Cross-signing is set up",
+                        "Cross-signing isn't complete",
+                    ),
+                ],
+            ));
+        }
+        let id = self.account;
+        p = p.child(group(
+            Some("Verification"),
+            vec![Row::new("sec-verify", "Verify with another device")
+                .icon("devices")
+                .desc("Compare emojis or scan a QR code")
+                .chevron()
+                .on_click(handler(cx, move |_, _, cx| {
+                    if let Some(id) = id {
+                        cx.emit(SettingsEvent::Verify(id));
+                    }
+                }))],
+        ));
+        let unlock = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(div().flex_1().child(
+                TextField::new("sec-recovery", &self.recovery).outlined().label("Recovery key or passphrase").w_full(),
+            ))
+            .child(MaterialButton::new("sec-unlock").variant(ButtonVariant::Tonal).child("Unlock").on_click(
+                cx.listener(|this, _, window, cx| {
+                    let key = this.recovery.read(cx).value().trim().to_owned();
+                    this.recovery.update(cx, |s, cx| s.set_value("", window, cx));
+                    this.act("Unlocked: encrypted history will load", window, cx, move |a| {
+                        Box::pin(async move { a.recover(&key).await })
+                    });
+                }),
+            ));
+        p = p.child(group(
+            Some("Recovery"),
+            vec![
+                card("sec-unlock-card", unlock.into_any_element()),
+                Row::new("sec-setup", "Set up recovery")
+                    .icon("key")
+                    .desc("Get a key that unlocks your encrypted history on new devices")
+                    .chevron()
+                    .on_click(handler(cx, |this, window, cx| this.make_key(false, window, cx))),
+                Row::new("sec-reset", "Reset recovery key")
+                    .icon("autorenew")
+                    .desc("Make a new key; the old one stops working")
+                    .chevron()
+                    .on_click(handler(cx, |this, _, cx| {
+                        this.confirm = Some((
+                            "Make a new recovery key? The old one stops working.".into(),
+                            Box::new(|this, window, cx| this.make_key(true, window, cx)),
+                        ));
+                        cx.notify();
+                    })),
+                Row::new("sec-reset-id", "Reset encryption")
+                    .icon("restart_alt")
+                    .desc("Only if you've lost every other device and your recovery key")
+                    .danger()
+                    .on_click(handler(cx, |this, _, cx| {
+                        this.confirm = Some((
+                            "Only if you've lost every other device and your recovery key. You get a new \
+                             identity and recovery key; messages you have no keys for stay unreadable, and \
+                             people who verified you will see a warning. Servers that ask for your password \
+                             use the one under Sessions."
+                                .into(),
+                            Box::new(|this, window, cx| this.reset_identity(window, cx)),
+                        ));
+                        cx.notify();
+                    })),
+            ],
+        ));
+        p = p.child(group(
+            Some("Room keys"),
+            vec![
+                card(
+                    "sec-pass-card",
+                    TextField::new("sec-pass", &self.passphrase)
+                        .outlined()
+                        .label("Passphrase for the key file")
+                        .w_full()
+                        .into_any_element(),
+                ),
+                Row::new("sec-export", "Export keys")
+                    .icon("upload")
+                    .desc("Save this device's room keys to a file")
+                    .chevron()
+                    .on_click(handler(cx, |this, window, cx| this.export_keys(window, cx))),
+                Row::new("sec-import", "Import keys")
+                    .icon("download")
+                    .desc("Load room keys from a file")
+                    .chevron()
+                    .on_click(handler(cx, |this, window, cx| this.import_keys(window, cx))),
+            ],
+        ));
+
+        // Sessions.
+        let mut rows = Vec::new();
+        for d in &self.data.devices {
+            let (id1, id2) = (d.id.clone(), d.id.clone());
+            if self.renaming.as_deref() == Some(d.id.as_str()) {
+                let field = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div().flex_1().child(
+                            TextField::new("rename-field", &self.rename).outlined().label("Session name").w_full(),
+                        ),
+                    )
+                    .child(MaterialButton::new("rename-save").variant(ButtonVariant::Tonal).child("Save").on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            let (name, id) = (this.rename.read(cx).value().trim().to_owned(), id1.clone());
+                            this.renaming = None;
+                            this.act("Renamed", window, cx, move |a| {
+                                Box::pin(async move { a.rename_device(&id, &name).await })
+                            });
+                        }),
+                    ));
+                rows.push(card(SharedString::from(format!("rename-{}", d.id)), field.into_any_element()));
+                continue;
+            }
+            let when = d
+                .last_seen_ms
+                .and_then(|ms| chrono::DateTime::from_timestamp_millis(ms as i64))
+                .map(|t| t.with_timezone(&chrono::Local).format("%e %b %Y").to_string())
+                .unwrap_or_default();
+            let name = d.name.clone().unwrap_or_else(|| d.id.clone());
+            let sub = [Some(d.id.clone()), d.last_seen_ip.clone(), Some(when)]
+                .into_iter()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let current = d.current;
+            let name2 = name.clone();
+            let buttons = div()
+                .flex()
+                .child(IconButton::new(SharedString::from(format!("rename-{}", d.id)), sym("edit"), "Rename").on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.renaming = Some(id1.clone());
+                        let n = name2.clone();
+                        this.rename.update(cx, |s, cx| s.set_value(n, window, cx));
+                        cx.notify();
+                    }),
+                ))
+                .when(!current, |r| {
+                    r.child(
+                        IconButton::new(SharedString::from(format!("signout-{}", d.id)), sym("logout"), "Sign out")
+                            .on_click(
+                                cx.listener(move |this, _, window, cx| this.sign_out_device(id2.clone(), window, cx)),
+                            ),
+                    )
+                });
+            rows.push(
+                Row::new(format!("dev-{}", d.id), if current { format!("{name} (this one)") } else { name })
+                    .icon(if current { "computer" } else { "devices" })
+                    .desc(sub)
+                    .controls(buttons.into_any_element())
+                    .plain(),
+            );
+        }
+        if self.data.manage_url.is_none() {
+            rows.push(card(
+                "sec-password-card",
+                TextField::new("sec-password", &self.password)
+                    .outlined()
+                    .label("Password (to sign out sessions or reset encryption)")
+                    .w_full()
+                    .into_any_element(),
+            ));
+        }
+        if !rows.is_empty() {
+            p = p.child(group(Some("Sessions"), rows));
+        }
+        p.into_any_element()
+    }
+
+    fn notifications_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        use accord_core::RoomNotificationMode as Mode;
+        let dnd = self.mgr.notifications().do_not_disturb();
+        let sounds = Prefs::get(cx).notification_sounds;
+        let this = cx.entity().downgrade();
+        let mode_group = |id: &'static str, one_to_one: bool, current: Option<Mode>| {
+            let this = this.clone();
+            ConnectedButtonGroup::new(id, "Default")
+                .options([("all", "All messages"), ("mentions", "Mentions"), ("mute", "Off")])
+                .selected(match current {
+                    Some(Mode::MentionsAndKeywordsOnly) => "mentions",
+                    Some(Mode::Mute) => "mute",
+                    _ => "all",
+                })
+                .full_width()
+                .on_change(move |v, window, cx| {
+                    let m = match v.as_ref() {
+                        "mentions" => Mode::MentionsAndKeywordsOnly,
+                        "mute" => Mode::Mute,
+                        _ => Mode::AllMessages,
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.act("Updated", window, cx, move |a| {
+                            Box::pin(async move { a.set_default_notification_mode(one_to_one, m).await })
+                        });
+                    });
+                })
+                .into_any_element()
+        };
+        let mut chips = div().flex().flex_wrap().gap(px(8.));
+        for k in &self.data.keywords {
+            let k2 = k.clone();
+            chips = chips.child(InputChip::new(SharedString::from(format!("kw-{k}")), k.clone()).on_click(
+                cx.listener(move |this, _, window, cx| {
+                    let k = k2.clone();
+                    this.act("Keyword removed", window, cx, move |a| {
+                        Box::pin(async move { a.remove_keyword(&k).await })
+                    });
+                }),
+            ));
+        }
+        let add = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .child(TextField::new("n-keyword", &self.keyword).outlined().label("Add a keyword").w_full()),
+            )
+            .child(MaterialButton::new("n-keyword-add").variant(ButtonVariant::Tonal).child("Add").on_click(
+                cx.listener(|this, _, window, cx| {
+                    let k = this.keyword.read(cx).value().trim().to_owned();
+                    if k.is_empty() {
+                        return;
+                    }
+                    this.keyword.update(cx, |s, cx| s.set_value("", window, cx));
+                    this.act("Keyword added", window, cx, move |a| Box::pin(async move { a.add_keyword(&k).await }));
+                }),
+            ));
+        let keywords = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(title_text("Keywords"))
+            .child(desc_text("You're notified when these words are mentioned, in any room. Click one to remove it."))
+            .when(!self.data.keywords.is_empty(), |d| d.child(chips))
+            .child(add);
+        page()
+            .child(group(
+                Some("General"),
+                vec![
+                    switch_row(
+                        "n-dnd",
+                        "Do not disturb",
+                        Some("No desktop notifications from any account"),
+                        dnd,
+                        handler(cx, |this, _, cx| {
+                            let n = this.mgr.notifications();
+                            n.set_do_not_disturb(!n.do_not_disturb());
+                            cx.notify();
+                        }),
+                    ),
+                    switch_row(
+                        "n-sounds",
+                        "Notification sounds",
+                        Some("Play a sound with each notification"),
+                        sounds,
+                        Rc::new(|window, cx| {
+                            Prefs::update(window, cx, |p| p.notification_sounds = !p.notification_sounds)
+                        }),
+                    ),
+                ],
+            ))
+            .children(self.account_picker(cx))
+            .child(group(
+                Some("Defaults"),
+                vec![
+                    choice_card(
+                        "n-dm-card",
+                        "Direct messages",
+                        "What notifies you in one-to-one chats",
+                        mode_group("n-dm", true, self.data.dm_mode),
+                    ),
+                    choice_card(
+                        "n-group-card",
+                        "Group rooms",
+                        "What notifies you in rooms with more people",
+                        mode_group("n-group", false, self.data.group_mode),
+                    ),
+                ],
+            ))
+            .child(group(Some("Mentions"), vec![card("n-keywords-card", keywords.into_any_element())]))
+            .into_any_element()
+    }
+
+    fn appearance_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = Prefs::get(cx).clone();
+        let theme = ConnectedButtonGroup::new("a-theme", "Theme")
+            .options([("dark", "Dark"), ("light", "Light"), ("system", "System")])
+            .selected(match p.theme {
+                ThemeChoice::Dark => "dark",
+                ThemeChoice::Light => "light",
+                ThemeChoice::System => "system",
+            })
+            .full_width()
+            .on_change(|v, window, cx| {
+                let t = match v.as_ref() {
+                    "light" => ThemeChoice::Light,
+                    "system" => ThemeChoice::System,
+                    _ => ThemeChoice::Dark,
+                };
+                Prefs::update(window, cx, |p| p.theme = t);
+            });
+        let accents = div().flex().flex_wrap().gap(px(10.)).children(ACCENTS.iter().map(|(seed, name)| {
+            let seed = *seed;
+            let current = p.accent == seed;
+            MaterialTooltip::plain(SharedString::from(format!("accent-tip-{seed:06x}")), *name).trigger(
+                div()
+                    .id(SharedString::from(format!("accent-{seed:06x}")))
+                    .size(px(36.))
+                    .rounded_full()
+                    .bg(hex(seed))
+                    .cursor_pointer()
+                    .when(current, |d| d.border_2().border_color(c(ON)))
+                    .on_click(move |_, window, cx| Prefs::update(window, cx, |p| p.accent = seed)),
+            )
+        }));
+        let size = ConnectedButtonGroup::new("a-size", "Text size")
+            .options([("0.9", "Smaller"), ("1", "Default"), ("1.1", "Larger"), ("1.25", "Largest")])
+            .selected(match p.text_scale {
+                s if s < 0.95 => "0.9",
+                s if s < 1.05 => "1",
+                s if s < 1.2 => "1.1",
+                _ => "1.25",
+            })
+            .full_width()
+            .on_change(|v, window, cx| {
+                let s: f32 = v.parse().unwrap_or(1.);
+                Prefs::update(window, cx, |p| p.text_scale = s);
+            });
+        let layout = ConnectedButtonGroup::new("a-layout", "Message layout")
+            .options([("bubbles", "Bubbles"), ("compact", "Compact")])
+            .selected(if p.layout == Layout::Bubbles { "bubbles" } else { "compact" })
+            .full_width()
+            .on_change(|v, window, cx| {
+                let l = if v.as_ref() == "compact" { Layout::Compact } else { Layout::Bubbles };
+                Prefs::update(window, cx, |p| p.layout = l);
+            });
+        page()
+            .child(group(
+                Some("Theme"),
+                vec![
+                    choice_card("a-theme-card", "Theme", "Dark, light, or follow the system", theme.into_any_element()),
+                    choice_card(
+                        "a-accent-card",
+                        "Accent colour",
+                        "The colour every other colour is made from",
+                        accents.into_any_element(),
+                    ),
+                ],
+            ))
+            .child(group(
+                Some("Display"),
+                vec![
+                    choice_card(
+                        "a-size-card",
+                        "Text size",
+                        "For messages and the rest of Accord",
+                        size.into_any_element(),
+                    ),
+                    choice_card(
+                        "a-layout-card",
+                        "Message layout",
+                        "Bubbles, or everything on the left",
+                        layout.into_any_element(),
+                    ),
+                ],
+            ))
+            .into_any_element()
+    }
+
+    fn chat_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = Prefs::get(cx).clone();
+        let toggle = |id: &'static str, title: &'static str, sub: &'static str, on: bool, f: fn(&mut Prefs)| {
+            switch_row(id, title, Some(sub), on, Rc::new(move |window, cx| Prefs::update(window, cx, f)))
+        };
+        let on = p.share_presence;
+        let presence = switch_row(
+            "c-presence",
+            "Share online status",
+            Some("Show people when you're online, on servers that support it"),
+            on,
+            handler(cx, move |this, window, cx| {
+                Prefs::update(window, cx, |p| p.share_presence = !on);
+                let mgr = this.mgr.clone();
+                this.rt.spawn(async move {
+                    for a in mgr.accounts() {
+                        let _ = a.set_presence(!on).await;
+                    }
+                });
+            }),
+        );
+        let mut ignored: Vec<gpui::Stateful<gpui::Div>> = Vec::new();
+        for u in &self.data.ignored {
+            let u2 = u.clone();
+            ignored.push(
+                Row::new(format!("ign-{u}"), u.clone())
+                    .icon("person_off")
+                    .controls(
+                        MaterialButton::new(SharedString::from(format!("unign-{u}")))
+                            .variant(ButtonVariant::Text)
+                            .child("Stop ignoring")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let u = u2.clone();
+                                this.act("No longer ignored", window, cx, move |a| {
+                                    Box::pin(async move { a.unignore_user(&u).await })
+                                });
+                            }))
+                            .into_any_element(),
+                    )
+                    .plain(),
+            );
+        }
+        if ignored.is_empty() {
+            ignored.push(card("ign-none", desc_text("You aren't ignoring anyone.").into_any_element()));
+        }
+        page()
+            .child(group(
+                Some("Messages"),
+                vec![
+                    toggle(
+                        "c-previews",
+                        "Link previews",
+                        "Show a card for web links in messages",
+                        p.url_previews,
+                        |p| p.url_previews = !p.url_previews,
+                    ),
+                    toggle(
+                        "c-images",
+                        "Load images automatically",
+                        "Otherwise, click an image to load it",
+                        p.autoload_images,
+                        |p| p.autoload_images = !p.autoload_images,
+                    ),
+                ],
+            ))
+            .child(group(
+                Some("Privacy"),
+                vec![
+                    toggle("c-receipts", "Show read receipts", "Who has read up to a message", p.show_receipts, |p| {
+                        p.show_receipts = !p.show_receipts
+                    }),
+                    toggle(
+                        "c-private",
+                        "Private read receipts",
+                        "Others don't see what you've read",
+                        p.private_receipts,
+                        |p| p.private_receipts = !p.private_receipts,
+                    ),
+                    toggle(
+                        "c-typing",
+                        "Send typing notifications",
+                        "Let others see when you're typing",
+                        p.send_typing,
+                        |p| p.send_typing = !p.send_typing,
+                    ),
+                    presence,
+                ],
+            ))
+            .children(self.account_picker(cx))
+            .child(group(Some("Ignored people"), ignored))
+            .into_any_element()
+    }
+
+    fn shortcuts_section(&self) -> AnyElement {
+        const KEYS: [(&str, &str); 12] = [
+            ("Ctrl+K", "Jump to a conversation (any account)"),
+            ("Enter", "Send"),
+            ("Shift+Enter", "New line"),
+            ("Ctrl+B / Ctrl+I", "Bold / italic"),
+            ("Up", "Edit your last message (empty composer)"),
+            ("Escape", "Cancel reply or edit; close popups"),
+            ("Tab", "Accept an autocomplete suggestion"),
+            ("Ctrl+V", "Paste an image to send it"),
+            ("@ / # / :", "Autocomplete people, rooms and emoji"),
+            ("/", "Slash commands (type /help)"),
+            ("Right-click", "Room and message menus"),
+            ("Ctrl+click", "Open a link without asking"),
+        ];
+        let rows = KEYS
+            .iter()
+            .enumerate()
+            .map(|(i, (k, what))| {
+                Row::new(format!("key-{i}"), *what)
+                    .controls(
+                        typo(
+                            div()
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(px(8.))
+                                .bg(c(SURFACE_HIER))
+                                .font_family("monospace")
+                                .text_color(c(PRIMARY)),
+                            TypeRole::LabelLarge,
+                        )
+                        .child(*k)
+                        .into_any_element(),
+                    )
+                    .plain()
+            })
+            .collect();
+        page().child(group(Some("Keyboard shortcuts"), rows)).into_any_element()
+    }
+
+    fn about_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let data = self.mgr.config().paths.data.clone();
+        let logs = self.mgr.config().paths.log_dir();
+        let autostart = Prefs::get(cx).autostart;
+        let minimised = Prefs::get(cx).start_minimised;
+        page()
+            .child(group(
+                None,
+                vec![Row::new("about-version", format!("Accord {}", env!("CARGO_PKG_VERSION")))
+                    .icon("info")
+                    .desc("A Material 3 Matrix client for several accounts at once, with Beeper bridges built in.")
+                    .plain()],
+            ))
+            .child(group(
+                Some("Start-up"),
+                vec![
+                    switch_row(
+                        "about-autostart",
+                        "Start Accord when you log in",
+                        None,
+                        autostart,
+                        Rc::new(|window, cx| Prefs::update(window, cx, |p| p.autostart = !p.autostart)),
+                    ),
+                    switch_row(
+                        "about-minimised",
+                        "Start minimised",
+                        Some("Open in the background; the tray icon brings it back"),
+                        minimised,
+                        Rc::new(|window, cx| Prefs::update(window, cx, |p| p.start_minimised = !p.start_minimised)),
+                    ),
+                ],
+            ))
+            .child(group(
+                Some("Help & data"),
+                vec![
+                    Row::new("about-bug", "Report a bug")
+                        .icon("bug_report")
+                        .desc("Opens a new issue on GitHub")
+                        .chevron()
+                        .on_click(Rc::new(|_, cx| cx.open_url("https://github.com/dim-ghub/Accord/issues/new"))),
+                    Row::new("about-logs", "Open logs")
+                        .icon("description")
+                        .desc("Worth attaching to a bug report")
+                        .chevron()
+                        .on_click(Rc::new(move |_, _| {
+                            let _ = std::fs::create_dir_all(&logs);
+                            let _ = open::that_detached(&logs);
+                        })),
+                    Row::new("about-data", "Open data folder")
+                        .icon("folder_open")
+                        .desc("Accounts, preferences and the message cache")
+                        .chevron()
+                        .on_click(Rc::new(move |_, _| {
+                            let _ = open::that_detached(&data);
+                        })),
+                    Row::new("about-cache", "Clear image cache")
+                        .icon("cleaning_services")
+                        .desc("Images download again when they're next shown")
+                        .on_click(handler(cx, |this, _, cx| {
+                            let cache = this.mgr.config().paths.cache.clone();
+                            let removed = std::fs::read_dir(&cache)
+                                .map(|dir| {
+                                    dir.flatten()
+                                        .filter(|e| e.path().join("media").exists())
+                                        .filter_map(|e| std::fs::remove_dir_all(e.path().join("media")).ok())
+                                        .count()
+                                })
+                                .unwrap_or(0);
+                            this.notice = Some(if removed > 0 {
+                                "Image cache cleared".into()
+                            } else {
+                                "Nothing to clear".into()
+                            });
+                            cx.notify();
+                        })),
+                ],
+            ))
+            .into_any_element()
     }
 
     /// A call on the account manager (not one account); reloads afterwards.
@@ -453,162 +1181,6 @@ impl SettingsView {
         self.spawn_mgr("Reordered", window, cx, move || Box::pin(async move { mgr.reorder(&ids).await }));
     }
 
-    fn profile_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .children(self.account_picker(cx))
-            .child(TextField::new("profile-name", &self.display_name).outlined().label("Display name").w_full())
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(
-                        MaterialButton::new("profile-save").variant(ButtonVariant::Filled).child("Save name").on_click(
-                            cx.listener(|this, _, window, cx| {
-                                let name = this.display_name.read(cx).value().trim().to_owned();
-                                this.act("Name changed", window, cx, move |a| {
-                                    Box::pin(async move {
-                                        a.set_display_name(Some(&name).filter(|n| !n.is_empty()).map(|s| s.as_str()))
-                                            .await
-                                    })
-                                });
-                            }),
-                        ),
-                    )
-                    .child(
-                        MaterialButton::new("profile-avatar")
-                            .variant(ButtonVariant::Tonal)
-                            .icon(sym("image"))
-                            .child("Change picture")
-                            .on_click(cx.listener(|_, _, window, cx| {
-                                let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
-                                    files: true,
-                                    directories: false,
-                                    multiple: false,
-                                    prompt: Some("Use as your picture".into()),
-                                });
-                                cx.spawn_in(window, async move |this, cx| {
-                                    if let Ok(Ok(Some(mut paths))) = rx.await {
-                                        if let Some(path) = paths.pop() {
-                                            let _ = this.update_in(cx, |this, window, cx| {
-                                                this.act("Picture changed", window, cx, move |a| {
-                                                    Box::pin(async move { a.set_own_avatar(&path).await })
-                                                });
-                                            });
-                                        }
-                                    }
-                                })
-                                .detach();
-                            })),
-                    ),
-            )
-            .child(self.account_controls(cx))
-            .into_any_element()
-    }
-
-    /// Password and deactivation. Browser-signed-in accounts (MAS) do both on the account page.
-    fn account_controls(&self, cx: &mut Context<Self>) -> AnyElement {
-        let heading = |t: &str| typo(div().pt(px(8.)).text_color(c(PRIMARY)), TypeRole::TitleSmall).child(t.to_owned());
-        if let Some(url) = self.data.manage_url.clone() {
-            return div()
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .child(heading("Account"))
-                .child(
-                    typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium)
-                        .child("Your password, email, phone and account closure are on your server's account page."),
-                )
-                .child(
-                    MaterialButton::new("profile-manage")
-                        .variant(ButtonVariant::Tonal)
-                        .icon(sym("open_in_new"))
-                        .child("Open account page")
-                        .on_click(move |_, _, cx| cx.open_url(&url)),
-                )
-                .into_any_element();
-        }
-        let erase = self.erase;
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(heading("Password"))
-            .child(TextField::new("pw-current", &self.password).outlined().label("Current password").w_full())
-            .child(TextField::new("pw-new", &self.new_password).outlined().label("New password").w_full())
-            .child(TextField::new("pw-new2", &self.new_password2).outlined().label("New password again").w_full())
-            .child(div().flex().child(
-                MaterialButton::new("pw-change").variant(ButtonVariant::Filled).child("Change password").on_click(
-                    cx.listener(|this, _, window, cx| {
-                        let current = this.password.read(cx).value().to_string();
-                        let (new, again) = (
-                            this.new_password.read(cx).value().to_string(),
-                            this.new_password2.read(cx).value().to_string(),
-                        );
-                        if new.is_empty() || new != again {
-                            this.notice = Some("The new passwords don't match.".into());
-                            cx.notify();
-                            return;
-                        }
-                        for f in [&this.password, &this.new_password, &this.new_password2] {
-                            f.update(cx, |s, cx| s.set_value("", window, cx));
-                        }
-                        this.act("Password changed", window, cx, move |a| {
-                            Box::pin(async move { a.change_password(&current, &new).await })
-                        });
-                    }),
-                ),
-            ))
-            .child(heading("Close account"))
-            .child(
-                ListItem::new("deact-erase", "Also erase my messages")
-                    .supporting("Asks the server to hide what you sent from people who join later")
-                    .trailing(ListTrailing::Switch(erase))
-                    .container(SURFACE_HI)
-                    .segment([true; 4])
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.erase = !this.erase;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div().flex().child(
-                    MaterialButton::new("deact")
-                        .variant(ButtonVariant::Outlined)
-                        .icon(sym("person_remove"))
-                        .child("Deactivate account")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.confirm = Some((
-                                "Deactivate this account for good? Nobody can sign in to it again, and its address \
-                                 can't be reused. Uses the current password above."
-                                    .into(),
-                                Box::new(|this, window, cx| {
-                                    let (Some(id), pass, erase) =
-                                        (this.account, this.password.read(cx).value().to_string(), this.erase)
-                                    else {
-                                        return;
-                                    };
-                                    this.password.update(cx, |s, cx| s.set_value("", window, cx));
-                                    let mgr = this.mgr.clone();
-                                    this.account = None;
-                                    this.spawn_mgr("Account deactivated", window, cx, move || {
-                                        Box::pin(async move {
-                                            mgr.account(&id)?.deactivate(&pass, erase).await?;
-                                            // The server already ended every session.
-                                            mgr.remove(&id, false).await
-                                        })
-                                    });
-                                }),
-                            ));
-                            cx.notify();
-                        })),
-                ),
-            )
-            .into_any_element()
-    }
-
     /// Start encryption over: new identity, backup and recovery key.
     fn reset_identity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.account else { return };
@@ -648,226 +1220,6 @@ impl SettingsView {
             });
         })
         .detach();
-    }
-
-    fn security_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut col = div().flex().flex_col().gap(px(12.)).children(self.account_picker(cx));
-        let heading = |t: &str| typo(div().pt(px(8.)).text_color(c(PRIMARY)), TypeRole::TitleSmall).child(t.to_owned());
-        // Status.
-        if let Some(s) = &self.data.status {
-            let line = |ok: bool, text: &str| {
-                typo(div().flex().items_center().gap(px(8.)), TypeRole::BodyMedium)
-                    .child(icon(if ok { "check_circle" } else { "error" }, 18., if ok { OK } else { WARN }))
-                    .child(text.to_owned())
-            };
-            col = col
-                .child(heading("Status"))
-                .child(line(
-                    s.device_verified,
-                    if s.device_verified { "This device is verified" } else { "This device isn't verified yet" },
-                ))
-                .child(line(s.backup_enabled, if s.backup_enabled { "Key backup is on" } else { "Key backup is off" }))
-                .child(line(
-                    s.cross_signing_complete,
-                    if s.cross_signing_complete { "Cross-signing is set up" } else { "Cross-signing isn't complete" },
-                ));
-        }
-        let id = self.account;
-        col = col
-            .child(heading("Verify"))
-            .child(
-                MaterialButton::new("sec-verify")
-                    .variant(ButtonVariant::Tonal)
-                    .icon(sym("devices"))
-                    .child("Verify with another device")
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        if let Some(id) = id {
-                            cx.emit(SettingsEvent::Verify(id));
-                        }
-                    })),
-            )
-            .child(heading("Recovery"))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div().flex_1().child(
-                            TextField::new("sec-recovery", &self.recovery)
-                                .outlined()
-                                .label("Recovery key or passphrase")
-                                .w_full(),
-                        ),
-                    )
-                    .child(MaterialButton::new("sec-unlock").variant(ButtonVariant::Filled).child("Unlock").on_click(
-                        cx.listener(|this, _, window, cx| {
-                            let key = this.recovery.read(cx).value().trim().to_owned();
-                            this.recovery.update(cx, |s, cx| s.set_value("", window, cx));
-                            this.act("Unlocked: encrypted history will load", window, cx, move |a| {
-                                Box::pin(async move { a.recover(&key).await })
-                            });
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .child(
-                        MaterialButton::new("sec-setup")
-                            .variant(ButtonVariant::Tonal)
-                            .child("Set up recovery")
-                            .on_click(cx.listener(|this, _, window, cx| this.make_key(false, window, cx))),
-                    )
-                    .child(
-                        MaterialButton::new("sec-reset")
-                            .variant(ButtonVariant::Outlined)
-                            .child("Reset recovery key")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirm = Some((
-                                    "Make a new recovery key? The old one stops working.".into(),
-                                    Box::new(|this, window, cx| this.make_key(true, window, cx)),
-                                ));
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        MaterialButton::new("sec-reset-id")
-                            .variant(ButtonVariant::Outlined)
-                            .icon(sym("restart_alt"))
-                            .child("Reset encryption")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirm = Some((
-                                    "Only if you've lost every other device and your recovery key. You get a new \
-                                     identity and recovery key; messages you have no keys for stay unreadable, and \
-                                     people who verified you will see a warning. Servers that ask for your password \
-                                     use the one under Sessions."
-                                        .into(),
-                                    Box::new(|this, window, cx| this.reset_identity(window, cx)),
-                                ));
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(heading("Room keys"))
-            .child(
-                TextField::new("sec-pass", &self.passphrase).outlined().label("Passphrase for the key file").w_full(),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(
-                        MaterialButton::new("sec-export")
-                            .variant(ButtonVariant::Tonal)
-                            .icon(sym("upload"))
-                            .child("Export keys")
-                            .on_click(cx.listener(|this, _, window, cx| this.export_keys(window, cx))),
-                    )
-                    .child(
-                        MaterialButton::new("sec-import")
-                            .variant(ButtonVariant::Tonal)
-                            .icon(sym("download"))
-                            .child("Import keys")
-                            .on_click(cx.listener(|this, _, window, cx| this.import_keys(window, cx))),
-                    ),
-            )
-            .child(heading("Sessions"));
-        let n = self.data.devices.len();
-        let mut list = div().flex().flex_col().gap(px(2.));
-        for (i, d) in self.data.devices.iter().enumerate() {
-            let r = |o: bool| px(if o { 16. } else { 4. });
-            let corners = list_corners(i, n);
-            let when = d
-                .last_seen_ms
-                .and_then(|ms| chrono::DateTime::from_timestamp_millis(ms as i64))
-                .map(|t| t.with_timezone(&chrono::Local).format("%e %b %Y").to_string())
-                .unwrap_or_default();
-            let (id1, id2) = (d.id.clone(), d.id.clone());
-            let renaming = self.renaming.as_deref() == Some(d.id.as_str());
-            let mut row = div()
-                .px(px(16.))
-                .py(px(10.))
-                .bg(c(SURFACE_HI))
-                .rounded_tl(r(corners[0]))
-                .rounded_tr(r(corners[1]))
-                .rounded_br(r(corners[2]))
-                .rounded_bl(r(corners[3]))
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .child(icon(if d.current { "computer" } else { "devices" }, 22., ON_VAR));
-            row = if renaming {
-                row.child(
-                    div()
-                        .flex_1()
-                        .child(TextField::new("rename-field", &self.rename).outlined().label("Session name").w_full()),
-                )
-                .child(
-                    MaterialButton::new("rename-save").variant(ButtonVariant::Tonal).child("Save").on_click(
-                        cx.listener(move |this, _, window, cx| {
-                            let (name, id) = (this.rename.read(cx).value().trim().to_owned(), id1.clone());
-                            this.renaming = None;
-                            this.act("Renamed", window, cx, move |a| {
-                                Box::pin(async move { a.rename_device(&id, &name).await })
-                            });
-                        }),
-                    ),
-                )
-            } else {
-                let name = d.name.clone().unwrap_or_else(|| d.id.clone());
-                let sub = [Some(d.id.clone()), d.last_seen_ip.clone(), Some(when)]
-                    .into_iter()
-                    .flatten()
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                let current = d.current;
-                let name2 = name.clone();
-                row.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .child(typo(div().truncate(), TypeRole::BodyLarge).child(if current {
-                            format!("{name} (this one)")
-                        } else {
-                            name
-                        }))
-                        .child(typo(div().truncate().text_color(c(ON_VAR)), TypeRole::BodySmall).child(sub)),
-                )
-                .child(IconButton::new(SharedString::from(format!("rename-{}", d.id)), sym("edit"), "Rename").on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        this.renaming = Some(id1.clone());
-                        let n = name2.clone();
-                        this.rename.update(cx, |s, cx| s.set_value(n, window, cx));
-                        cx.notify();
-                    }),
-                ))
-                .when(!current, |r| {
-                    r.child(
-                        IconButton::new(SharedString::from(format!("signout-{}", d.id)), sym("logout"), "Sign out")
-                            .on_click(
-                                cx.listener(move |this, _, window, cx| this.sign_out_device(id2.clone(), window, cx)),
-                            ),
-                    )
-                })
-            };
-            list = list.child(row);
-        }
-        col = col.child(list);
-        if self.data.manage_url.is_none() {
-            col = col.child(
-                TextField::new("sec-password", &self.password)
-                    .outlined()
-                    .label("Password (to sign out sessions or reset encryption)")
-                    .w_full(),
-            );
-        }
-        col.into_any_element()
     }
 
     fn make_key(&mut self, reset: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -954,442 +1306,482 @@ impl SettingsView {
         });
     }
 
-    fn notifications_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        use accord_core::RoomNotificationMode as Mode;
-        let heading = |t: &str| typo(div().pt(px(8.)).text_color(c(PRIMARY)), TypeRole::TitleSmall).child(t.to_owned());
-        let dnd = self.mgr.notifications().do_not_disturb();
-        let sounds = Prefs::get(cx).notification_sounds;
-        let this = cx.entity().downgrade();
-        let mode_group = |id: &'static str, one_to_one: bool, current: Option<Mode>| {
-            let this = this.clone();
-            ConnectedButtonGroup::new(id, "Default")
-                .options([("all", "All messages"), ("mentions", "Mentions"), ("mute", "Off")])
-                .selected(match current {
-                    Some(Mode::MentionsAndKeywordsOnly) => "mentions",
-                    Some(Mode::Mute) => "mute",
-                    _ => "all",
-                })
-                .full_width()
-                .on_change(move |v, window, cx| {
-                    let m = match v.as_ref() {
-                        "mentions" => Mode::MentionsAndKeywordsOnly,
-                        "mute" => Mode::Mute,
-                        _ => Mode::AllMessages,
-                    };
-                    let _ = this.update(cx, |this, cx| {
-                        this.act("Updated", window, cx, move |a| {
-                            Box::pin(async move { a.set_default_notification_mode(one_to_one, m).await })
-                        });
-                    });
-                })
-        };
-        let mut keywords = div().flex().flex_wrap().gap(px(8.));
-        for k in &self.data.keywords {
-            let k2 = k.clone();
-            keywords = keywords.child(InputChip::new(SharedString::from(format!("kw-{k}")), k.clone()).on_click(
-                cx.listener(move |this, _, window, cx| {
-                    let k = k2.clone();
-                    this.act("Keyword removed", window, cx, move |a| {
-                        Box::pin(async move { a.remove_keyword(&k).await })
-                    });
-                }),
-            ));
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        ListItem::new("n-dnd", "Do not disturb")
-                            .supporting("No desktop notifications from any account")
-                            .trailing(ListTrailing::Switch(dnd))
-                            .container(SURFACE_HI)
-                            .segment(list_corners(0, 2))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let n = this.mgr.notifications();
-                                n.set_do_not_disturb(!n.do_not_disturb());
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        ListItem::new("n-sounds", "Notification sounds")
-                            .trailing(ListTrailing::Switch(sounds))
-                            .container(SURFACE_HI)
-                            .segment(list_corners(1, 2))
-                            .on_click(move |_, window, cx| {
-                                Prefs::update(window, cx, |p| p.notification_sounds = !p.notification_sounds)
-                            }),
-                    ),
-            )
-            .children(self.account_picker(cx))
-            .child(heading("Direct messages"))
-            .child(mode_group("n-dm", true, self.data.dm_mode))
-            .child(heading("Group rooms"))
-            .child(mode_group("n-group", false, self.data.group_mode))
-            .child(heading("Keywords"))
-            .child(
-                typo(div().text_color(c(ON_VAR)), TypeRole::BodySmall)
-                    .child("You're notified when these words are mentioned, in any room. Click one to remove it."),
-            )
-            .child(keywords)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div().flex_1().child(
-                            TextField::new("n-keyword", &self.keyword).outlined().label("Add a keyword").w_full(),
-                        ),
-                    )
-                    .child(MaterialButton::new("n-keyword-add").variant(ButtonVariant::Tonal).child("Add").on_click(
-                        cx.listener(|this, _, window, cx| {
-                            let k = this.keyword.read(cx).value().trim().to_owned();
-                            if k.is_empty() {
-                                return;
-                            }
-                            this.keyword.update(cx, |s, cx| s.set_value("", window, cx));
-                            this.act("Keyword added", window, cx, move |a| {
-                                Box::pin(async move { a.add_keyword(&k).await })
-                            });
-                        }),
-                    )),
-            )
-            .into_any_element()
-    }
+    // ---- navigation --------------------------------------------------------------------------
 
-    fn appearance_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let p = Prefs::get(cx).clone();
-        let heading = |t: &str| typo(div().pt(px(8.)).text_color(c(PRIMARY)), TypeRole::TitleSmall).child(t.to_owned());
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(heading("Theme"))
-            .child(
-                ConnectedButtonGroup::new("a-theme", "Theme")
-                    .options([("dark", "Dark"), ("light", "Light"), ("system", "System")])
-                    .selected(match p.theme {
-                        ThemeChoice::Dark => "dark",
-                        ThemeChoice::Light => "light",
-                        ThemeChoice::System => "system",
-                    })
-                    .full_width()
-                    .on_change(|v, window, cx| {
-                        let t = match v.as_ref() {
-                            "light" => ThemeChoice::Light,
-                            "system" => ThemeChoice::System,
-                            _ => ThemeChoice::Dark,
-                        };
-                        Prefs::update(window, cx, |p| p.theme = t);
-                    }),
-            )
-            .child(heading("Accent colour"))
-            .child(div().flex().flex_wrap().gap(px(10.)).children(ACCENTS.iter().map(|(seed, name)| {
-                let seed = *seed;
-                let current = p.accent == seed;
-                MaterialTooltip::plain(SharedString::from(format!("accent-tip-{seed:06x}")), *name).trigger(
-                    div()
-                        .id(SharedString::from(format!("accent-{seed:06x}")))
-                        .size(px(36.))
-                        .rounded_full()
-                        .bg(hex(seed))
-                        .cursor_pointer()
-                        .when(current, |d| d.border_2().border_color(c(ON)))
-                        .on_click(move |_, window, cx| Prefs::update(window, cx, |p| p.accent = seed)),
-                )
-            })))
-            .child(heading("Text size"))
-            .child(
-                ConnectedButtonGroup::new("a-size", "Text size")
-                    .options([("0.9", "Smaller"), ("1", "Default"), ("1.1", "Larger"), ("1.25", "Largest")])
-                    .selected(match p.text_scale {
-                        s if s < 0.95 => "0.9",
-                        s if s < 1.05 => "1",
-                        s if s < 1.2 => "1.1",
-                        _ => "1.25",
-                    })
-                    .full_width()
-                    .on_change(|v, window, cx| {
-                        let s: f32 = v.parse().unwrap_or(1.);
-                        Prefs::update(window, cx, |p| p.text_scale = s);
-                    }),
-            )
-            .child(heading("Messages"))
-            .child(
-                ConnectedButtonGroup::new("a-layout", "Message layout")
-                    .options([("bubbles", "Bubbles"), ("compact", "Compact")])
-                    .selected(if p.layout == Layout::Bubbles { "bubbles" } else { "compact" })
-                    .full_width()
-                    .on_change(|v, window, cx| {
-                        let l = if v.as_ref() == "compact" { Layout::Compact } else { Layout::Bubbles };
-                        Prefs::update(window, cx, |p| p.layout = l);
-                    }),
-            )
-            .into_any_element()
-    }
-
-    fn chat_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let p = Prefs::get(cx).clone();
-        // Six switches in one segmented group.
-        let toggle = |id: &'static str, title: &'static str, sub: &'static str, on: bool, f: fn(&mut Prefs)| {
-            let i = ["c-previews", "c-images", "c-receipts", "c-private", "c-typing"].iter().position(|x| *x == id);
-            ListItem::new(id, title)
-                .supporting(sub)
-                .trailing(ListTrailing::Switch(on))
-                .container(SURFACE_HI)
-                .segment(list_corners(i.unwrap_or(0), 6))
-                .on_click(move |_, window, cx| Prefs::update(window, cx, f))
-        };
-        let mut col = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(toggle(
-                "c-previews",
-                "Link previews",
-                "Show a card for web links in messages",
-                p.url_previews,
-                |p| p.url_previews = !p.url_previews,
-            ))
-            .child(toggle(
-                "c-images",
-                "Load images automatically",
-                "Otherwise, click an image to load it",
-                p.autoload_images,
-                |p| p.autoload_images = !p.autoload_images,
-            ))
-            .child(toggle("c-receipts", "Show read receipts", "Who has read up to a message", p.show_receipts, |p| {
-                p.show_receipts = !p.show_receipts
-            }))
-            .child(toggle(
-                "c-private",
-                "Private read receipts",
-                "Others don't see what you've read",
-                p.private_receipts,
-                |p| p.private_receipts = !p.private_receipts,
-            ))
-            .child(toggle(
-                "c-typing",
-                "Send typing notifications",
-                "Let others see when you're typing",
-                p.send_typing,
-                |p| p.send_typing = !p.send_typing,
-            ))
-            .child({
-                let on = p.share_presence;
-                ListItem::new("c-presence", "Share online status")
-                    .supporting("Show people when you're online, on servers that support it")
-                    .trailing(ListTrailing::Switch(on))
-                    .container(SURFACE_HI)
-                    .segment(list_corners(5, 6))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        Prefs::update(window, cx, |p| p.share_presence = !on);
-                        let mgr = this.mgr.clone();
-                        this.rt.spawn(async move {
-                            for a in mgr.accounts() {
-                                let _ = a.set_presence(!on).await;
-                            }
-                        });
-                    }))
-            });
-        // Ignored people, per account.
-        col = col
-            .child(
-                typo(div().pt(px(18.)).pb(px(2.)).text_color(c(PRIMARY)), TypeRole::TitleSmall).child("Ignored people"),
-            )
-            .children(self.account_picker(cx));
-        if self.data.ignored.is_empty() {
-            col =
-                col.child(typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium).child("You aren't ignoring anyone."));
-        }
-        let n = self.data.ignored.len();
-        for (i, u) in self.data.ignored.iter().enumerate() {
-            let u2 = u.clone();
-            col = col.child(
-                ListItem::new(SharedString::from(format!("ign-{u}")), u.clone())
-                    .trailing_text("Stop ignoring")
-                    .container(SURFACE_HI)
-                    .segment(list_corners(i, n))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let u = u2.clone();
-                        this.act("No longer ignored", window, cx, move |a| {
-                            Box::pin(async move { a.unignore_user(&u).await })
-                        });
-                    })),
+    fn render_nav(&self, cx: &mut Context<Self>) -> AnyElement {
+        let q = self.search.read(cx).value().trim().to_lowercase();
+        let matches = |e: &NavEntry| q.is_empty() || [e.2, e.3, e.4].iter().any(|t| t.to_lowercase().contains(&q));
+        let mut list =
+            div().id("settings-nav").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().pb(px(16.));
+        let mut any = false;
+        for (title, entries) in NAV {
+            let shown: Vec<&NavEntry> = entries.iter().filter(|e| matches(e)).collect();
+            if shown.is_empty() {
+                continue;
+            }
+            any = true;
+            list = list.child(
+                typo(div().pl(px(16.)).pt(px(16.)).pb(px(8.)).text_color(c(PRIMARY)), TypeRole::LabelLarge)
+                    .child(title.to_string()),
             );
+            let n = shown.len();
+            let mut col = div().flex().flex_col().gap(px(4.));
+            for (i, &&(s, ic, name, sub, _)) in shown.iter().enumerate() {
+                let selected = s == self.section;
+                col = col.child(nav_item(
+                    SharedString::from(format!("nav-{name}")),
+                    ic,
+                    name,
+                    sub,
+                    selected,
+                    false,
+                    (i == 0, i + 1 == n),
+                    cx.listener(move |this, _, _, cx| {
+                        this.section = s;
+                        this.notice = None;
+                        cx.notify();
+                    }),
+                ));
+            }
+            list = list.child(col);
         }
-        col.into_any_element()
-    }
-
-    fn shortcuts_section(&self) -> AnyElement {
-        const KEYS: [(&str, &str); 10] = [
-            ("Ctrl+K", "Jump to a conversation (any account)"),
-            ("Enter", "Send"),
-            ("Shift+Enter", "New line"),
-            ("Up", "Edit your last message (empty composer)"),
-            ("Escape", "Cancel reply or edit; close popups"),
-            ("Tab", "Accept an autocomplete suggestion"),
-            ("Ctrl+V", "Paste an image to send it"),
-            ("@ / # / :", "Autocomplete people, rooms and emoji"),
-            ("/", "Slash commands (type /help)"),
-            ("Right-click", "Room and message menus"),
-        ];
+        if !any {
+            list = list.child(desc_text("No settings match.").pl(px(16.)).pt(px(16.)));
+        }
+        // Signing out sits apart, in the error colour.
+        if q.is_empty() {
+            let label = self.summary().map(|a| a.meta.label.clone()).unwrap_or_default();
+            if let Some(id) = self.account {
+                list = list.child(div().h(px(12.))).child(nav_item(
+                    "nav-signout".into(),
+                    "logout",
+                    "Sign out",
+                    &format!("Sign {label} out and remove it"),
+                    false,
+                    true,
+                    (true, true),
+                    cx.listener(move |this, _, _, cx| {
+                        this.confirm = Some((
+                            "Sign this account out and remove it from Accord? Its local data is deleted. \
+                             Without a recovery key, encrypted history may be unreadable after you sign in again."
+                                .into(),
+                            Box::new(move |this, window, cx| {
+                                let mgr = this.mgr.clone();
+                                this.account = None;
+                                this.spawn_mgr("Signed out", window, cx, move || {
+                                    Box::pin(async move { mgr.remove(&id, true).await })
+                                });
+                            }),
+                        ));
+                        cx.notify();
+                    }),
+                ));
+            }
+        }
         div()
+            .w(px(340.))
+            .flex_none()
+            .h_full()
+            .px(px(20.))
+            .pt(px(16.))
             .flex()
             .flex_col()
-            .gap(px(2.))
-            .children(KEYS.iter().enumerate().map(|(i, (k, what))| {
-                let r = |o: bool| px(if o { 16. } else { 4. });
-                let corners = list_corners(i, KEYS.len());
+            .child(
+                // A search pill, as in the reference design.
                 div()
+                    .h(px(56.))
+                    .flex_none()
                     .px(px(16.))
-                    .py(px(10.))
-                    .bg(c(SURFACE_HI))
-                    .rounded_tl(r(corners[0]))
-                    .rounded_tr(r(corners[1]))
-                    .rounded_br(r(corners[2]))
-                    .rounded_bl(r(corners[3]))
+                    .rounded_full()
+                    .bg(c(SURFACE_HIER))
                     .flex()
                     .items_center()
-                    .gap(px(16.))
-                    .child(
-                        typo(div().w(px(120.)).font_family("monospace").text_color(c(PRIMARY)), TypeRole::LabelLarge)
-                            .child(*k),
-                    )
-                    .child(typo(div(), TypeRole::BodyMedium).child(*what))
-            }))
-            .into_any_element()
-    }
-
-    fn about_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let data = self.mgr.config().paths.data.clone();
-        let logs = self.mgr.config().paths.log_dir();
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(typo(div(), TypeRole::HeadlineSmall).child(format!("Accord {}", env!("CARGO_PKG_VERSION"))))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child({
-                        let on = Prefs::get(cx).autostart;
-                        ListItem::new("about-autostart", "Start Accord when you log in")
-                            .trailing(ListTrailing::Switch(on))
-                            .container(SURFACE_HI)
-                            .segment(list_corners(0, 2))
-                            .on_click(|_, window, cx| Prefs::update(window, cx, |p| p.autostart = !p.autostart))
-                    })
-                    .child({
-                        let on = Prefs::get(cx).start_minimised;
-                        ListItem::new("about-minimised", "Start minimised")
-                            .supporting("Open in the background; the tray icon brings it back")
-                            .trailing(ListTrailing::Switch(on))
-                            .container(SURFACE_HI)
-                            .segment(list_corners(1, 2))
-                            .on_click(|_, window, cx| {
-                                Prefs::update(window, cx, |p| p.start_minimised = !p.start_minimised)
-                            })
+                    .gap(px(12.))
+                    .child(icon("search", 24., ON_VAR))
+                    .child(div().flex_1().min_w(px(0.)).text_size(px(16.)).child({
+                        use gpui_kit::component::Sizable;
+                        gpui_kit::component::input::Input::new(&self.search).appearance(false).large()
+                    }))
+                    .when(!q.is_empty(), |d| {
+                        d.child(IconButton::new("settings-search-clear", sym("close"), "Clear").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.search.update(cx, |s, cx| s.set_value("", window, cx));
+                                cx.notify();
+                            },
+                        )))
                     }),
             )
-            .child(
-                typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium)
-                    .child("A Material 3 Matrix client for several accounts at once, with Beeper bridges built in."),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .child(
-                        MaterialButton::new("about-data")
-                            .variant(ButtonVariant::Tonal)
-                            .icon(sym("folder_open"))
-                            .child("Open data folder")
-                            .on_click(move |_, _, _| {
-                                let _ = open::that_detached(&data);
-                            }),
-                    )
-                    .child(
-                        MaterialButton::new("about-logs")
-                            .variant(ButtonVariant::Tonal)
-                            .icon(sym("description"))
-                            .child("Open logs")
-                            .on_click(move |_, _, _| {
-                                let _ = std::fs::create_dir_all(&logs);
-                                let _ = open::that_detached(&logs);
-                            }),
-                    )
-                    .child(
-                        MaterialButton::new("about-bug")
-                            .variant(ButtonVariant::Tonal)
-                            .icon(sym("bug_report"))
-                            .child("Report a bug")
-                            .on_click(|_, _, cx| cx.open_url("https://github.com/dim-ghub/Accord/issues/new")),
-                    )
-                    .child(
-                        MaterialButton::new("about-cache")
-                            .variant(ButtonVariant::Outlined)
-                            .icon(sym("cleaning_services"))
-                            .child("Clear image cache")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let cache = this.mgr.config().paths.cache.clone();
-                                let removed = std::fs::read_dir(&cache)
-                                    .map(|dir| {
-                                        dir.flatten()
-                                            .filter(|e| e.path().join("media").exists())
-                                            .filter_map(|e| std::fs::remove_dir_all(e.path().join("media")).ok())
-                                            .count()
-                                    })
-                                    .unwrap_or(0);
-                                this.notice = Some(if removed > 0 {
-                                    "Image cache cleared".into()
-                                } else {
-                                    "Nothing to clear".into()
-                                });
-                                cx.notify();
-                            })),
-                    ),
-            )
+            .child(div().h(px(8.)))
+            .child(list)
             .into_any_element()
     }
 }
 
+// ---- building blocks (Lampcord-style connected cards) ----------------------------------------
+
+/// (section, icon, title, one-line description, extra search words)
+type NavEntry = (Section, &'static str, &'static str, &'static str, &'static str);
+
+const NAV: [(&str, &[NavEntry]); 3] = [
+    (
+        "Your accounts",
+        &[
+            (
+                Section::Accounts,
+                "group",
+                "Accounts",
+                "Add, order, pause and remove accounts",
+                "sign in sign out beeper matrix rename colour pause remove verify",
+            ),
+            (
+                Section::Profile,
+                "person",
+                "Profile",
+                "Your name, picture and password",
+                "display name avatar picture password deactivate close account",
+            ),
+            (
+                Section::Security,
+                "shield_lock",
+                "Encryption & sessions",
+                "Verification, recovery and devices",
+                "verify recovery key backup sessions devices export import reset encryption",
+            ),
+        ],
+    ),
+    (
+        "App",
+        &[
+            (
+                Section::Notifications,
+                "notifications",
+                "Notifications",
+                "Control how you're notified",
+                "sounds do not disturb keywords mentions",
+            ),
+            (
+                Section::Appearance,
+                "palette",
+                "Appearance",
+                "Theme, colour, text size and layout",
+                "dark light accent bubbles compact",
+            ),
+            (
+                Section::Chat,
+                "forum",
+                "Chat",
+                "Previews, receipts and privacy",
+                "link images typing ignored online presence",
+            ),
+            (Section::Shortcuts, "keyboard", "Keyboard shortcuts", "Every key Accord knows", "keys hotkeys"),
+        ],
+    ),
+    (
+        "About",
+        &[(
+            Section::About,
+            "info",
+            "About",
+            "Version, start-up and help",
+            "autostart minimised logs bug report data folder cache images",
+        )],
+    ),
+];
+
+fn section_title(s: Section) -> &'static str {
+    NAV.iter().flat_map(|(_, e)| e.iter()).find(|e| e.0 == s).map(|e| e.2).unwrap_or_default()
+}
+
+const OUTER_R: f32 = 20.;
+const INNER_R: f32 = 5.;
+
+type Handler = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
+
+/// A click handler that runs on the settings view.
+fn handler(
+    cx: &mut Context<SettingsView>,
+    f: impl Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + 'static,
+) -> Handler {
+    let l = cx.listener(move |this, _: &(), window, cx| f(this, window, cx));
+    Rc::new(move |window, cx| l(&(), window, cx))
+}
+
+/// Connected corners: 20 at the ends of a group, 5 between its cards.
+fn shape<E: Styled>(el: E, first: bool, last: bool) -> E {
+    let r = |o: bool| px(if o { OUTER_R } else { INNER_R });
+    el.rounded_tl(r(first)).rounded_tr(r(first)).rounded_bl(r(last)).rounded_br(r(last))
+}
+
+/// A page: its groups, 16 apart.
+fn page() -> gpui::Div {
+    div().w_full().py(px(16.)).flex().flex_col().gap(px(16.))
+}
+
+/// A titled group of connected cards.
+fn group(title: Option<&str>, cards: Vec<gpui::Stateful<gpui::Div>>) -> AnyElement {
+    let n = cards.len();
+    div()
+        .px(px(16.))
+        .flex()
+        .flex_col()
+        .children(title.map(|t| {
+            typo(div().pl(px(16.)).pt(px(8.)).pb(px(12.)).text_color(c(PRIMARY)), TypeRole::TitleSmall)
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .child(t.to_owned())
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .children(cards.into_iter().enumerate().map(|(i, el)| shape(el, i == 0, i + 1 == n))),
+        )
+        .into_any_element()
+}
+
+fn title_text(t: impl Into<SharedString>) -> gpui::Div {
+    typo(div().text_color(c(ON)), TypeRole::TitleMedium).font_weight(gpui::FontWeight::MEDIUM).child(t.into())
+}
+
+fn desc_text(t: impl Into<SharedString>) -> gpui::Div {
+    typo(div().text_color(c(ON_VAR)), TypeRole::BodySmall).child(t.into())
+}
+
+/// A card of free content (fields, buttons) in a group.
+fn card(id: impl Into<SharedString>, content: AnyElement) -> gpui::Stateful<gpui::Div> {
+    div().id(id.into()).p(px(16.)).bg(c(ColorRole::SURFACE_CONTAINER)).child(content)
+}
+
+/// A card with a title, a description and a control under them (a button group, swatches).
+fn choice_card(
+    id: &'static str,
+    title: &'static str,
+    desc: &'static str,
+    control: AnyElement,
+) -> gpui::Stateful<gpui::Div> {
+    card(
+        id,
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(div().flex().flex_col().gap(px(2.)).child(title_text(title)).child(desc_text(desc)))
+            .child(control)
+            .into_any_element(),
+    )
+}
+
+/// A row with a switch; clicking anywhere on it toggles.
+fn switch_row(
+    id: &'static str,
+    title: &'static str,
+    desc: Option<&'static str>,
+    on: bool,
+    f: Handler,
+) -> gpui::Stateful<gpui::Div> {
+    let g = f.clone();
+    let switch = div()
+        .id(SharedString::from(format!("{id}-sw")))
+        // The switch handles its own click; the row mustn't toggle a second time.
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(
+            MaterialSwitch::new(SharedString::from(format!("{id}-switch")), title)
+                .show_label(false)
+                .checked(on)
+                .on_change(move |_, window, cx| g(window, cx)),
+        );
+    let mut row = Row::new(id, title).controls(switch.into_any_element());
+    if let Some(d) = desc {
+        row = row.desc(d);
+    }
+    row.on_click(f)
+}
+
+/// One settings row: icon, title, description, and something on the right.
+struct Row {
+    id: SharedString,
+    title: SharedString,
+    desc: Option<SharedString>,
+    leading: Option<AnyElement>,
+    icon: Option<&'static str>,
+    /// Shown on the right; clicks on it don't reach the row.
+    controls: Option<AnyElement>,
+    chevron: bool,
+    danger: bool,
+    selected: bool,
+}
+
+impl Row {
+    fn new(id: impl Into<SharedString>, title: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            desc: None,
+            leading: None,
+            icon: None,
+            controls: None,
+            chevron: false,
+            danger: false,
+            selected: false,
+        }
+    }
+
+    fn icon(mut self, name: &'static str) -> Self {
+        self.icon = Some(name);
+        self
+    }
+
+    fn leading(mut self, el: AnyElement) -> Self {
+        self.leading = Some(el);
+        self
+    }
+
+    fn desc(mut self, d: impl Into<SharedString>) -> Self {
+        self.desc = Some(d.into());
+        self
+    }
+
+    fn controls(mut self, el: AnyElement) -> Self {
+        self.controls = Some(el);
+        self
+    }
+
+    fn chevron(mut self) -> Self {
+        self.chevron = true;
+        self
+    }
+
+    /// Error colour (destructive actions).
+    fn danger(mut self) -> Self {
+        self.danger = true;
+        self
+    }
+
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn build(self, clickable: bool) -> gpui::Stateful<gpui::Div> {
+        let (bg, hover) = if self.selected {
+            (ColorRole::SECONDARY_CONTAINER, ColorRole::SECONDARY_CONTAINER)
+        } else {
+            (ColorRole::SURFACE_CONTAINER, ColorRole::SURFACE_CONTAINER_HIGH)
+        };
+        let fg = if self.danger { DANGER } else { ON };
+        let id = self.id.clone();
+        let leading = self.leading.or_else(|| {
+            self.icon.map(|name| icon(name, 24., if self.danger { DANGER } else { ON_VAR }).into_any_element())
+        });
+        div()
+            .id(self.id)
+            .w_full()
+            .min_h(px(56.))
+            .px(px(16.))
+            .py(px(14.))
+            .bg(c(bg))
+            .when(clickable, |d| d.cursor_pointer().hover(move |s| s.bg(c(hover))))
+            .flex()
+            .items_center()
+            .children(
+                leading.map(|l| {
+                    div().size(px(32.)).mr(px(12.)).flex_none().flex().items_center().justify_center().child(l)
+                }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(title_text(self.title).text_color(c(fg)))
+                    .children(
+                        self.desc.map(|d| desc_text(d).when(self.danger, |t| t.text_color(c(DANGER).opacity(0.8)))),
+                    ),
+            )
+            .children(self.controls.map(|el| {
+                div()
+                    .id(SharedString::from(format!("{id}-controls")))
+                    .ml(px(8.))
+                    .flex_none()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(el)
+            }))
+            .when(self.chevron, |d| d.child(div().ml(px(8.)).child(icon("chevron_right", 24., ON_VAR))))
+    }
+
+    /// A row you can click.
+    fn on_click(self, f: Handler) -> gpui::Stateful<gpui::Div> {
+        self.build(true).on_click(move |_, window, cx| f(window, cx))
+    }
+
+    /// A row that only shows something.
+    fn plain(self) -> gpui::Stateful<gpui::Div> {
+        self.build(false)
+    }
+}
+
+/// One entry of the settings navigation.
+#[allow(clippy::too_many_arguments)]
+fn nav_item(
+    id: SharedString,
+    ic: &'static str,
+    title: &str,
+    sub: &str,
+    selected: bool,
+    danger: bool,
+    (first, last): (bool, bool),
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let (bg, fg) = if selected {
+        (ColorRole::SECONDARY_CONTAINER, ColorRole::ON_SECONDARY_CONTAINER)
+    } else {
+        (ColorRole::SURFACE_CONTAINER, ON_VAR)
+    };
+    let (title_c, sub_c) = if danger { (DANGER, DANGER) } else { (ON, ON_VAR) };
+    shape(
+        div()
+            .id(id)
+            .w_full()
+            .min_h(px(64.))
+            .px(px(16.))
+            .py(px(12.))
+            .bg(c(bg))
+            .cursor_pointer()
+            .when(!selected, |d| d.hover(|s| s.bg(c(ColorRole::SURFACE_CONTAINER_HIGH))))
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .on_click(on_click)
+            .child(div().size(px(32.)).flex_none().flex().items_center().justify_center().child(icon(
+                ic,
+                24.,
+                if danger { DANGER } else { fg },
+            )))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        typo(div().truncate().text_color(c(title_c)), TypeRole::BodyLarge)
+                            .when(selected, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                            .child(title.to_owned()),
+                    )
+                    .child(typo(div().truncate().text_color(c(sub_c)), TypeRole::BodyMedium).child(sub.to_owned())),
+            ),
+        first,
+        last,
+    )
+    .into_any_element()
+}
+
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut nav = div().w(px(232.)).flex_none().p(px(12.)).flex().flex_col().gap(px(4.));
-        for (s, ic, name) in SECTIONS {
-            let selected = s == self.section;
-            nav = nav.child(
-                div()
-                    .id(SharedString::from(format!("nav-{name}")))
-                    .h(px(48.))
-                    .px(px(16.))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .cursor_pointer()
-                    .when(selected, |d| d.bg(c(ColorRole::SECONDARY_CONTAINER)))
-                    .hover(|d| d.bg(c(SURFACE_HIER)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.section = s;
-                        this.notice = None;
-                        cx.notify();
-                    }))
-                    .child(icon(ic, 22., if selected { ColorRole::ON_SECONDARY_CONTAINER } else { ON_VAR }))
-                    .child(typo(div(), TypeRole::LabelLarge).child(name)),
-            );
-        }
-        let title = SECTIONS.iter().find(|(s, _, _)| *s == self.section).map(|(_, _, n)| *n).unwrap_or_default();
+        let title = section_title(self.section);
         let body = match self.section {
             Section::Accounts => self.accounts_section(cx),
             Section::Profile => self.profile_section(cx),
@@ -1441,60 +1833,56 @@ impl Render for SettingsView {
                     }),
                 ))
         });
+        let nav = self.render_nav(cx);
+        let notice = self.notice.clone().map(|n| {
+            div().px(px(16.)).pt(px(16.)).child(
+                typo(
+                    div().p(px(16.)).rounded(px(20.)).bg(c(PRIMARY_CONT)).text_color(c(ON_PRIMARY_CONT)),
+                    TypeRole::BodyMedium,
+                )
+                .child(n),
+            )
+        });
         div()
             .size_full()
             .flex()
-            .rounded(px(28.))
-            .bg(c(SURFACE))
+            .rounded(px(32.))
+            .bg(c(BG))
             .child(nav)
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.))
+                    .h_full()
                     .flex()
                     .flex_col()
+                    .pr(px(12.))
+                    .pb(px(12.))
                     .child(
                         div()
-                            .h(px(64.))
+                            .h(px(80.))
                             .flex_none()
-                            .px(px(24.))
+                            .pl(px(32.))
+                            .pr(px(8.))
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .child(typo(div(), TypeRole::HeadlineSmall).child(title))
+                            .child(
+                                typo(div().flex_1().min_w(px(0.)).truncate(), TypeRole::HeadlineMedium)
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child(title),
+                            )
                             .child(
                                 IconButton::new("settings-close", sym("close"), "Close")
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Close))),
                             ),
                     )
-                    .child(
-                        div()
-                            .id("settings-scroll")
-                            .flex_1()
-                            .min_h(px(0.))
-                            .overflow_y_scroll()
-                            .px(px(24.))
-                            .pb(px(24.))
-                            .child(
-                                div()
-                                    .max_w(px(720.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(16.))
-                                    .children(self.notice.clone().map(|n| {
-                                        typo(
-                                            div()
-                                                .p(px(12.))
-                                                .rounded(px(16.))
-                                                .bg(c(PRIMARY_CONT))
-                                                .text_color(c(ON_PRIMARY_CONT)),
-                                            TypeRole::BodyMedium,
-                                        )
-                                        .child(n)
-                                    }))
-                                    .child(body),
-                            ),
-                    ),
+                    .child(div().flex_1().min_h(px(0.)).rounded(px(28.)).bg(c(SURFACE)).overflow_hidden().child(
+                        div().id("settings-scroll").size_full().overflow_y_scroll().children(notice).child(enter(
+                            div().w_full().child(body),
+                            ("settings-page", self.section as usize),
+                            12.,
+                        )),
+                    )),
             )
             .children(key_dialog)
             .children(confirm)
