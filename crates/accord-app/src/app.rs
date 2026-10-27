@@ -2581,24 +2581,36 @@ impl Render for AppView {
             .when_some(self.toast.clone(), |d, t| {
                 // Top centre; dismisses itself after the short duration (or with its close button).
                 let this = cx.entity().downgrade();
+                // A server asking for its terms to be accepted: link them, and stay until handled.
+                let consent = accord_core::consent_uri(&t);
+                let message = if consent.is_some() {
+                    "Your server wants you to accept its terms before you continue.".to_owned()
+                } else {
+                    t
+                };
+                let mut bar = Snackbar::new("toast", message).open(true).duration(if consent.is_some() {
+                    SnackbarDuration::Indefinite
+                } else {
+                    SnackbarDuration::Short
+                });
+                if let Some(url) = consent {
+                    bar = bar.action("Review terms", move |_, _, cx| cx.open_url(&url));
+                }
                 d.child(
                     div().absolute().top(px(16.)).left_0().right_0().flex().justify_center().child(
-                        Snackbar::new("toast", t)
-                            .open(true)
-                            .duration(SnackbarDuration::Short)
-                            .close(
-                                "Dismiss",
-                                cx.listener(|this, _, _, cx| {
-                                    this.toast = None;
-                                    cx.notify();
-                                }),
-                            )
-                            .on_dismiss(move |_, cx| {
-                                let _ = this.update(cx, |this, cx| {
-                                    this.toast = None;
-                                    cx.notify();
-                                });
+                        bar.close(
+                            "Dismiss",
+                            cx.listener(|this, _, _, cx| {
+                                this.toast = None;
+                                cx.notify();
                             }),
+                        )
+                        .on_dismiss(move |_, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                this.toast = None;
+                                cx.notify();
+                            });
+                        }),
                     ),
                 )
             })

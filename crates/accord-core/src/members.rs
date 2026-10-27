@@ -68,8 +68,19 @@ fn mime_for(path: &Path) -> mime::Mime {
 impl Account {
     /// Joined and invited members, admins first, then by name.
     pub async fn members(&self, room: &RoomId) -> Result<Vec<MemberInfo>> {
+        self.members_inner(room, true).await
+    }
+
+    /// Members already known on this device (lazy loading: people who have spoken or been
+    /// mentioned recently), without asking the server for the whole list. For very large rooms.
+    pub async fn members_known(&self, room: &RoomId) -> Result<Vec<MemberInfo>> {
+        self.members_inner(room, false).await
+    }
+
+    async fn members_inner(&self, room: &RoomId, fetch: bool) -> Result<Vec<MemberInfo>> {
         let r = self.room(room)?;
-        let list = r.members(RoomMemberships::JOIN | RoomMemberships::INVITE).await?;
+        let which = RoomMemberships::JOIN | RoomMemberships::INVITE;
+        let list = if fetch { r.members(which).await? } else { r.members_no_sync(which).await? };
         let mut out: Vec<MemberInfo> = list
             .iter()
             .map(|m| MemberInfo {

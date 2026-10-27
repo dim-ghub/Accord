@@ -244,6 +244,10 @@ impl RoomInfoView {
             .iter()
             .filter(|m| q.is_empty() || m.name().to_lowercase().contains(&q) || m.user_id.to_lowercase().contains(&q))
             .collect();
+        // Large rooms: build only the first rows; searching narrows to the rest.
+        const SHOW: usize = 200;
+        let more = shown.len().saturating_sub(SHOW);
+        let shown: Vec<&MemberInfo> = shown.into_iter().take(SHOW).collect();
         let n = shown.len();
         div()
             .flex()
@@ -294,6 +298,12 @@ impl RoomInfoView {
                     .gap(px(2.))
                     .children(shown.iter().enumerate().map(|(i, m)| self.member_row(m, list_corners(i, n), cx))),
             )
+            .when(more > 0, |d| {
+                d.child(
+                    typo(div().px(px(16.)).text_color(c(ON_VAR)), TypeRole::BodySmall)
+                        .child(format!("And {more} more. Search to find someone.")),
+                )
+            })
             .into_any_element()
     }
 

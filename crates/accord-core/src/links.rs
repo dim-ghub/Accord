@@ -141,3 +141,28 @@ mod tests {
         assert_eq!(parse_matrix_link("hello"), None);
     }
 }
+
+/// The terms page to accept when a server refuses a request with `M_CONSENT_NOT_GIVEN` (it puts
+/// the address in the error message, e.g. matrix.org's "You must review and agree to our terms
+/// and conditions at https://…").
+pub fn consent_uri(error: &str) -> Option<String> {
+    if !error.contains("M_CONSENT_NOT_GIVEN") && !error.to_lowercase().contains("terms and conditions") {
+        return None;
+    }
+    let start = error.find("https://").or_else(|| error.find("http://"))?;
+    let url: String = error[start..].chars().take_while(|c| !c.is_whitespace() && *c != '"').collect();
+    Some(url.trim_end_matches(['.', ',', ')', ']']).to_owned())
+}
+
+#[cfg(test)]
+mod consent_tests {
+    use super::consent_uri;
+
+    #[test]
+    fn finds_terms() {
+        let e = "the server returned an error: [403 / M_CONSENT_NOT_GIVEN] You must review and agree to our terms \
+                 and conditions at https://matrix.org/_matrix/consent?u=x&h=y.";
+        assert_eq!(consent_uri(e).as_deref(), Some("https://matrix.org/_matrix/consent?u=x&h=y"));
+        assert_eq!(consent_uri("[429 / M_LIMIT_EXCEEDED] slow down at https://x"), None);
+    }
+}

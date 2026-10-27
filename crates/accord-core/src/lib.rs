@@ -42,7 +42,7 @@ pub use emotes::{html_with_emotes, Emote, EmotePack};
 pub use encryption::{EncryptionStatus, IdentityWarning, RecoveryStatus, SasEmoji, VerificationOutcome};
 pub use error::{Error, Result};
 pub use inbox::{AccountUnread, InboxFilter, NetworkSummary, RoomRead, UnifiedInbox, UnreadTotals};
-pub use links::{parse_matrix_link, MatrixLink};
+pub use links::{consent_uri, parse_matrix_link, MatrixLink};
 pub use manager::{AccountManager, BackendEvent};
 pub use members::{MemberInfo, RoomPermissions, RoomSettings};
 pub use notifications::{

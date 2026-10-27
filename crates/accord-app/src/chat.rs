@@ -412,7 +412,16 @@ impl ChatView {
         // Members, for @-autocomplete.
         {
             let (mgr, key) = (mgr.clone(), key.clone());
-            let task = on_backend(&rt, async move { mgr.account(&key.account)?.members(&key.room).await });
+            // Huge rooms (thousands of people): only those already seen, not the whole list.
+            let big = summary.joined_members > 1000;
+            let task = on_backend(&rt, async move {
+                let a = mgr.account(&key.account)?;
+                if big {
+                    a.members_known(&key.room).await
+                } else {
+                    a.members(&key.room).await
+                }
+            });
             cx.spawn(async move |this, cx| {
                 if let Some(Ok(members)) = task.await {
                     let _ = this.update(cx, |this, _| this.members = members);
@@ -1586,7 +1595,14 @@ impl ChatView {
                     })),
             )
         });
-        // A message that failed to send: retry or give up.
+        // A message that failed to send: retry or give up. A server that wants its terms accepted
+        // first (matrix.org) says where.
+        let consent = match ev.send_state() {
+            Some(accord_core::matrix_sdk_ui::timeline::EventSendState::SendingFailed { error, .. }) => {
+                accord_core::consent_uri(&error.to_string())
+            }
+            _ => None,
+        };
         let failed =
             matches!(ev.send_state(), Some(accord_core::matrix_sdk_ui::timeline::EventSendState::SendingFailed { .. }))
                 .then(|| {
@@ -1598,7 +1614,19 @@ impl ChatView {
                         .items_center()
                         .gap(px(8.))
                         .mt(px(2.))
-                        .child(typo(div().text_color(c(DANGER)), TypeRole::LabelMedium).child("Couldn't send"))
+                        .child(typo(div().text_color(c(DANGER)), TypeRole::LabelMedium).child(if consent.is_some() {
+                            "Your server wants you to accept its terms first"
+                        } else {
+                            "Couldn't send"
+                        }))
+                        .when_some(consent.clone(), |d, url| {
+                            d.child(
+                                MaterialButton::new(SharedString::from(format!("terms-{key}")))
+                                    .variant(ButtonVariant::Tonal)
+                                    .child("Review terms")
+                                    .on_click(move |_, _, cx| cx.open_url(&url)),
+                            )
+                        })
                         .child(
                             MaterialButton::new(SharedString::from(format!("retry-{key}")))
                                 .variant(ButtonVariant::Text)
