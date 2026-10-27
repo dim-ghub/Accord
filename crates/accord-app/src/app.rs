@@ -2386,7 +2386,7 @@ fn run_room_action(mgr: &Arc<AccountManager>, rt: &Handle, key: RoomKey, action:
 }
 
 /// Accord's app icon (assets/logo), decoded once.
-fn logo_image() -> Arc<gpui::Image> {
+pub(crate) fn logo_image() -> Arc<gpui::Image> {
     static LOGO: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
     LOGO.get_or_init(|| {
         Arc::new(gpui::Image::from_bytes(

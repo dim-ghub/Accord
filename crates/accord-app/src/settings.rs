@@ -1055,35 +1055,58 @@ impl SettingsView {
     fn about_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let data = self.mgr.config().paths.data.clone();
         let logs = self.mgr.config().paths.log_dir();
-        let autostart = Prefs::get(cx).autostart;
-        let minimised = Prefs::get(cx).start_minimised;
+        let version = env!("CARGO_PKG_VERSION");
+        // Header: the mark, the name, the version and where it lives.
+        let header = div()
+            .id("about-header")
+            .p(px(24.))
+            .bg(c(ColorRole::SURFACE_CONTAINER))
+            .flex()
+            .items_center()
+            .gap(px(24.))
+            .child(gpui::img(crate::app::logo_image()).size(px(96.)).flex_none())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        typo(div().text_color(c(ON)), TypeRole::HeadlineMedium)
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child("Accord"),
+                    )
+                    .child(typo(div().text_color(c(PRIMARY)), TypeRole::LabelLarge).child(format!("Version {version}")))
+                    .child(desc_text(
+                        "A Material 3 Matrix client for several accounts at once, with Beeper bridges built in.",
+                    ))
+                    .child(
+                        div()
+                            .pt(px(8.))
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(
+                                MaterialButton::new("about-source")
+                                    .variant(ButtonVariant::Tonal)
+                                    .icon(sym("code"))
+                                    .child("Source code")
+                                    .on_click(|_, _, cx| cx.open_url("https://github.com/dim-ghub/Accord")),
+                            )
+                            .child(
+                                MaterialButton::new("about-licence")
+                                    .variant(ButtonVariant::Outlined)
+                                    .icon(sym("gavel"))
+                                    .child("GPL-3.0 licence")
+                                    .on_click(|_, _, cx| {
+                                        cx.open_url("https://github.com/dim-ghub/Accord/blob/main/LICENSE")
+                                    }),
+                            ),
+                    ),
+            );
         page()
-            .child(group(
-                None,
-                vec![Row::new("about-version", format!("Accord {}", env!("CARGO_PKG_VERSION")))
-                    .icon("info")
-                    .desc("A Material 3 Matrix client for several accounts at once, with Beeper bridges built in.")
-                    .plain()],
-            ))
-            .child(group(
-                Some("Start-up"),
-                vec![
-                    switch_row(
-                        "about-autostart",
-                        "Start Accord when you log in",
-                        None,
-                        autostart,
-                        Rc::new(|window, cx| Prefs::update(window, cx, |p| p.autostart = !p.autostart)),
-                    ),
-                    switch_row(
-                        "about-minimised",
-                        "Start minimised",
-                        Some("Open in the background; the tray icon brings it back"),
-                        minimised,
-                        Rc::new(|window, cx| Prefs::update(window, cx, |p| p.start_minimised = !p.start_minimised)),
-                    ),
-                ],
-            ))
+            .child(group(None, vec![header]))
             .child(group(
                 Some("Help & data"),
                 vec![
@@ -1311,8 +1334,7 @@ impl SettingsView {
     fn render_nav(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let q = self.search.read(cx).value().trim().to_lowercase();
         let matches = |e: &NavEntry| q.is_empty() || [e.2, e.3, e.4].iter().any(|t| t.to_lowercase().contains(&q));
-        let mut list =
-            div().id("settings-nav").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().pb(px(16.));
+        let mut list = div().id("settings-nav").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col();
         let mut any = false;
         for (title, entries) in NAV {
             let shown: Vec<&NavEntry> = entries.iter().filter(|e| matches(e)).collect();
@@ -1364,7 +1386,11 @@ impl SettingsView {
                     "nav-signout".into(),
                     "logout",
                     "Sign out",
-                    &format!("Sign {label} out and remove it"),
+                    &if label.is_empty() {
+                        "Sign this account out and remove it".to_owned()
+                    } else {
+                        format!("Sign {label} out and remove it")
+                    },
                     false,
                     true,
                     (true, true, 0.),
@@ -1386,6 +1412,8 @@ impl SettingsView {
                 ));
             }
         }
+        // A trailing spacer: padding on a scrolling column isn't scrollable.
+        let list = list.child(div().h(px(16.)).flex_none());
         div()
             .w(px(340.))
             .flex_none()
@@ -1490,8 +1518,8 @@ const NAV: [(&str, &[NavEntry]); 3] = [
             Section::About,
             "info",
             "About",
-            "Version, start-up and help",
-            "autostart minimised logs bug report data folder cache images",
+            "Version, licence and help",
+            "version licence source logs bug report data folder cache images",
         )],
     ),
 ];

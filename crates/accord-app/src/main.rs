@@ -61,7 +61,8 @@ fn main() -> anyhow::Result<()> {
 
     let prefs = prefs::Prefs::load(&paths.data);
     accord_notify::set_sounds(prefs.notification_sounds);
-    let start_minimised = prefs.start_minimised || std::env::args().any(|a| a == "--minimised");
+    // `--minimised` starts in the tray (for a desktop's own autostart entry).
+    let start_minimised = std::env::args().any(|a| a == "--minimised");
     let backend = Backend::start(BackendConfig::new(paths, secrets))?;
     let mgr = backend.manager().clone();
     let rt = backend.handle();
