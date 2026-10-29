@@ -183,6 +183,7 @@ pub fn message_body(msgtype: &MessageType) -> String {
         MessageType::Emote(e) => format!("* {}", e.body),
         MessageType::Image(_) => "🖼 Image".into(),
         MessageType::Video(_) => "🎞 Video".into(),
+        MessageType::Audio(a) if a.voice.is_some() => "🎤 Voice message".into(),
         MessageType::Audio(_) => "🎵 Audio".into(),
         MessageType::File(f) => format!("📎 {}", f.body),
         MessageType::Location(_) => "📍 Location".into(),

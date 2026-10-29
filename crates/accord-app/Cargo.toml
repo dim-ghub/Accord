@@ -11,6 +11,9 @@ name = "accord"
 path = "src/main.rs"
 
 [dependencies]
+rodio = { version = "0.23", default-features = false, features = ["playback", "recording", "flac", "mp3", "mp4", "vorbis", "wav"] }
+opus = "0.4"
+ogg = "0.9"
 accord-core = { path = "../accord-core" }
 accord-store = { path = "../accord-store" }
 accord-notify = { path = "../accord-notify" }

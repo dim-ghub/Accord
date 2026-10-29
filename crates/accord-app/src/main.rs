@@ -6,6 +6,7 @@
 extern crate gpui_kit as gpui;
 
 mod app;
+mod audio;
 mod avatars;
 mod bridge;
 mod chat;
@@ -99,6 +100,7 @@ fn main() -> anyhow::Result<()> {
         gpui_kit::component::Theme::change(mode, None, cx);
         gpui_kit_material::theme::init_component_theme(theme::scheme_for(prefs.accent, dark), prefs.text_scale, cx);
         cx.set_global(prefs.clone());
+        cx.set_global(audio::AudioOut::default());
         let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
         gpui_kit::open_window(
             WindowOptions {

@@ -14,6 +14,8 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --device=dri
+  # Playing audio and recording voice messages.
+  - --socket=pulseaudio
   # Keyring (Secret Service), notifications and the tray.
   - --talk-name=org.freedesktop.secrets
   - --talk-name=org.freedesktop.Notifications

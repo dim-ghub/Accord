@@ -1,0 +1,361 @@
+//! Audio: decoding (Ogg Opus through libopus, everything else through Symphonia), playing one
+//! clip at a time, and recording voice messages (Ogg Opus, 48 kHz mono, as Element sends them).
+
+use std::{
+    io::Cursor,
+    num::NonZero,
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+use gpui::Global;
+
+/// Decoded audio: interleaved samples.
+#[derive(Clone)]
+pub struct Clip {
+    pub samples: Arc<[f32]>,
+    pub channels: u16,
+    pub rate: u32,
+}
+
+impl Clip {
+    pub fn duration(&self) -> Duration {
+        let frames = self.samples.len() as f64 / self.channels.max(1) as f64;
+        Duration::from_secs_f64(frames / self.rate.max(1) as f64)
+    }
+
+    /// `n` bars from 0 to 1: the loudest sample in each slice, scaled so the loudest bar is 1.
+    pub fn waveform(&self, n: usize) -> Vec<f32> {
+        waveform(&self.samples, n)
+    }
+}
+
+/// `n` bars (0–1) for `samples`.
+pub fn waveform(samples: &[f32], n: usize) -> Vec<f32> {
+    if samples.is_empty() || n == 0 {
+        return vec![0.; n];
+    }
+    let per = samples.len().div_ceil(n).max(1);
+    let bars: Vec<f32> = samples
+        .chunks(per)
+        .map(|c| c.iter().fold(0f32, |m, s| m.max(s.abs())))
+        .chain(std::iter::repeat(0.))
+        .take(n)
+        .collect();
+    let max = bars.iter().cloned().fold(0f32, f32::max).max(1e-4);
+    bars.into_iter().map(|b| (b / max).sqrt().clamp(0., 1.)).collect()
+}
+
+fn is_ogg_opus(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"OggS") && bytes.windows(8).take(200).any(|w| w == b"OpusHead")
+}
+
+/// Decode any supported file (Ogg Opus, MP3, AAC/M4A, FLAC, Vorbis, WAV).
+pub fn decode(bytes: Vec<u8>) -> Result<Clip, String> {
+    if is_ogg_opus(&bytes) {
+        return decode_opus(&bytes);
+    }
+    let dec = rodio::Decoder::try_from(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    use rodio::Source;
+    let (channels, rate) = (dec.channels().get(), dec.sample_rate().get());
+    let samples: Vec<f32> = dec.collect();
+    Ok(Clip { samples: samples.into(), channels, rate })
+}
+
+fn decode_opus(bytes: &[u8]) -> Result<Clip, String> {
+    let mut reader = ogg::PacketReader::new(Cursor::new(bytes));
+    let head = reader.read_packet().map_err(|e| e.to_string())?.ok_or("empty file")?;
+    if !head.data.starts_with(b"OpusHead") || head.data.len() < 19 {
+        return Err("not an Opus stream".into());
+    }
+    let channels = head.data[9].clamp(1, 2);
+    let pre_skip = u16::from_le_bytes([head.data[10], head.data[11]]) as usize;
+    let mut decoder =
+        opus::Decoder::new(48_000, if channels == 1 { opus::Channels::Mono } else { opus::Channels::Stereo })
+            .map_err(|e| e.to_string())?;
+    let mut out: Vec<f32> = Vec::new();
+    let mut buf = vec![0f32; 5760 * channels as usize];
+    while let Ok(Some(p)) = reader.read_packet() {
+        if p.data.starts_with(b"OpusTags") {
+            continue;
+        }
+        if let Ok(n) = decoder.decode_float(&p.data, &mut buf, false) {
+            out.extend_from_slice(&buf[..n * channels as usize]);
+        }
+    }
+    let skip = (pre_skip * channels as usize).min(out.len());
+    out.drain(..skip);
+    Ok(Clip { samples: out.into(), channels: channels as u16, rate: 48_000 })
+}
+
+/// Mix to mono and resample to 48 kHz (linear; fine for speech).
+pub fn to_48k_mono(samples: &[f32], channels: u16, rate: u32) -> Vec<f32> {
+    let ch = channels.max(1) as usize;
+    let mono: Vec<f32> = samples.chunks(ch).map(|f| f.iter().sum::<f32>() / f.len() as f32).collect();
+    if rate == 48_000 || mono.is_empty() {
+        return mono;
+    }
+    let ratio = rate as f64 / 48_000.;
+    let len = (mono.len() as f64 / ratio) as usize;
+    (0..len)
+        .map(|i| {
+            let pos = i as f64 * ratio;
+            let (j, t) = (pos as usize, (pos.fract()) as f32);
+            let a = mono[j.min(mono.len() - 1)];
+            let b = mono[(j + 1).min(mono.len() - 1)];
+            a + (b - a) * t
+        })
+        .collect()
+}
+
+/// Encode 48 kHz mono samples as Ogg Opus (20 ms frames, voice tuning).
+pub fn encode_voice(samples: &[f32]) -> Result<Vec<u8>, String> {
+    use ogg::writing::PacketWriteEndInfo as End;
+    const FRAME: usize = 960;
+    const SERIAL: u32 = 0x4163_6364;
+    let mut enc =
+        opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Voip).map_err(|e| e.to_string())?;
+    let _ = enc.set_bitrate(opus::Bitrate::Bits(32_000));
+    let pre_skip = enc.get_lookahead().unwrap_or(312).max(0) as u16;
+    let mut w = ogg::PacketWriter::new(Vec::new());
+    let mut head = b"OpusHead".to_vec();
+    head.push(1); // version
+    head.push(1); // channels
+    head.extend_from_slice(&pre_skip.to_le_bytes());
+    head.extend_from_slice(&48_000u32.to_le_bytes());
+    head.extend_from_slice(&0i16.to_le_bytes()); // gain
+    head.push(0); // mapping family
+    w.write_packet(head, SERIAL, End::EndPage, 0).map_err(|e| e.to_string())?;
+    let mut tags = b"OpusTags".to_vec();
+    let vendor = b"Accord";
+    tags.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+    tags.extend_from_slice(vendor);
+    tags.extend_from_slice(&0u32.to_le_bytes());
+    w.write_packet(tags, SERIAL, End::EndPage, 0).map_err(|e| e.to_string())?;
+    let frames = samples.len().div_ceil(FRAME).max(1);
+    let mut out = vec![0u8; 4000];
+    for i in 0..frames {
+        let mut frame = [0f32; FRAME];
+        let start = i * FRAME;
+        let end = (start + FRAME).min(samples.len());
+        if start < end {
+            frame[..end - start].copy_from_slice(&samples[start..end]);
+        }
+        let n = enc.encode_float(&frame, &mut out).map_err(|e| e.to_string())?;
+        let granule = pre_skip as u64 + ((i + 1) * FRAME).min(samples.len().max(1)) as u64;
+        let end_info = if i + 1 == frames { End::EndStream } else { End::NormalPacket };
+        w.write_packet(out[..n].to_vec(), SERIAL, end_info, granule).map_err(|e| e.to_string())?;
+    }
+    Ok(w.into_inner())
+}
+
+// ---- playback -------------------------------------------------------------------------------
+
+/// The speaker: one clip at a time, identified by a key (the message).
+#[derive(Default)]
+pub struct AudioOut {
+    sink: Option<rodio::MixerDeviceSink>,
+    player: Option<rodio::Player>,
+    /// The message playing (or paused).
+    pub current: Option<String>,
+    duration: Duration,
+    /// Where in the clip playback started (positions count from there).
+    offset: Duration,
+}
+
+impl Global for AudioOut {}
+
+impl AudioOut {
+    fn ensure_sink(&mut self) -> Result<&rodio::MixerDeviceSink, String> {
+        if self.sink.is_none() {
+            let mut sink = rodio::DeviceSinkBuilder::open_default_sink().map_err(|e| e.to_string())?;
+            sink.log_on_drop(false);
+            self.sink = Some(sink);
+        }
+        Ok(self.sink.as_ref().expect("just set"))
+    }
+
+    /// Play `clip` for `key`, starting at `from`.
+    pub fn play(&mut self, key: String, clip: &Clip, from: Duration) -> Result<(), String> {
+        self.stop();
+        let sink = self.ensure_sink()?;
+        let player = rodio::Player::connect_new(sink.mixer());
+        let channels = NonZero::new(clip.channels.max(1)).expect("non-zero");
+        let rate = NonZero::new(clip.rate.max(1)).expect("non-zero");
+        let start = ((from.as_secs_f64() * clip.rate as f64) as usize * clip.channels as usize).min(clip.samples.len());
+        let data: Vec<rodio::Sample> = clip.samples[start..].iter().map(|s| *s as rodio::Sample).collect();
+        player.append(rodio::buffer::SamplesBuffer::new(channels, rate, data));
+        self.player = Some(player);
+        self.current = Some(key);
+        self.duration = clip.duration();
+        // Position counts from where we started.
+        self.offset = from;
+        Ok(())
+    }
+
+    pub fn pause(&mut self) {
+        if let Some(p) = &self.player {
+            p.pause();
+        }
+    }
+
+    pub fn resume(&mut self) {
+        if let Some(p) = &self.player {
+            p.play();
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(p) = self.player.take() {
+            p.stop();
+        }
+        self.current = None;
+    }
+
+    pub fn is_playing(&self, key: &str) -> bool {
+        self.current.as_deref() == Some(key) && self.player.as_ref().is_some_and(|p| !p.is_paused() && !p.empty())
+    }
+
+    /// Where the clip for `key` is (zero when it isn't the current one).
+    pub fn position(&self, key: &str) -> Duration {
+        match (&self.current, &self.player) {
+            (Some(k), Some(p)) if k == key => (self.offset + p.get_pos()).min(self.duration),
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// The current clip played to its end.
+    pub fn finished(&self) -> bool {
+        self.player.as_ref().is_some_and(|p| p.empty())
+    }
+}
+
+// ---- recording ------------------------------------------------------------------------------
+
+/// Samples, channels and sample rate, or why recording failed.
+type RecordResult = Result<(Vec<f32>, u16, u32), String>;
+
+/// A voice message being recorded.
+pub struct Recorder {
+    stop: Arc<AtomicBool>,
+    /// The latest input level (0–1, as f32 bits), for the live meter.
+    level: Arc<AtomicU32>,
+    thread: Option<std::thread::JoinHandle<RecordResult>>,
+    pub started: Instant,
+}
+
+impl Recorder {
+    /// Open the default microphone and start recording.
+    pub fn start() -> Result<Self, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let level = Arc::new(AtomicU32::new(0));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let (s, l) = (stop.clone(), level.clone());
+        let thread = std::thread::spawn(move || {
+            let mic = rodio::microphone::MicrophoneBuilder::new()
+                .default_device()
+                .and_then(|b| b.default_config())
+                .map_err(|e| e.to_string())
+                .and_then(|b| b.open_stream().map_err(|e| e.to_string()));
+            let mut mic = match mic {
+                Ok(m) => {
+                    let _ = ready_tx.send(Ok(()));
+                    m
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e.clone()));
+                    return Err(e);
+                }
+            };
+            let (channels, rate) = (mic.config().channel_count.get(), mic.config().sample_rate.get());
+            let mut out = Vec::new();
+            let mut peak = 0f32;
+            let mut n = 0usize;
+            while !s.load(Ordering::Relaxed) {
+                let Some(x) = mic.next() else { break };
+                out.push(x);
+                peak = peak.max(x.abs());
+                n += 1;
+                if n >= (rate as usize / 20).max(1) {
+                    l.store(peak.min(1.).to_bits(), Ordering::Relaxed);
+                    peak = 0.;
+                    n = 0;
+                }
+            }
+            Ok((out, channels, rate))
+        });
+        ready_rx.recv().map_err(|e| e.to_string())??;
+        Ok(Self { stop, level, thread: Some(thread), started: Instant::now() })
+    }
+
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+
+    /// Stop and return the recording as 48 kHz mono.
+    pub fn finish(mut self) -> Result<Vec<f32>, String> {
+        self.stop.store(true, Ordering::Relaxed);
+        let (samples, channels, rate) =
+            self.thread.take().ok_or("not recording")?.join().map_err(|_| "recorder crashed".to_owned())??;
+        Ok(to_48k_mono(&samples, channels, rate))
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opus_round_trip() {
+        // One second of a 440 Hz tone.
+        let tone: Vec<f32> =
+            (0..48_000).map(|i| (i as f32 * 440. * std::f32::consts::TAU / 48_000.).sin() * 0.5).collect();
+        let bytes = encode_voice(&tone).unwrap();
+        assert!(is_ogg_opus(&bytes));
+        let clip = decode(bytes).unwrap();
+        assert_eq!(clip.channels, 1);
+        let secs = clip.duration().as_secs_f32();
+        assert!((secs - 1.0).abs() < 0.05, "{secs}");
+        let bars = clip.waveform(10);
+        assert!(bars.iter().skip(1).take(8).all(|b| *b > 0.5), "{bars:?}");
+    }
+
+    /// Needs a sound device (skipped without one).
+    #[test]
+    fn plays_and_reports_position() {
+        let tone: Vec<f32> = (0..48_000 * 2).map(|i| (i as f32 * 0.05).sin() * 0.1).collect();
+        let clip = Clip { samples: tone.into(), channels: 1, rate: 48_000 };
+        let mut out = AudioOut::default();
+        if out.play("k".into(), &clip, Duration::from_millis(250)).is_err() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let a = out.position("k");
+        assert!(a >= Duration::from_millis(250), "starts at the seek point: {a:?}");
+        std::thread::sleep(Duration::from_millis(500));
+        let b = out.position("k");
+        let moved = b - a;
+        assert!(moved > Duration::from_millis(350) && moved < Duration::from_millis(650), "{a:?} -> {b:?}");
+        out.pause();
+        assert!(!out.is_playing("k"));
+        out.resume();
+        std::thread::sleep(Duration::from_millis(1700));
+        assert!(out.finished(), "{:?}", out.position("k"));
+    }
+
+    #[test]
+    fn resample() {
+        let s = vec![0.5f32; 44_100 * 2];
+        let m = to_48k_mono(&s, 2, 44_100);
+        assert!((m.len() as i64 - 48_000).abs() < 2);
+    }
+}

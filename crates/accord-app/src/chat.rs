@@ -18,6 +18,7 @@ use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState
 
 mod compose;
 mod reading;
+mod voice;
 use compose::{EmojiTarget, Suggestion};
 use tokio::runtime::Handle;
 
@@ -113,6 +114,16 @@ enum Body {
         source: MediaSource,
         icon: &'static str,
     },
+    /// Audio and voice messages, played inline.
+    Audio {
+        key: String,
+        name: String,
+        source: MediaSource,
+        duration: Option<std::time::Duration>,
+        /// From the event (0–1), when the sender included one.
+        waveform: Option<Vec<f32>>,
+        voice: bool,
+    },
 }
 
 /// What the conversation asks of the window around it.
@@ -156,6 +167,10 @@ pub struct ChatView {
     notice_tx: mpsc::UnboundedSender<String>,
     /// Files being uploaded (names).
     uploads: Vec<Upload>,
+    /// Decoded audio by message (`None` while it downloads).
+    clips: HashMap<String, Option<crate::audio::Clip>>,
+    /// A voice message being recorded.
+    recording: Option<crate::audio::Recorder>,
     /// The formatting toolbar above the composer.
     format_open: bool,
     emoji_open: Option<EmojiTarget>,
@@ -507,6 +522,8 @@ impl ChatView {
             composer_notice: None,
             notice_tx,
             uploads: Vec::new(),
+            clips: HashMap::new(),
+            recording: None,
             format_open: false,
             emoji_open: None,
             emoji_query,
@@ -933,16 +950,17 @@ impl ChatView {
                 source: f.source.clone(),
                 icon: "file",
             },
-            MessageType::Audio(a) => Body::File {
+            MessageType::Audio(a) => Body::Audio {
+                key: key.clone(),
                 name: a.filename.clone().unwrap_or_else(|| a.body.clone()),
-                detail: a
-                    .info
-                    .as_ref()
-                    .and_then(|i| i.duration)
-                    .map(|d| format!("Audio · {}:{:02}", d.as_secs() / 60, d.as_secs() % 60))
-                    .unwrap_or_else(|| "Audio".into()),
                 source: a.source.clone(),
-                icon: "audio-lines",
+                duration: a.info.as_ref().and_then(|i| i.duration).or_else(|| a.audio.as_ref().map(|x| x.duration)),
+                waveform: a
+                    .audio
+                    .as_ref()
+                    .filter(|x| !x.waveform.is_empty())
+                    .map(|x| x.waveform.iter().map(|v| u64::from(v.get()) as f32 / 1024.).collect()),
+                voice: a.voice.is_some(),
             },
             MessageType::Location(l) => Body::Location { text: l.body.clone(), uri: l.geo_uri.clone() },
             other => {
@@ -1145,6 +1163,9 @@ impl ChatView {
                     .child(icon("download", 18., ON_VAR))
                     .into_any_element()
             }
+            Body::Audio { key, name, source, duration, waveform, voice } => {
+                self.render_audio(key, name, source, duration, waveform, voice, room, window, cx)
+            }
         }
     }
 
@@ -1225,7 +1246,7 @@ impl ChatView {
         let network = self.sources[src].network.clone().filter(|_| self.sources.len() > 1);
         let quote = self.render_reply_quote(src, ev, cx);
         let deleted = matches!(body, Body::Deleted);
-        let media = matches!(body, Body::Image { .. } | Body::File { .. });
+        let media = matches!(body, Body::Image { .. } | Body::File { .. } | Body::Audio { .. });
         let mentions = matches!(&body, Body::Text { blocks, .. }
             if !ev.is_own() && crate::richtext::mentions_me(blocks, &self.sources[src].own_user, ev.content().as_message().map(|m| m.body()).unwrap_or_default()));
         let item_key_str = item_key(ev);
@@ -2148,6 +2169,12 @@ impl Render for ChatView {
                     cx.notify();
                 }),
             ))
+            .when(self.input.read(cx).value().is_empty(), |d| {
+                d.child(
+                    IconButton::new("record", sym("mic"), "Record a voice message")
+                        .on_click(cx.listener(|this, _, _, cx| this.start_recording(cx))),
+                )
+            })
             .child(IconButton::new("emoji", sym("mood"), "Emoji").on_click(cx.listener(|this, _, window, cx| {
                 if this.emoji_open.is_some() {
                     this.emoji_open = None;
@@ -2267,11 +2294,15 @@ impl Render for ChatView {
             .children(uploads)
             .children(notice)
             .children(banner)
-            .child(field);
+            .child(match &self.recording {
+                Some(rec) => self.render_recording(rec, cx),
+                None => field.into_any_element(),
+            });
 
         // Send: hidden while there is nothing to send, then a squircle slides in from the right,
         // outside the text box (default spatial for the slide, fast effects for the fade).
-        let has_text = !self.input.read(cx).value().trim().is_empty();
+        let recording = self.recording.is_some();
+        let has_text = !self.input.read(cx).value().trim().is_empty() || recording;
         let shown = tween("send-shown", if has_text { 1. } else { 0. }, MotionToken::DefaultSpatial, window, cx);
         let fade =
             tween("send-fade", if has_text { 1. } else { 0. }, MotionToken::FastEffects, window, cx).clamp(0., 1.);
@@ -2288,7 +2319,13 @@ impl Render for ChatView {
             .cursor_pointer()
             .hover(|s| s.opacity(0.92))
             .active(|s| s.rounded(px(12.)))
-            .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
+            .on_click(cx.listener(|this, _, window, cx| {
+                if this.recording.is_some() {
+                    this.send_recording(cx);
+                } else {
+                    this.send(window, cx);
+                }
+            }))
             .child(icon("send", 22., ON_PRIMARY));
         let slot = div()
             .flex_none()

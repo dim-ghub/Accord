@@ -159,6 +159,25 @@ impl RoomTimeline {
         Ok(())
     }
 
+    /// Send a recorded voice message (Ogg Opus) with its length and waveform (bars, 0–1).
+    pub async fn send_voice(&self, ogg_opus: Vec<u8>, duration: std::time::Duration, waveform: Vec<f32>) -> Result<()> {
+        use matrix_sdk::attachment::{AttachmentInfo, BaseAudioInfo};
+        use matrix_sdk_ui::timeline::AttachmentSource;
+        let size = matrix_sdk::ruma::UInt::new(ogg_opus.len() as u64);
+        let config = AttachmentConfig {
+            info: Some(AttachmentInfo::Voice(BaseAudioInfo {
+                duration: Some(duration),
+                size,
+                waveform: Some(waveform),
+            })),
+            ..Default::default()
+        };
+        let mime: mime::Mime = "audio/ogg".parse().expect("valid mime");
+        let source = AttachmentSource::Data { bytes: ogg_opus, filename: "Voice message.ogg".into() };
+        self.inner.send_attachment(source, mime, config).into_future().await.map_err(Error::from)?;
+        Ok(())
+    }
+
     /// Send a read receipt for the latest event and clear the unread marker.
     pub fn mark_read<'a>(&'a self) -> futures_util::future::BoxFuture<'a, Result<bool>> {
         async move { Ok(self.inner.mark_as_read(ReceiptType::Read).await?) }.boxed()
