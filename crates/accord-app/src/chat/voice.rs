@@ -293,3 +293,282 @@ impl ChatView {
             .into_any_element()
     }
 }
+
+// ---- video ------------------------------------------------------------------------------------
+
+/// The video viewer: the player once the file is here, and the frame on screen.
+pub(super) struct VideoView {
+    name: String,
+    source: MediaSource,
+    room: RoomKey,
+    player: Option<crate::video::VideoPlayer>,
+    image: Option<std::sync::Arc<gpui::RenderImage>>,
+    seen: u64,
+    error: Option<String>,
+}
+
+impl ChatView {
+    /// A video in the timeline: its thumbnail (or a dark frame), a play button and its length.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_video_tile(
+        &mut self,
+        key: String,
+        name: String,
+        source: MediaSource,
+        thumb: Option<MediaSource>,
+        w: f32,
+        h: f32,
+        duration: Option<Duration>,
+        room: &RoomKey,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let scale = (420. / w).min(320. / h).min(1.);
+        let (dw, dh) = ((w * scale).max(160.), (h * scale).max(100.));
+        let thumb_key = format!("{key}-thumb");
+        if let Some(t) = thumb.clone() {
+            self.load_image(thumb_key.clone(), t, None, room.clone(), cx);
+        }
+        let image = match self.images.get(&thumb_key) {
+            Some(super::ImageSlot::Ready(i)) => Some(i.clone()),
+            _ => None,
+        };
+        let (n, s, r) = (name.clone(), source.clone(), room.clone());
+        div()
+            .id(SharedString::from(format!("video-{key}")))
+            .mt(px(4.))
+            .relative()
+            .w(px(dw))
+            .h(px(dh))
+            .rounded(px(18.))
+            .overflow_hidden()
+            .bg(gpui::rgb(0x111111))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.open_video(n.clone(), s.clone(), r.clone(), cx)))
+            .children(image.map(|i| gpui::img(i).w(px(dw)).h(px(dh))))
+            .child(
+                div().absolute().inset_0().flex().items_center().justify_center().child(
+                    div()
+                        .size(px(56.))
+                        .rounded_full()
+                        .bg(gpui::rgba(0x000000aa))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon("play_arrow", 36., ColorRole::ON_PRIMARY_FIXED)),
+                ),
+            )
+            .children(duration.map(|d| {
+                div()
+                    .absolute()
+                    .bottom(px(8.))
+                    .right(px(8.))
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded_full()
+                    .bg(gpui::rgba(0x000000aa))
+                    .text_color(gpui::white())
+                    .text_size(px(12.))
+                    .child(fmt_time(d))
+            }))
+            .into_any_element()
+    }
+
+    fn open_video(&mut self, name: String, source: MediaSource, room: RoomKey, cx: &mut Context<Self>) {
+        // Without GStreamer, the system's player.
+        if !crate::video::available() {
+            self.save_file(name, source, room);
+            return;
+        }
+        cx.global_mut::<AudioOut>().pause();
+        self.video = Some(VideoView {
+            name,
+            source: source.clone(),
+            room: room.clone(),
+            player: None,
+            image: None,
+            seen: 0,
+            error: None,
+        });
+        let (tx, rx) = oneshot::channel::<Result<std::path::PathBuf, String>>();
+        let mgr = self.mgr.clone();
+        self.rt.spawn(async move {
+            let res = async {
+                let a = mgr.account(&room.account).map_err(|e| e.to_string())?;
+                let bytes = a.media_source(source, None).await.map_err(|e| e.to_string())?;
+                // GStreamer reads from a file; keep one per video, replaced next time.
+                let dir = std::env::temp_dir().join("accord-video");
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let path = dir.join(format!("{:x}", seahash(&bytes)));
+                std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+                Ok(path)
+            }
+            .await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx.await.unwrap_or_else(|_| Err("cancelled".into()));
+            let _ = this.update(cx, |this, cx| {
+                let Some(v) = &mut this.video else { return };
+                match res.and_then(|p| crate::video::VideoPlayer::open(&p)) {
+                    Ok(mut p) => {
+                        p.play();
+                        v.player = Some(p);
+                    }
+                    Err(e) => v.error = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn close_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(v) = self.video.take() {
+            if let Some(img) = v.image {
+                let _ = window.drop_image(img);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_video_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let v = self.video.as_mut()?;
+        // New frame → new image (the old one leaves the GPU).
+        if let Some(p) = &mut v.player {
+            if let Some(err) = p.poll() {
+                v.error = Some(err);
+            }
+            if let Some((n, f)) = p.frame_since(v.seen) {
+                v.seen = n;
+                if let Some(buf) = image::RgbaImage::from_raw(f.width, f.height, f.bgra) {
+                    let new = std::sync::Arc::new(gpui::RenderImage::new(smallvec::smallvec![image::Frame::new(buf)]));
+                    if let Some(old) = v.image.replace(new) {
+                        let _ = window.drop_image(old);
+                    }
+                }
+            }
+            window.request_animation_frame();
+        }
+        let (playing, pos, total) = match &v.player {
+            Some(p) => (p.is_playing(), p.position(), p.duration()),
+            None => (false, Duration::ZERO, Duration::ZERO),
+        };
+        let progress = if total.is_zero() { 0. } else { (pos.as_secs_f32() / total.as_secs_f32()).clamp(0., 1.) };
+        let (name, source, room) = (v.name.clone(), v.source.clone(), v.room.clone());
+        let picture: AnyElement = match (&v.image, &v.error) {
+            (_, Some(e)) => typo(div().text_color(gpui::white()), TypeRole::BodyLarge)
+                .child(format!("Couldn't play this video: {e}"))
+                .into_any_element(),
+            (Some(img), None) => gpui::img(gpui::ImageSource::Render(img.clone()))
+                .max_w_full()
+                .max_h(gpui::relative(0.8))
+                .object_fit(gpui::ObjectFit::Contain)
+                .into_any_element(),
+            (None, None) => LoadingIndicator::new("video-loading", "Loading").into_any_element(),
+        };
+        const SEGMENTS: usize = 80;
+        let mut seek = div().flex_1().h(px(24.)).flex().items_center();
+        for i in 0..SEGMENTS {
+            let at = i as f32 / SEGMENTS as f32;
+            seek = seek.child(
+                div()
+                    .id(SharedString::from(format!("vseek-{i}")))
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(p) = this.video.as_ref().and_then(|v| v.player.as_ref()) {
+                            p.seek(at);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child(div().w_full().h(px(4.)).bg(if at < progress {
+                        c(PRIMARY)
+                    } else {
+                        gpui::rgba(0xffffff44)
+                    })),
+            );
+        }
+        let controls = div()
+            .id("video-controls")
+            .w(px(640.))
+            .max_w_full()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded_full()
+            .bg(gpui::rgba(0x202020ee))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                IconButton::new(
+                    "video-play",
+                    sym(if playing { "pause" } else { "play_arrow" }),
+                    if playing { "Pause" } else { "Play" },
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(p) = this.video.as_mut().and_then(|v| v.player.as_mut()) {
+                        if p.is_playing() {
+                            p.pause();
+                        } else {
+                            p.play();
+                        }
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(seek)
+            .child(typo(div().text_color(gpui::white()), TypeRole::LabelMedium).child(format!(
+                "{} / {}",
+                fmt_time(pos),
+                fmt_time(total)
+            )))
+            .child(IconButton::new("video-save", sym("download"), "Save").on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.save_file(name.clone(), source.clone(), room.clone());
+                    cx.stop_propagation();
+                },
+            )))
+            .child(
+                IconButton::new("video-close", sym("close"), "Close")
+                    .on_click(cx.listener(|this, _, window, cx| this.close_video(window, cx))),
+            );
+        Some(
+            crate::theme::enter_overlay(
+                div()
+                    .id("video-viewer")
+                    .absolute()
+                    .inset_0()
+                    .bg(gpui::rgba(0x000000e6))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(16.))
+                    .p(px(24.))
+                    .on_click(cx.listener(|this, _, window, cx| this.close_video(window, cx)))
+                    .child(
+                        div().on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(picture),
+                    )
+                    .child(controls),
+                "video-viewer",
+                0.,
+            )
+            .into_any_element(),
+        )
+    }
+}
+
+/// A quick content hash for naming the temporary file.
+fn seahash(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.len().hash(&mut h);
+    bytes[..bytes.len().min(65_536)].hash(&mut h);
+    h.finish()
+}

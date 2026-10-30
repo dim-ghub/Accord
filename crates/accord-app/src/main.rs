@@ -21,6 +21,7 @@ mod settings;
 mod theme;
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
 mod tray;
+mod video;
 
 use std::sync::Arc;
 

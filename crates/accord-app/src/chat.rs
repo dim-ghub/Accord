@@ -114,6 +114,16 @@ enum Body {
         source: MediaSource,
         icon: &'static str,
     },
+    /// A video: its thumbnail with a play button; plays in the viewer.
+    Video {
+        key: String,
+        name: String,
+        source: MediaSource,
+        thumb: Option<MediaSource>,
+        w: f32,
+        h: f32,
+        duration: Option<std::time::Duration>,
+    },
     /// Audio and voice messages, played inline.
     Audio {
         key: String,
@@ -171,6 +181,8 @@ pub struct ChatView {
     clips: HashMap<String, Option<crate::audio::Clip>>,
     /// A voice message being recorded.
     recording: Option<crate::audio::Recorder>,
+    /// The video viewer.
+    video: Option<voice::VideoView>,
     /// The formatting toolbar above the composer.
     format_open: bool,
     emoji_open: Option<EmojiTarget>,
@@ -524,6 +536,7 @@ impl ChatView {
             uploads: Vec::new(),
             clips: HashMap::new(),
             recording: None,
+            video: None,
             format_open: false,
             emoji_open: None,
             emoji_query,
@@ -924,21 +937,22 @@ impl ChatView {
                     caption,
                 }
             }
-            MessageType::Video(v) => match v.info.as_ref().and_then(|i| i.thumbnail_source.clone()) {
-                Some(t) => {
-                    let (w, h) = v
-                        .info
-                        .as_ref()
-                        .and_then(|info| Some((u64::from(info.width?) as f32, u64::from(info.height?) as f32)))
-                        .unwrap_or((320., 180.));
-                    Body::Image {
-                        key, source: t.clone(), thumb: Some(t), w, h, caption: Some(format!("🎞 {}", v.body))
-                    }
+            MessageType::Video(v) => {
+                let (w, h) = v
+                    .info
+                    .as_ref()
+                    .and_then(|info| Some((u64::from(info.width?) as f32, u64::from(info.height?) as f32)))
+                    .unwrap_or((320., 180.));
+                Body::Video {
+                    key,
+                    name: v.filename.clone().unwrap_or_else(|| v.body.clone()),
+                    source: v.source.clone(),
+                    thumb: v.info.as_ref().and_then(|i| i.thumbnail_source.clone()),
+                    w,
+                    h,
+                    duration: v.info.as_ref().and_then(|i| i.duration),
                 }
-                None => {
-                    Body::File { name: v.body.clone(), detail: "Video".into(), source: v.source.clone(), icon: "film" }
-                }
-            },
+            }
             MessageType::File(f) => Body::File {
                 name: f.filename.clone().unwrap_or_else(|| f.body.clone()),
                 detail: f
@@ -1163,6 +1177,9 @@ impl ChatView {
                     .child(icon("download", 18., ON_VAR))
                     .into_any_element()
             }
+            Body::Video { key, name, source, thumb, w, h, duration } => {
+                self.render_video_tile(key, name, source, thumb, w, h, duration, room, cx)
+            }
             Body::Audio { key, name, source, duration, waveform, voice } => {
                 self.render_audio(key, name, source, duration, waveform, voice, room, window, cx)
             }
@@ -1246,7 +1263,7 @@ impl ChatView {
         let network = self.sources[src].network.clone().filter(|_| self.sources.len() > 1);
         let quote = self.render_reply_quote(src, ev, cx);
         let deleted = matches!(body, Body::Deleted);
-        let media = matches!(body, Body::Image { .. } | Body::File { .. } | Body::Audio { .. });
+        let media = matches!(body, Body::Image { .. } | Body::File { .. } | Body::Audio { .. } | Body::Video { .. });
         let mentions = matches!(&body, Body::Text { blocks, .. }
             if !ev.is_own() && crate::richtext::mentions_me(blocks, &self.sources[src].own_user, ev.content().as_message().map(|m| m.body()).unwrap_or_default()));
         let item_key_str = item_key(ev);
@@ -2388,5 +2405,6 @@ impl Render for ChatView {
             .children(self.render_files(cx))
             .children(self.render_search(cx))
             .children(self.render_lightbox(cx))
+            .children(self.render_video_viewer(window, cx))
     }
 }

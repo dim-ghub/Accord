@@ -164,6 +164,10 @@ pub struct AudioOut {
     duration: Duration,
     /// Where in the clip playback started (positions count from there).
     offset: Duration,
+    /// Time played since `offset`, up to the last pause; and when the current run started.
+    /// (Wall-clock rather than samples taken by the device, which come in uneven chunks.)
+    played: Duration,
+    running_since: Option<Instant>,
 }
 
 impl Global for AudioOut {}
@@ -193,6 +197,8 @@ impl AudioOut {
         self.duration = clip.duration();
         // Position counts from where we started.
         self.offset = from;
+        self.played = Duration::ZERO;
+        self.running_since = Some(Instant::now());
         Ok(())
     }
 
@@ -200,11 +206,15 @@ impl AudioOut {
         if let Some(p) = &self.player {
             p.pause();
         }
+        if let Some(t) = self.running_since.take() {
+            self.played += t.elapsed();
+        }
     }
 
     pub fn resume(&mut self) {
         if let Some(p) = &self.player {
             p.play();
+            self.running_since.get_or_insert_with(Instant::now);
         }
     }
 
@@ -213,23 +223,28 @@ impl AudioOut {
             p.stop();
         }
         self.current = None;
+        self.running_since = None;
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.offset + self.played + self.running_since.map(|t| t.elapsed()).unwrap_or_default()
     }
 
     pub fn is_playing(&self, key: &str) -> bool {
-        self.current.as_deref() == Some(key) && self.player.as_ref().is_some_and(|p| !p.is_paused() && !p.empty())
+        self.current.as_deref() == Some(key) && self.running_since.is_some() && !self.finished()
     }
 
     /// Where the clip for `key` is (zero when it isn't the current one).
     pub fn position(&self, key: &str) -> Duration {
-        match (&self.current, &self.player) {
-            (Some(k), Some(p)) if k == key => (self.offset + p.get_pos()).min(self.duration),
+        match &self.current {
+            Some(k) if k == key => self.elapsed().min(self.duration),
             _ => Duration::ZERO,
         }
     }
 
     /// The current clip played to its end.
     pub fn finished(&self) -> bool {
-        self.player.as_ref().is_some_and(|p| p.empty())
+        self.player.is_some() && (self.elapsed() >= self.duration || self.player.as_ref().is_some_and(|p| p.empty()))
     }
 }
 
@@ -329,8 +344,9 @@ mod tests {
         assert!(bars.iter().skip(1).take(8).all(|b| *b > 0.5), "{bars:?}");
     }
 
-    /// Needs a sound device (skipped without one).
+    /// Needs a sound device; run by hand: `cargo test -p accord-app plays_and -- --ignored`.
     #[test]
+    #[ignore]
     fn plays_and_reports_position() {
         let tone: Vec<f32> = (0..48_000 * 2).map(|i| (i as f32 * 0.05).sin() * 0.1).collect();
         let clip = Clip { samples: tone.into(), channels: 1, rate: 48_000 };
@@ -338,7 +354,11 @@ mod tests {
         if out.play("k".into(), &clip, Duration::from_millis(250)).is_err() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(200));
+        // Devices can take a moment to start.
+        let start = Instant::now();
+        while out.position("k") <= Duration::from_millis(250) && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let a = out.position("k");
         assert!(a >= Duration::from_millis(250), "starts at the seek point: {a:?}");
         std::thread::sleep(Duration::from_millis(500));
