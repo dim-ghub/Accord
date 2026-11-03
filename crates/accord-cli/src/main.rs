@@ -379,6 +379,10 @@ async fn run(mgr: &Arc<AccountManager>, cmd: Cmd) -> accord_core::Result<()> {
                         println!("🔔 {} ({})  {}", n.title, n.subtitle(), last);
                     }
                     Ok(e) = events.recv() => match e {
+                        BackendEvent::IncomingCall { caller, room_name, video, .. } => {
+                            println!("📞 {caller} is calling ({}) in {room_name}", if video { "video" } else { "voice" });
+                        }
+                        BackendEvent::CallEnded { .. } => {}
                         BackendEvent::AccountStateChanged { account, state } => {
                             let label = mgr.account(&account).map(|a| a.meta().label).unwrap_or_default();
                             println!("• {label}: {}", state_str(&state));

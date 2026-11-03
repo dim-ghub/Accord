@@ -39,6 +39,19 @@ pub enum BackendEvent {
     },
     /// The user tapped a notification; the UI should navigate there.
     OpenRoom(RoomKey),
+    /// Someone is calling (ringing). `call_id` is set for legacy 1:1 calls, which can be declined.
+    IncomingCall {
+        room: RoomKey,
+        caller: String,
+        room_name: String,
+        video: bool,
+        call_id: Option<String>,
+    },
+    /// A legacy call was answered, declined or ended (stop ringing for it).
+    CallEnded {
+        room: RoomKey,
+        call_id: String,
+    },
     Error {
         account: Option<AccountId>,
         message: String,

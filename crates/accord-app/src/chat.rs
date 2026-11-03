@@ -183,6 +183,8 @@ pub struct ChatView {
     recording: Option<crate::audio::Recorder>,
     /// The video viewer.
     video: Option<voice::VideoView>,
+    /// People in the room's call right now (MatrixRTC), checked every few seconds.
+    call_people: usize,
     /// The formatting toolbar above the composer.
     format_open: bool,
     emoji_open: Option<EmojiTarget>,
@@ -422,6 +424,27 @@ impl ChatView {
             .detach();
         }
 
+        // Whether a call is going in the room.
+        if thread_root.is_none() {
+            let (mgr, key) = (mgr.clone(), key.clone());
+            cx.spawn(async move |this, cx| loop {
+                let n = mgr.account(&key.account).map(|a| a.call_participants(&key.room).len()).unwrap_or(0);
+                let alive = this
+                    .update(cx, |this, cx| {
+                        if this.call_people != n {
+                            this.call_people = n;
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+                cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+            })
+            .detach();
+        }
+
         // Custom emoji and sticker packs.
         if thread_root.is_none() {
             let (mgr, key) = (mgr.clone(), key.clone());
@@ -537,6 +560,7 @@ impl ChatView {
             clips: HashMap::new(),
             recording: None,
             video: None,
+            call_people: 0,
             format_open: false,
             emoji_open: None,
             emoji_query,
@@ -1990,6 +2014,28 @@ impl Render for ChatView {
                             .on_click(cx.listener(|this, _, _, cx| this.jump_to_unread(cx))),
                     ),
                 )
+            })
+            .when(self.thread_root.is_none(), |d| {
+                // Calls run in Element Call (in the browser): join one that's going, or start one.
+                let open = cx.listener(|this, _, _, cx| {
+                    if let Ok(a) = this.mgr.account(&this.summary.key.account) {
+                        cx.open_url(&a.call_link(&this.summary.key.room));
+                    }
+                });
+                if self.call_people > 0 {
+                    d.child(
+                        MaterialButton::new("join-call")
+                            .variant(ButtonVariant::Tonal)
+                            .icon(sym("call"))
+                            .child(format!("Join call · {}", self.call_people))
+                            .on_click(open),
+                    )
+                } else {
+                    d.child(
+                        MaterialTooltip::plain("call-tip", "Start a call (Element Call)")
+                            .trigger(IconButton::new("start-call", sym("call"), "Start a call").on_click(open)),
+                    )
+                }
             })
             .child({
                 // More: shared files and exporting the conversation.

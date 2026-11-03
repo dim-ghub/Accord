@@ -58,6 +58,8 @@ pub struct RoomInfoView {
     settings: Option<RoomSettings>,
     /// The level each action needs (see `Account::role_levels`).
     levels: Vec<(String, i64)>,
+    /// The room's widgets (opened in the browser).
+    widgets: Vec<accord_core::Widget>,
     filter: Entity<InputState>,
     selected: Option<MemberInfo>,
     name: Entity<InputState>,
@@ -109,6 +111,7 @@ impl RoomInfoView {
             banned: Vec::new(),
             perms: RoomPermissions::default(),
             levels: Vec::new(),
+            widgets: Vec::new(),
             settings: None,
             filter,
             selected: None,
@@ -141,10 +144,11 @@ impl RoomInfoView {
                 a.permissions(&key.room).await.unwrap_or_default(),
                 a.room_settings(&key.room).await.ok(),
                 a.role_levels(&key.room).await.unwrap_or_default(),
+                a.widgets(&key.room).await.unwrap_or_default(),
             ))
         });
         cx.spawn_in(window, async move |this, cx| {
-            if let Some(Ok((members, banned, perms, settings, levels))) = task.await {
+            if let Some(Ok((members, banned, perms, settings, levels, widgets))) = task.await {
                 let _ = this.update_in(cx, |this, window, cx| {
                     if let Some(s) = &settings {
                         this.name.update(cx, |i, cx| i.set_value(s.name.clone(), window, cx));
@@ -155,6 +159,7 @@ impl RoomInfoView {
                     this.perms = perms;
                     this.settings = settings;
                     this.levels = levels;
+                    this.widgets = widgets;
                     cx.notify();
                 });
             }
@@ -696,6 +701,33 @@ impl RoomInfoView {
                     });
                 }),
         );
+
+        // Widgets: no web view here, so they open in the browser.
+        if !self.widgets.is_empty() {
+            col = col.child(heading("Widgets"));
+            let n = self.widgets.len();
+            let mut list = div().flex().flex_col().gap(px(2.));
+            for (i, w) in self.widgets.iter().enumerate() {
+                let url = w.url.clone();
+                let ic = match w.kind.as_str() {
+                    "jitsi" | "m.jitsi" | "m.call" => "videocam",
+                    "etherpad" | "m.etherpad" => "edit_note",
+                    "m.custom" | "custom" => "widgets",
+                    _ => "widgets",
+                };
+                list = list.child(
+                    ListItem::new(SharedString::from(format!("widget-{}", w.id)), w.name.clone())
+                        .supporting(w.url.split('?').next().unwrap_or_default().to_owned())
+                        .leading(ListLeading::Icon(sym(ic)))
+                        .trailing(ListTrailing::Icon(sym("open_in_new")))
+                        .density(ListDensity::Compact)
+                        .segment(list_corners(i, n))
+                        .container(SURFACE_HI)
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                );
+            }
+            col = col.child(list);
+        }
 
         // Who can do what.
         if !self.levels.is_empty() {

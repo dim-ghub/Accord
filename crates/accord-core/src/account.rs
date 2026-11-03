@@ -513,6 +513,9 @@ impl Account {
             },
         );
 
+        // Calls ringing.
+        self.register_call_handler();
+
         // Verification requests (to-device and in-room).
         let me = Arc::downgrade(self);
         self.client.add_event_handler(move |ev: ToDeviceKeyVerificationRequestEvent| {

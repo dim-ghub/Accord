@@ -55,6 +55,17 @@ enum PanelItem {
     Bottom,
 }
 
+/// An incoming call, ringing.
+struct Ringing {
+    room: RoomKey,
+    caller: String,
+    room_name: String,
+    video: bool,
+    /// Legacy 1:1 calls can be declined.
+    call_id: Option<String>,
+    since: std::time::Instant,
+}
+
 enum VerifyStage {
     Waiting,
     /// Waiting, with a QR code the other device can scan.
@@ -139,6 +150,8 @@ pub struct AppView {
     verify_tx: mpsc::UnboundedSender<VerifyMsg>,
     seen_flows: HashSet<String>,
     toast: Option<String>,
+    /// Someone calling, while it rings.
+    ringing: Option<Ringing>,
     pending_open: Option<RoomKey>,
     demo: bool,
 }
@@ -371,6 +384,7 @@ impl AppView {
             verify_tx,
             seen_flows: HashSet::new(),
             toast: None,
+            ringing: None,
             pending_open: None,
             demo,
         };
@@ -443,6 +457,23 @@ impl AppView {
                     self.pending_open = Some(key);
                 }
                 self.refresh(cx);
+            }
+            BackendEvent::IncomingCall { room, caller, room_name, video, call_id } => {
+                if self.mgr.notifications().do_not_disturb() {
+                    return;
+                }
+                let fresh = self.ringing.as_ref().is_none_or(|r| r.room != room);
+                self.ringing =
+                    Some(Ringing { room, caller, room_name, video, call_id, since: std::time::Instant::now() });
+                if fresh {
+                    self.ring(cx);
+                }
+                cx.notify();
+            }
+            BackendEvent::CallEnded { call_id, .. } => {
+                if self.ringing.as_ref().is_some_and(|r| r.call_id.as_deref() == Some(call_id.as_str())) {
+                    self.stop_ringing(cx);
+                }
             }
             BackendEvent::Error { message, .. } => {
                 self.toast = Some(message);
@@ -1097,6 +1128,132 @@ impl AppView {
             };
             let _ = tx.unbounded_send(VerifyMsg::Stage(label, VerifyStage::Finished(text)));
         });
+    }
+
+    /// Ring (a two-tone burst every few seconds) until answered, declined or 45 s pass.
+    fn ring(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            let going = this
+                .update(cx, |this, cx| {
+                    let Some(r) = &this.ringing else { return false };
+                    if r.since.elapsed() > Duration::from_secs(45) {
+                        this.stop_ringing(cx);
+                        return false;
+                    }
+                    let _ =
+                        cx.global_mut::<crate::audio::AudioOut>().play("ringtone".into(), &ringtone(), Duration::ZERO);
+                    true
+                })
+                .unwrap_or(false);
+            if !going {
+                break;
+            }
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+        })
+        .detach();
+    }
+
+    fn stop_ringing(&mut self, cx: &mut Context<Self>) {
+        self.ringing = None;
+        let out = cx.global_mut::<crate::audio::AudioOut>();
+        if out.current.as_deref() == Some("ringtone") {
+            out.stop();
+        }
+        cx.notify();
+    }
+
+    /// The incoming-call card, top centre: join (Element Call in the browser), decline, or silence.
+    fn render_ringing(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let r = self.ringing.as_ref()?;
+        let (room, call_id) = (r.room.clone(), r.call_id.clone());
+        let (room2, mgr) = (r.room.clone(), self.mgr.clone());
+        let what = if r.video { "Video call" } else { "Voice call" };
+        let where_ = if r.room_name.is_empty() || r.room_name == r.caller {
+            what.to_owned()
+        } else {
+            format!("{what} in {}", r.room_name)
+        };
+        let card = div()
+            .w(px(520.))
+            .max_w(gpui::relative(0.9))
+            .p(px(16.))
+            .rounded(px(28.))
+            .bg(c(ColorRole::SURFACE_CONTAINER_HIGH))
+            .shadow(gpui_kit_material::tokens::elevation::level3())
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .child(
+                div()
+                    .size(px(48.))
+                    .rounded_full()
+                    .bg(c(PRIMARY_CONT))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(if r.video { "videocam" } else { "call" }, 24., ON_PRIMARY_CONT)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(typo(div().truncate(), TypeRole::TitleMedium).child(format!("{} is calling", r.caller)))
+                    .child(typo(div().truncate().text_color(c(ON_VAR)), TypeRole::BodySmall).child(where_)),
+            )
+            .when_some(call_id, |d, id| {
+                let (mgr, room) = (self.mgr.clone(), room.clone());
+                d.child(
+                    div()
+                        .id("call-decline")
+                        .size(px(40.))
+                        .rounded_full()
+                        .bg(c(DANGER))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .child(icon("call_end", 22., ON_DANGER))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let (mgr, room, id) = (mgr.clone(), room.clone(), id.clone());
+                            this.rt.spawn(async move {
+                                if let Ok(a) = mgr.account(&room.account) {
+                                    let _ = a.decline_call(&room.room, &id).await;
+                                }
+                            });
+                            this.stop_ringing(cx);
+                        })),
+                )
+            })
+            .child(
+                IconButton::new("call-silence", sym("notifications_off"), "Silence")
+                    .on_click(cx.listener(|this, _, _, cx| this.stop_ringing(cx))),
+            )
+            .child(
+                MaterialButton::new("call-join")
+                    .variant(ButtonVariant::Filled)
+                    .icon(sym("call"))
+                    .child("Join")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Ok(a) = mgr.account(&room2.account) {
+                            cx.open_url(&a.call_link(&room2.room));
+                        }
+                        this.stop_ringing(cx);
+                    })),
+            );
+        Some(
+            div()
+                .absolute()
+                .top(px(16.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(enter_overlay(card, "ringing", -12.))
+                .into_any_element(),
+        )
     }
 
     /// The account the user panel shows: the current room's, else the rail filter's, else the first.
@@ -2578,6 +2735,7 @@ impl Render for AppView {
                         ),
                 )
             })
+            .children(self.render_ringing(cx))
             .when_some(self.toast.clone(), |d, t| {
                 // Top centre; dismisses itself after the short duration (or with its close button).
                 let this = cx.entity().downgrade();
@@ -2615,4 +2773,22 @@ impl Render for AppView {
                 )
             })
     }
+}
+
+/// Two seconds of a two-tone ring (440 + 480 Hz, as phones ring), fading in and out.
+fn ringtone() -> crate::audio::Clip {
+    static CLIP: std::sync::OnceLock<crate::audio::Clip> = std::sync::OnceLock::new();
+    CLIP.get_or_init(|| {
+        let rate = 48_000u32;
+        let samples: Vec<f32> = (0..rate * 2)
+            .map(|i| {
+                let t = i as f32 / rate as f32;
+                let env = (t * 20.).min(1.) * ((2. - t) * 20.).min(1.);
+                let tone = (t * 440. * std::f32::consts::TAU).sin() + (t * 480. * std::f32::consts::TAU).sin();
+                tone * 0.12 * env
+            })
+            .collect();
+        crate::audio::Clip { samples: samples.into(), channels: 1, rate }
+    })
+    .clone()
 }
