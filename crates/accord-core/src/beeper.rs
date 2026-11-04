@@ -269,6 +269,13 @@ impl crate::account::Account {
     /// Start signing in to a network: open the chat with its bridge bot and send `login`.
     /// The bot answers in that chat (a QR code, a code to enter, or questions).
     pub async fn connect_network(&self, protocol: &str) -> Result<matrix_sdk::ruma::OwnedRoomId> {
+        self.bridge_command(protocol, "login").await
+    }
+
+    /// Send a command to a network's bridge bot (in your chat with it) and return that chat,
+    /// where the bot answers: `start-chat <identifier>` opens a chat with someone on the network,
+    /// `search <query>` lists people there.
+    pub async fn bridge_command(&self, protocol: &str, command: &str) -> Result<matrix_sdk::ruma::OwnedRoomId> {
         let bot_local = match protocol {
             "gmessages" => "gmessagesbot".to_owned(),
             "discord" => "discordbot".to_owned(),
@@ -278,8 +285,22 @@ impl crate::account::Account {
         let room = self.open_dm(&bot).await?;
         if let Ok(r) = self.room(&room) {
             use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
-            r.send(RoomMessageEventContent::text_plain("login")).await?;
+            r.send(RoomMessageEventContent::text_plain(command)).await?;
         }
         Ok(room)
+    }
+
+    /// Accept a message request (the bridge tells the network, and the chat joins the inbox).
+    pub async fn accept_message_request(&self, room: &matrix_sdk::ruma::RoomId) -> Result<()> {
+        self.room(room)?.send_raw("com.beeper.accept_message_request", serde_json::json!({})).await?;
+        Ok(())
+    }
+
+    /// Delete a message request: the bridge deletes the chat on the network, then we leave it.
+    pub async fn delete_message_request(&self, room: &matrix_sdk::ruma::RoomId) -> Result<()> {
+        let r = self.room(room)?;
+        let _ = r.send_raw("com.beeper.delete_chat", serde_json::json!({ "from_message_request": true })).await;
+        r.leave().await?;
+        Ok(())
     }
 }

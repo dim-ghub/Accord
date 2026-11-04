@@ -2350,6 +2350,7 @@ impl Render for ChatView {
                     _ => {}
                 }
             }))
+            .children(self.render_request_banner(cx))
             .children(self.render_identity_warning(cx))
             .children(self.render_typing())
             .children(self.render_suggestions(cx))

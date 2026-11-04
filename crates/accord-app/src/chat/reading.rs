@@ -289,6 +289,79 @@ impl ChatView {
         )
     }
 
+    /// A Beeper message request: accept (the chat joins your inbox) or delete. Replying accepts too.
+    pub(super) fn render_request_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let b = self.summary.bridge.as_ref().filter(|b| b.message_request)?;
+        let key = self.summary.key.clone();
+        let (k1, k2) = (key.clone(), key);
+        use gpui_kit_material::prelude::{ButtonVariant, MaterialButton};
+        Some(
+            enter(
+                div()
+                    .mx(px(12.))
+                    .mb(px(6.))
+                    .px(px(16.))
+                    .py(px(12.))
+                    .rounded(px(20.))
+                    .bg(c(SURFACE_HI))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(icon("mark_email_unread", 22., PRIMARY))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                typo(div(), TypeRole::TitleSmall)
+                                    .child(format!("Message request on {}", b.network_name)),
+                            )
+                            .child(
+                                typo(div().text_color(c(ON_VAR)), TypeRole::BodySmall)
+                                    .child("They won't know you've seen it until you accept or reply."),
+                            ),
+                    )
+                    .child(MaterialButton::new("req-delete").variant(ButtonVariant::Text).child("Delete").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            let (mgr, k) = (this.mgr.clone(), k1.clone());
+                            let tx = this.notice_tx.clone();
+                            this.rt.spawn(async move {
+                                let res = match mgr.account(&k.account) {
+                                    Ok(a) => a.delete_message_request(&k.room).await,
+                                    Err(e) => Err(e),
+                                };
+                                if let Err(e) = res {
+                                    let _ = tx.unbounded_send(format!("Couldn't delete it: {e}"));
+                                }
+                            });
+                            cx.notify();
+                        }),
+                    ))
+                    .child(MaterialButton::new("req-accept").variant(ButtonVariant::Filled).child("Accept").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            let (mgr, k) = (this.mgr.clone(), k2.clone());
+                            let tx = this.notice_tx.clone();
+                            this.rt.spawn(async move {
+                                let res = match mgr.account(&k.account) {
+                                    Ok(a) => a.accept_message_request(&k.room).await,
+                                    Err(e) => Err(e),
+                                };
+                                if let Err(e) = res {
+                                    let _ = tx.unbounded_send(format!("Couldn't accept it: {e}"));
+                                }
+                            });
+                            cx.notify();
+                        }),
+                    )),
+                "request-banner",
+                4.,
+            )
+            .into_any_element(),
+        )
+    }
+
     /// "Alice's identity changed" above the composer, with a button to accept it.
     pub(super) fn render_identity_warning(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let w = self.identity_warnings.first()?.clone();

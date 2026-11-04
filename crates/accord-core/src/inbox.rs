@@ -424,6 +424,7 @@ mod tests {
             channel_name: None,
             bot: None,
             heuristic: false,
+            message_request: false,
         });
         wa.unread_notifications = 2;
         inbox.upsert(wa);
@@ -478,6 +479,7 @@ mod tests {
             channel_name: None,
             bot: None,
             heuristic: false,
+            message_request: false,
         };
         let mut wa = summary(acc, "!wa:x", 10);
         wa.bridge = Some(bridge("whatsapp"));

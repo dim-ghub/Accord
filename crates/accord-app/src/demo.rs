@@ -48,6 +48,7 @@ fn room(
             channel_name: None,
             bot: None,
             heuristic: false,
+            message_request: false,
         }),
         is_bridge_management: false,
         is_beeper_system: false,
@@ -96,7 +97,14 @@ pub fn fill(mgr: &AccountManager) {
     for r in [
         room(b, "!wc:beeper.local", "Weekend climbing crew", false, 0, wa, 9),
         room(b, "!fam:beeper.local", "Family", false, 1, wa, 8),
-        room(b, "!tom:beeper.local", "Tom Okafor", true, 0, wa, 3),
+        {
+            // A message request, kept apart in the list.
+            let mut r = room(b, "!tom:beeper.local", "Tom Okafor", true, 0, wa, 3);
+            if let Some(b) = &mut r.bridge {
+                b.message_request = true;
+            }
+            r
+        },
         room(b, "!lena:beeper.local", "Lena Koch", true, 0, tg, 7),
         room(b, "!ds:beeper.local", "Design study group", false, 5, tg, 6),
         room(b, "!mum:beeper.local", "Mum", true, 3, gm, 10),

@@ -152,6 +152,8 @@ pub struct AppView {
     toast: Option<String>,
     /// Someone calling, while it rings.
     ringing: Option<Ringing>,
+    /// Asking for who to chat with (or search for) on a network: protocol, search?, field.
+    bridge_prompt: Option<(String, bool, Entity<gpui_kit::component::input::InputState>)>,
     pending_open: Option<RoomKey>,
     demo: bool,
 }
@@ -385,6 +387,7 @@ impl AppView {
             seen_flows: HashSet::new(),
             toast: None,
             ringing: None,
+            bridge_prompt: None,
             pending_open: None,
             demo,
         };
@@ -949,6 +952,83 @@ impl AppView {
             });
         })
         .detach();
+    }
+
+    fn open_bridge_prompt(&mut self, protocol: String, search: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx));
+        input.update(cx, |s, cx| s.focus(window, cx));
+        self.bridge_prompt = Some((protocol, search, input));
+        cx.notify();
+    }
+
+    /// "New chat" / "Find people" on a network: the bridge bot does it and answers in its chat.
+    fn render_bridge_prompt(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (proto, search, input) = self.bridge_prompt.clone()?;
+        let network =
+            self.bridges.iter().find(|n| n.protocol == proto).map(|n| n.name.clone()).unwrap_or(proto.clone());
+        let (headline, label, go) = if search {
+            (format!("Find people on {network}"), "Name or username", "Search")
+        } else {
+            (format!("New chat on {network}"), "Phone number, username or ID", "Start chat")
+        };
+        Some(
+            MaterialDialog::new("bridge-prompt")
+                .modal(true)
+                .width(440.)
+                .headline(headline)
+                .supporting_text("The network's bridge answers in your chat with it, with links to open.")
+                .content(
+                    div()
+                        .px(px(24.))
+                        .child(TextField::new("bridge-prompt-field", &input).outlined().label(label).w_full()),
+                )
+                .action(
+                    MaterialButton::new("bridge-prompt-cancel").variant(ButtonVariant::Text).child("Cancel").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.bridge_prompt = None;
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .action(MaterialButton::new("bridge-prompt-go").variant(ButtonVariant::Filled).child(go).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        let text = input.read(cx).value().trim().to_owned();
+                        if text.is_empty() {
+                            return;
+                        }
+                        this.bridge_prompt = None;
+                        let command = if search { format!("search {text}") } else { format!("start-chat {text}") };
+                        this.bridge_command(proto.clone(), command, cx);
+                    }),
+                ))
+                .into_any_element(),
+        )
+    }
+
+    fn bridge_command(&mut self, protocol: String, command: String, cx: &mut Context<Self>) {
+        let Some(id) = self.accounts.iter().find(|a| a.meta.kind == AccountKind::Beeper).map(|a| a.meta.id) else {
+            self.toast = Some("Add your Beeper account first".into());
+            cx.notify();
+            return;
+        };
+        let mgr = self.mgr.clone();
+        let task = on_backend(&self.rt, async move {
+            let room = mgr.account(&id)?.bridge_command(&protocol, &command).await?;
+            Ok::<_, accord_core::Error>(RoomKey::new(id, room))
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |t, cx| match res {
+                Some(Ok(key)) => t.wait_and_open(key, cx),
+                Some(Err(e)) => {
+                    t.toast = Some(format!("Couldn't reach the bridge: {e}"));
+                    cx.notify();
+                }
+                None => {}
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1868,6 +1948,16 @@ impl AppView {
                 out.push(PanelItem::Invite(*ix, r.key.clone(), list_corners(i, n)));
             }
         }
+        // Beeper message requests stay apart until accepted.
+        let (requests, joined): (Vec<_>, Vec<_>) =
+            joined.into_iter().partition(|(_, r)| r.bridge.as_ref().is_some_and(|b| b.message_request));
+        if !requests.is_empty() {
+            out.push(PanelItem::Label(format!("Message requests · {}", requests.len())));
+            let n = requests.len();
+            for (i, (ix, r)) in requests.iter().enumerate() {
+                out.push(PanelItem::Room(*ix, r.key.clone(), list_corners(i, n), r.preview.is_some()));
+            }
+        }
         let favourites: Vec<_> = joined.iter().copied().filter(|(_, r)| r.is_favourite).collect();
         let low: Vec<_> = joined.iter().copied().filter(|(_, r)| !r.is_favourite && r.is_low_priority).collect();
         let rest: Vec<_> = joined.iter().copied().filter(|(_, r)| !r.is_favourite && !r.is_low_priority).collect();
@@ -2017,6 +2107,10 @@ impl AppView {
             Server::Bridge(p) if self.bridge_states.get(p).is_some_and(|s| !s.ok()) => Some(p.clone()),
             _ => None,
         };
+        let bridge_proto = match &self.server {
+            Server::Bridge(p) => Some(p.clone()),
+            _ => None,
+        };
         let space_key = match &self.server {
             Server::Space(k) => Some(k.clone()),
             _ => None,
@@ -2049,6 +2143,30 @@ impl AppView {
                                     this.connect_network(proto.clone(), window, cx)
                                 })),
                         ),
+                    )
+                })
+                .when_some(bridge_proto, |d, proto| {
+                    let p2 = proto.clone();
+                    d.child(
+                        div()
+                            .absolute()
+                            .bottom(px(8.))
+                            .right(px(8.))
+                            .flex()
+                            .child(MaterialTooltip::plain("bridge-new-tip", "New chat").trigger(
+                                IconButton::new("bridge-new", sym("edit_square"), "New chat").on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.open_bridge_prompt(proto.clone(), false, window, cx)
+                                    },
+                                )),
+                            ))
+                            .child(MaterialTooltip::plain("bridge-find-tip", "Find people").trigger(
+                                IconButton::new("bridge-find", sym("person_search"), "Find people").on_click(
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.open_bridge_prompt(p2.clone(), true, window, cx)
+                                    }),
+                                ),
+                            )),
                     )
                 })
                 .when_some(space_key, |d, space| {
@@ -2678,6 +2796,7 @@ impl Render for AppView {
             })
             .children(self.closing.iter().cloned())
             .children(self.render_quick(cx))
+            .children(self.render_bridge_prompt(cx))
             .when_some(self.confirm_leave.clone(), |d, r| {
                 let this = cx.entity().downgrade();
                 d.child(

@@ -23,6 +23,10 @@ pub struct BridgeInfo {
     pub bot: Option<String>,
     /// True when this was guessed from user IDs rather than read from state.
     pub heuristic: bool,
+    /// Beeper: a chat from someone you haven't talked to (`com.beeper.message_request` on the
+    /// bridge info's channel); kept apart until you accept or reply.
+    #[serde(default)]
+    pub message_request: bool,
 }
 
 #[derive(Deserialize)]
@@ -30,6 +34,8 @@ struct Section {
     id: Option<String>,
     displayname: Option<String>,
     avatar_url: Option<String>,
+    #[serde(rename = "com.beeper.message_request", default)]
+    message_request: bool,
 }
 
 #[derive(Deserialize)]
@@ -48,6 +54,7 @@ pub fn parse_bridge_content(content: &serde_json::Value) -> Option<BridgeInfo> {
         network_name: protocol.displayname.unwrap_or_else(|| network_display_name(&id).to_owned()),
         network_avatar: protocol.avatar_url,
         channel_id: c.channel.as_ref().and_then(|c| c.id.clone()),
+        message_request: c.channel.as_ref().is_some_and(|c| c.message_request),
         channel_name: c.channel.and_then(|c| c.displayname),
         bot: c.bridgebot,
         protocol: normalise_protocol(&id).to_owned(),
@@ -117,6 +124,7 @@ pub fn guess_from_user_id(user_id: &str) -> Option<BridgeInfo> {
         channel_name: None,
         bot: is_bot.then(|| user_id.to_owned()),
         heuristic: true,
+        message_request: false,
     })
 }
 
@@ -166,6 +174,18 @@ pub fn is_management_room(bridge: Option<&BridgeInfo>, joined_members: u64, hero
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_message_request() {
+        let c = serde_json::json!({
+            "bridgebot": "@whatsappbot:beeper.local",
+            "protocol": {"id": "whatsapp", "displayname": "WhatsApp"},
+            "channel": {"id": "123", "com.beeper.message_request": true}
+        });
+        assert!(parse_bridge_content(&c).unwrap().message_request);
+        let c = serde_json::json!({"protocol": {"id": "whatsapp"}, "channel": {"id": "123"}});
+        assert!(!parse_bridge_content(&c).unwrap().message_request);
+    }
 
     #[test]
     fn parses_mautrix_state() {
