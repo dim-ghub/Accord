@@ -16,6 +16,7 @@ mod highlight;
 mod info;
 mod login;
 mod prefs;
+mod reminders;
 mod richtext;
 mod settings;
 mod theme;
@@ -62,6 +63,7 @@ fn main() -> anyhow::Result<()> {
         if demo { Arc::new(accord_store::MemorySecretStore::default()) } else { secret_store(&paths)? };
 
     let prefs = prefs::Prefs::load(&paths.data);
+    let reminders = reminders::Reminders::load(&paths.data);
     accord_notify::set_sounds(prefs.notification_sounds);
     // `--minimised` starts in the tray (for a desktop's own autostart entry).
     let start_minimised = std::env::args().any(|a| a == "--minimised");
@@ -102,6 +104,7 @@ fn main() -> anyhow::Result<()> {
         gpui_kit_material::theme::init_component_theme(theme::scheme_for(prefs.accent, dark), prefs.text_scale, cx);
         cx.set_global(prefs.clone());
         cx.set_global(audio::AudioOut::default());
+        cx.set_global(reminders);
         let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
         gpui_kit::open_window(
             WindowOptions {

@@ -174,6 +174,41 @@ impl AppView {
         })
         .detach();
 
+        // Due reminders: mark the chat unread and notify.
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(20)).await;
+            let alive = this
+                .update(cx, |t, cx| {
+                    let due = cx.global_mut::<crate::reminders::Reminders>().take_due(crate::reminders::now_ms());
+                    for r in due {
+                        run_room_action(&t.mgr, &t.rt, r.key.clone(), RoomAction::MarkUnread);
+                        t.mgr.notifications().submit(accord_core::IncomingNotification {
+                            key: r.key.clone(),
+                            event_id: format!("reminder-{}", r.at_ms),
+                            sender: String::new(),
+                            sender_name: Some("Reminder".into()),
+                            sender_avatar: None,
+                            room_name: r.room_name.clone(),
+                            room_avatar: None,
+                            body: format!("You asked to be reminded about {}", r.room_name),
+                            kind: accord_core::NotificationKind::Message,
+                            is_dm: false,
+                            is_highlight: true,
+                            sound: true,
+                            timestamp_ms: r.at_ms,
+                            network: None,
+                        });
+                        t.toast = Some(format!("Reminder: {}", r.room_name));
+                    }
+                    cx.notify();
+                })
+                .is_ok();
+            if !alive {
+                break;
+            }
+        })
+        .detach();
+
         // Hidden online status: tell each server once its account is up.
         if !demo && !crate::prefs::Prefs::get(cx).share_presence {
             for a in mgr.accounts() {
@@ -1829,7 +1864,27 @@ impl AppView {
             Server::Space(k) if r.parent_spaces.contains(&k.room) => Some(k.clone()),
             _ => None,
         };
-        move |_, _| {
+        let room_name = r.name.clone();
+        move |_, cx| {
+            // Reminders: preset times, or cancel the one that's set.
+            let reminder_at = cx.global::<crate::reminders::Reminders>().at(&key);
+            let remind_items: Vec<MaterialMenuItem> = match reminder_at {
+                Some(at) => {
+                    let k = key.clone();
+                    vec![MaterialMenuItem::new(format!("Cancel reminder ({})", crate::reminders::describe(at)))
+                        .leading(icon("alarm_off", 20., ON_VAR))
+                        .on_click(move |_, _, cx| cx.global_mut::<crate::reminders::Reminders>().cancel(&k))]
+                }
+                None => crate::reminders::presets(chrono::Local::now())
+                    .into_iter()
+                    .map(|(label, at)| {
+                        let (k, name) = (key.clone(), room_name.clone());
+                        MaterialMenuItem::new(label).leading(icon("alarm", 20., ON_VAR)).on_click(move |_, _, cx| {
+                            cx.global_mut::<crate::reminders::Reminders>().set(k.clone(), at, name.clone())
+                        })
+                    })
+                    .collect(),
+            };
             let act = |label: &str, ic: &str, action: RoomAction| {
                 let (mgr, rt, key) = (mgr.clone(), rt.clone(), key.clone());
                 MaterialMenuItem::new(label.to_owned())
@@ -1886,6 +1941,7 @@ impl AppView {
                         })),
                     ),
                 )
+                .group(MenuGroup::new().label("Remind me").items(remind_items))
                 .group(MenuGroup::new().label("Notifications").items([
                     notify("Default", "notifications", None),
                     notify("All messages", "notifications_active", Some(Mode::AllMessages)),
