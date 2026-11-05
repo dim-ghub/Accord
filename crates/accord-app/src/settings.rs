@@ -288,6 +288,7 @@ impl SettingsView {
             let col = *col;
             div()
                 .id(SharedString::from(format!("acol-{col:06x}")))
+                .accessible(gpui::Role::Button, "Account colour")
                 .size(px(28.))
                 .rounded_full()
                 .bg(hex(col))
@@ -857,6 +858,7 @@ impl SettingsView {
             MaterialTooltip::plain(SharedString::from(format!("accent-tip-{seed:06x}")), *name).trigger(
                 div()
                     .id(SharedString::from(format!("accent-{seed:06x}")))
+                    .accessible(gpui::Role::Button, *name)
                     .size(px(36.))
                     .rounded_full()
                     .bg(hex(seed))
@@ -1711,6 +1713,7 @@ impl Row {
         });
         div()
             .id(self.id)
+            .accessible(gpui::Role::Button, self.title.clone())
             .w_full()
             .min_h(px(56.))
             .px(px(16.))
@@ -1779,6 +1782,7 @@ fn nav_item(
     let radius = |outer: bool| px(lerp(if outer { OUTER_R } else { INNER_R }, OUTER_R, morph));
     div()
         .id(id)
+        .accessible(gpui::Role::Tab, title.to_owned())
         .w_full()
         .min_h(px(64.))
         .px(px(16.))

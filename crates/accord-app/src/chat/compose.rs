@@ -568,6 +568,7 @@ impl ChatView {
             list = list.child(
                 div()
                     .id(SharedString::from(format!("suggest-{i}")))
+                    .accessible(gpui::Role::ListBoxOption, s.label.clone())
                     .px(px(12.))
                     .py(px(6.))
                     .rounded(px(16.))
@@ -680,6 +681,7 @@ impl ChatView {
                         .trigger(
                             div()
                                 .id(SharedString::from(format!("ce-{}-{}", pack.name, e.shortcode)))
+                                .accessible(gpui::Role::Button, format!(":{}:", e.shortcode))
                                 .size(px(size))
                                 .p(px(4.))
                                 .rounded(px(12.))
@@ -728,6 +730,7 @@ impl ChatView {
                 cells = cells.child(
                     div()
                         .id(SharedString::from(format!("emoji-{e}")))
+                        .accessible(gpui::Role::Button, e.clone())
                         .size(px(40.))
                         .rounded(px(12.))
                         .flex()

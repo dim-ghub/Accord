@@ -460,6 +460,7 @@ impl ChatView {
         Some(
             div()
                 .id("pinned-banner")
+                .accessible(gpui::Role::Button, "Pinned messages")
                 .mx(px(12.))
                 .mt(px(6.))
                 .px(px(14.))

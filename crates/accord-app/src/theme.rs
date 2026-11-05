@@ -269,3 +269,21 @@ pub fn count_pill(text: impl Into<SharedString>, mention: bool) -> Div {
 pub fn section_label(text: impl Into<SharedString>) -> Div {
     typo(div().px(px(16.)).pt(px(16.)).pb(px(4.)).text_color(c(PRIMARY)), TypeRole::TitleSmall).child(text.into())
 }
+
+/// Custom clickable elements made usable without a mouse: in the Tab order (Enter and Space
+/// click them), named and given a role for screen readers, and ringed when focused by keyboard.
+pub trait Accessible: gpui::StatefulInteractiveElement + Styled + Sized {
+    fn accessible(self, role: gpui::Role, label: impl Into<gpui::SharedString>) -> Self {
+        self.role(role).aria_label(label).focusable().tab_stop(true).focus_visible(|s| {
+            s.shadow(vec![gpui::BoxShadow {
+                color: c(PRIMARY).into(),
+                offset: gpui::point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(2.),
+                inset: false,
+            }])
+        })
+    }
+}
+
+impl<E: gpui::StatefulInteractiveElement + Styled> Accessible for E {}

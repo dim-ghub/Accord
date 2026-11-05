@@ -1053,6 +1053,7 @@ impl ChatView {
                 let url = format!("https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=15/{lat}/{lon}");
                 div()
                     .id(SharedString::from(format!("loc-{key}")))
+                    .accessible(gpui::Role::Link, "Open location in a map")
                     .w(px(280.))
                     .p(px(12.))
                     .rounded(px(16.))
@@ -1104,6 +1105,7 @@ impl ChatView {
                     let k = key.clone();
                     return div()
                         .id(SharedString::from(format!("load-{key}")))
+                        .accessible(gpui::Role::Button, "Load image")
                         .w(px(dw))
                         .h(px(dh.min(160.)))
                         .rounded(px(18.))
@@ -1124,6 +1126,7 @@ impl ChatView {
                 self.load_image(key.clone(), source, thumb, room.clone(), cx);
                 let frame = div()
                     .id(SharedString::from(format!("img-{key}")))
+                    .accessible(gpui::Role::Image, "Image, open full size")
                     .w(px(dw))
                     .h(px(dh))
                     .rounded(px(18.))
@@ -1165,6 +1168,7 @@ impl ChatView {
                 let label = name.clone();
                 div()
                     .id(SharedString::from(format!("file-{name}-{detail}")))
+                    .accessible(gpui::Role::Button, format!("Download {name}"))
                     .mt(px(4.))
                     .flex()
                     .items_center()
@@ -1230,6 +1234,7 @@ impl ChatView {
             row = row.child(
                 div()
                     .id(SharedString::from(format!("react-{ix}-{key}")))
+                    .accessible(gpui::Role::Button, format!("{key}, {} reacted", senders.len()))
                     .h(px(28.))
                     .px(px(10.))
                     .rounded_full()
@@ -1494,6 +1499,7 @@ impl ChatView {
                 pill = pill.child(
                     div()
                         .id(SharedString::from(format!("pick-{key}-{r}")))
+                        .accessible(gpui::Role::Button, format!("React with {r}"))
                         .size(px(40.))
                         .rounded_full()
                         .flex()
@@ -1637,6 +1643,7 @@ impl ChatView {
             Some(
                 div()
                     .id(SharedString::from(format!("thread-{root}")))
+                    .accessible(gpui::Role::Button, "Open thread")
                     .mt(px(4.))
                     .px(px(12.))
                     .py(px(4.))
@@ -1830,6 +1837,18 @@ impl ChatView {
         let hover_id = id.clone();
         div()
             .id(SharedString::from(id))
+            .accessible(
+                gpui::Role::Button,
+                match icon_name {
+                    "add_reaction" | "mood" => "React",
+                    "reply" => "Reply",
+                    "forum" => "Reply in a thread",
+                    "edit" => "Edit",
+                    "more_vert" => "More",
+                    other => other,
+                }
+                .to_owned(),
+            )
             .size(px(40.))
             .flex_none()
             .rounded_full()
@@ -2169,6 +2188,7 @@ impl Render for ChatView {
                 .child(
                     div()
                         .id("cancel-mode")
+                        .accessible(gpui::Role::Button, "Cancel reply or edit")
                         .size(px(24.))
                         .rounded_full()
                         .flex()
@@ -2373,6 +2393,7 @@ impl Render for ChatView {
         const SEND: f32 = 48.;
         let send = div()
             .id("send")
+            .accessible(gpui::Role::Button, "Send")
             .size(px(SEND))
             .flex_none()
             .rounded(px(16.))

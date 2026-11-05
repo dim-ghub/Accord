@@ -64,6 +64,7 @@ impl ChatView {
         let (k1, s1, r1) = (key.clone(), source.clone(), room.clone());
         let button = div()
             .id(SharedString::from(format!("play-{key}")))
+            .accessible(gpui::Role::Button, if playing { "Pause" } else { "Play" })
             .size(px(40.))
             .flex_none()
             .rounded_full()
@@ -335,6 +336,7 @@ impl ChatView {
         let (n, s, r) = (name.clone(), source.clone(), room.clone());
         div()
             .id(SharedString::from(format!("video-{key}")))
+            .accessible(gpui::Role::Button, format!("Play video {name}"))
             .mt(px(4.))
             .relative()
             .w(px(dw))

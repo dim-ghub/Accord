@@ -1322,6 +1322,7 @@ impl AppView {
                 d.child(
                     div()
                         .id("call-decline")
+                        .accessible(gpui::Role::Button, "Decline call")
                         .size(px(40.))
                         .rounded_full()
                         .bg(c(DANGER))
@@ -1440,6 +1441,7 @@ impl AppView {
             .id(id.clone())
             .relative()
             .size_full()
+            .accessible(gpui::Role::Button, label.clone())
             .text_color(colors.1)
             .font_weight(FontWeight::SEMIBOLD)
             .text_size(px(16.))
@@ -1744,6 +1746,7 @@ impl AppView {
         let hover_key = r.key.clone();
         let row = div()
             .id(SharedString::from(id.clone()))
+            .accessible(gpui::Role::Button, r.name.clone())
             .w_full()
             .min_h(px(if preview.is_some() { 56. } else { 44. }))
             .px(px(12.))
@@ -2317,6 +2320,7 @@ impl AppView {
                 .clamp(0., 1.);
         let identity = div()
             .id("user-panel")
+            .accessible(gpui::Role::Button, "Account panel")
             .flex_1()
             .min_w(px(0.))
             .flex()

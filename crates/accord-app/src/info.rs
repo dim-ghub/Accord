@@ -202,6 +202,7 @@ impl RoomInfoView {
         let pick = m.clone();
         div()
             .id(SharedString::from(format!("member-{}", m.user_id)))
+            .accessible(gpui::Role::Button, m.name().to_owned())
             .px(px(12.))
             .py(px(6.))
             .flex()
