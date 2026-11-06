@@ -289,7 +289,7 @@ impl ChatView {
             )
             .child(
                 typo(div().pr(px(8.)).text_color(c(ON_VAR)), TypeRole::BodySmall)
-                    .child("Recording… send with the arrow"),
+                    .child(tr("Recording… send with the arrow")),
             )
             .into_any_element()
     }

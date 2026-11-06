@@ -35,6 +35,8 @@ pub struct Prefs {
     /// Send read receipts privately (others don't see what you've read).
     pub private_receipts: bool,
     pub send_typing: bool,
+    /// Interface language: a code from `i18n::LANGUAGES`, or "system".
+    pub language: String,
     /// Tell servers you're online (presence).
     pub share_presence: bool,
     pub autoload_images: bool,
@@ -54,6 +56,7 @@ impl Default for Prefs {
             show_receipts: true,
             private_receipts: false,
             send_typing: true,
+            language: "system".into(),
             share_presence: true,
             autoload_images: true,
             notification_sounds: true,
@@ -112,6 +115,7 @@ impl Prefs {
         let mut p = cx.global::<Prefs>().clone();
         f(&mut p);
         p.save();
+        crate::i18n::set_language(&p.language);
         let dark = p.dark(cx);
         let mode = if dark { gpui_kit::component::ThemeMode::Dark } else { gpui_kit::component::ThemeMode::Light };
         gpui_kit::component::Theme::change(mode, Some(window), cx);

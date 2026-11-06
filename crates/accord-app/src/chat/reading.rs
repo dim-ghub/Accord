@@ -206,7 +206,7 @@ impl ChatView {
                     d.child(
                         gpui_kit_material::prelude::MaterialButton::new(SharedString::from(format!("end-{start_id}")))
                             .variant(gpui_kit_material::prelude::ButtonVariant::Text)
-                            .child("End poll")
+                            .child(tr("End poll"))
                             .on_click(cx.listener(move |this, _, _, _| {
                                 if let Some(tl) = this.sources[src].timeline.clone() {
                                     let sid = sid.clone();
@@ -320,10 +320,10 @@ impl ChatView {
                             )
                             .child(
                                 typo(div().text_color(c(ON_VAR)), TypeRole::BodySmall)
-                                    .child("They won't know you've seen it until you accept or reply."),
+                                    .child(tr("They won't know you've seen it until you accept or reply.")),
                             ),
                     )
-                    .child(MaterialButton::new("req-delete").variant(ButtonVariant::Text).child("Delete").on_click(
+                    .child(MaterialButton::new("req-delete").variant(ButtonVariant::Text).child(tr("Delete")).on_click(
                         cx.listener(move |this, _, _, cx| {
                             let (mgr, k) = (this.mgr.clone(), k1.clone());
                             let tx = this.notice_tx.clone();
@@ -339,22 +339,24 @@ impl ChatView {
                             cx.notify();
                         }),
                     ))
-                    .child(MaterialButton::new("req-accept").variant(ButtonVariant::Filled).child("Accept").on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            let (mgr, k) = (this.mgr.clone(), k2.clone());
-                            let tx = this.notice_tx.clone();
-                            this.rt.spawn(async move {
-                                let res = match mgr.account(&k.account) {
-                                    Ok(a) => a.accept_message_request(&k.room).await,
-                                    Err(e) => Err(e),
-                                };
-                                if let Err(e) = res {
-                                    let _ = tx.unbounded_send(format!("Couldn't accept it: {e}"));
-                                }
-                            });
-                            cx.notify();
-                        }),
-                    )),
+                    .child(
+                        MaterialButton::new("req-accept").variant(ButtonVariant::Filled).child(tr("Accept")).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                let (mgr, k) = (this.mgr.clone(), k2.clone());
+                                let tx = this.notice_tx.clone();
+                                this.rt.spawn(async move {
+                                    let res = match mgr.account(&k.account) {
+                                        Ok(a) => a.accept_message_request(&k.room).await,
+                                        Err(e) => Err(e),
+                                    };
+                                    if let Err(e) = res {
+                                        let _ = tx.unbounded_send(format!("Couldn't accept it: {e}"));
+                                    }
+                                });
+                                cx.notify();
+                            }),
+                        ),
+                    ),
                 "request-banner",
                 4.,
             )
@@ -527,7 +529,7 @@ impl ChatView {
                                 gpui_kit_material::prelude::MaterialButton::new("lightbox-save")
                                     .variant(gpui_kit_material::prelude::ButtonVariant::Tonal)
                                     .icon(sym("download"))
-                                    .child("Save")
+                                    .child(tr("Save"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.save_file(name.clone(), source.clone(), room.clone());
                                         cx.stop_propagation();
@@ -536,7 +538,7 @@ impl ChatView {
                             .child(
                                 gpui_kit_material::prelude::MaterialButton::new("lightbox-close")
                                     .variant(gpui_kit_material::prelude::ButtonVariant::Text)
-                                    .child("Close")
+                                    .child(tr("Close"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.lightbox = None;
                                         cx.notify();
@@ -667,7 +669,7 @@ impl ChatView {
             gpui_kit_material::prelude::MaterialDialog::new("view-source")
                 .modal(true)
                 .width(640.)
-                .headline("Event source")
+                .headline(tr("Event source"))
                 .content(
                     div()
                         .id("source-scroll")
@@ -693,13 +695,13 @@ impl ChatView {
                 .action(
                     gpui_kit_material::prelude::MaterialButton::new("source-copy")
                         .variant(gpui_kit_material::prelude::ButtonVariant::Text)
-                        .child("Copy")
+                        .child(tr("Copy"))
                         .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()))),
                 )
                 .action(
                     gpui_kit_material::prelude::MaterialButton::new("source-close")
                         .variant(gpui_kit_material::prelude::ButtonVariant::Filled)
-                        .child("Close")
+                        .child(tr("Close"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.source_view = None;
                             cx.notify();
@@ -803,7 +805,7 @@ impl ChatView {
             gpui_kit_material::prelude::MaterialDialog::new("message-search")
                 .modal(true)
                 .width(560.)
-                .headline("Search messages")
+                .headline(tr("Search messages"))
                 .content(
                     div()
                         .px(px(24.))
@@ -813,13 +815,13 @@ impl ChatView {
                         .child(
                             gpui_kit_material::prelude::TextField::new("search-field", field)
                                 .outlined()
-                                .label("Search, then press Enter")
+                                .label(tr("Search, then press Enter"))
                                 .w_full(),
                         )
                         .when(encrypted, |d| {
                             d.child(
                                 typo(div().text_color(c(ON_VAR)), TypeRole::BodySmall)
-                                    .child("Encrypted: searched on this device, through recent history (about the last thousand messages)."),
+                                    .child(tr("Encrypted: searched on this device, through recent history (about the last thousand messages).")),
                             )
                         })
                         .when(*loading, |d| {
@@ -1044,7 +1046,7 @@ impl ChatView {
             MaterialDialog::new("files-dialog")
                 .modal(true)
                 .width(520.)
-                .headline("Shared files")
+                .headline(tr("Shared files"))
                 .supporting_text(if n == 0 {
                     "No files in the loaded history. Scroll up to load older messages."
                 } else {

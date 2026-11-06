@@ -396,7 +396,7 @@ fn field(id: &'static str, label: &str, input: &Entity<InputState>) -> impl Into
 /// A QR code drawn from its modules (dark squares on a white card, with the quiet zone).
 pub(crate) fn qr_image(bytes: &[u8]) -> AnyElement {
     let Ok(code) = qrcode::QrCode::new(bytes) else {
-        return div().child("Couldn't make the QR code").into_any_element();
+        return div().child(tr("Couldn't make the QR code")).into_any_element();
     };
     let width = code.width();
     let colors = code.to_colors();
@@ -457,8 +457,8 @@ impl Render for LoginView {
                                 cx,
                             ))
                             .child(
-                                ListItem::new("mxorg-qr", "Sign in with a QR code")
-                                    .supporting("Scan it with a phone that's already signed in")
+                                ListItem::new("mxorg-qr", tr("Sign in with a QR code"))
+                                    .supporting(tr("Scan it with a phone that's already signed in"))
                                     .leading(ListLeading::Icon(sym("qr_code_2")))
                                     .trailing(ListTrailing::Icon(sym("chevron_right")))
                                     .container(ColorRole::SURFACE_CONTAINER_HIGH)
@@ -470,8 +470,8 @@ impl Render for LoginView {
                                     })),
                             )
                             .child(
-                                ListItem::new("mxorg-new", "Create a matrix.org account")
-                                    .supporting("Sign up in your browser")
+                                ListItem::new("mxorg-new", tr("Create a matrix.org account"))
+                                    .supporting(tr("Sign up in your browser"))
                                     .leading(ListLeading::Icon(sym("person_add")))
                                     .trailing(ListTrailing::Icon(sym("chevron_right")))
                                     .container(ColorRole::SURFACE_CONTAINER_HIGH)
@@ -513,7 +513,7 @@ impl Render for LoginView {
                 body = body
                     .child(
                         typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium)
-                            .child("Beeper emailed you a sign-in code."),
+                            .child(tr("Beeper emailed you a sign-in code.")),
                     )
                     .child(field("code", "Code", &self.code));
                 actions.push(
@@ -528,7 +528,7 @@ impl Render for LoginView {
                     actions.push(
                         MaterialButton::new("use-sso")
                             .variant(ButtonVariant::Text)
-                            .child("Single sign-on")
+                            .child(tr("Single sign-on"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let (mgr, pending, tx) = (this.mgr.clone(), this.pending.clone(), this.tx.clone());
                                 this.step = Step::Browser("Opening your browser…".into());
@@ -555,7 +555,7 @@ impl Render for LoginView {
                 body = body
                     .child(
                         typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium)
-                            .child("Type the two-digit code your other device shows."),
+                            .child(tr("Type the two-digit code your other device shows.")),
                     )
                     .child(field("qr-check", "Code", &self.check));
                 actions.push(
@@ -584,7 +584,7 @@ impl Render for LoginView {
                 body = body
                     .child(
                         typo(div(), TypeRole::BodyLarge)
-                            .child("Finish signing in in your browser, then come back here."),
+                            .child(tr("Finish signing in in your browser, then come back here.")),
                     )
                     .child(typo(div().text_color(c(ON_MUTED)), TypeRole::BodySmall).child(url.clone()));
             }
@@ -612,7 +612,7 @@ impl Render for LoginView {
             .action(
                 MaterialButton::new("login-cancel")
                     .variant(ButtonVariant::Text)
-                    .child("Cancel")
+                    .child(tr("Cancel"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(LoginEvent::Close))),
             );
         for a in actions {

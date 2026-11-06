@@ -294,11 +294,11 @@ impl ChatView {
         let placeholder = if thread_root.is_some() {
             "Reply in thread".to_owned()
         } else if !summary.merged_networks.is_empty() {
-            format!("Message {}", summary.name)
+            tr("Message {}").replace("{}", &summary.name)
         } else {
             match &summary.bridge {
                 Some(b) => format!("Message {} ({} via {})", summary.name, b.network_name, account_label),
-                None if summary.is_dm => format!("Message @{}", summary.name),
+                None if summary.is_dm => tr("Message {}").replace("{}", &format!("@{}", summary.name)),
                 None => format!("Message #{}", summary.name),
             }
         };
@@ -1085,7 +1085,7 @@ impl ChatView {
                 .italic()
                 .text_color(c(ON_MUTED))
                 .child(icon("delete", 14., ON_MUTED))
-                .child("Message deleted")
+                .child(tr("Message deleted"))
                 .into_any_element(),
             Body::Undecryptable => div()
                 .text_size(px(15.))
@@ -1120,7 +1120,7 @@ impl ChatView {
                             cx.notify();
                         }))
                         .child(icon("image", 20., ON_VAR))
-                        .child(typo(div().text_color(c(ON_VAR)), TypeRole::LabelLarge).child("Load image"))
+                        .child(typo(div().text_color(c(ON_VAR)), TypeRole::LabelLarge).child(tr("Load image")))
                         .into_any_element();
                 }
                 self.load_image(key.clone(), source, thumb, room.clone(), cx);
@@ -1151,7 +1151,7 @@ impl ChatView {
                         .justify_center()
                         .text_size(px(13.))
                         .text_color(c(ON_VAR))
-                        .child("Image unavailable"),
+                        .child(tr("Image unavailable")),
                     _ => frame,
                 };
                 div()
@@ -1351,17 +1351,18 @@ impl ChatView {
             // More: a Material menu with what else can be done to the message.
             let mut menu = MaterialMenu::new(SharedString::from(format!("more-menu-{key}"))).width(200.);
             if let Some(text) = ev.content().as_message().map(|m| m.body().to_owned()) {
-                menu =
-                    menu.item(MaterialMenuItem::new("Copy text").leading(icon("content_copy", 20., ON_VAR)).on_click(
-                        move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone())),
-                    ));
+                menu = menu.item(
+                    MaterialMenuItem::new(tr("Copy text"))
+                        .leading(icon("content_copy", 20., ON_VAR))
+                        .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()))),
+                );
             }
             if let Some(msg) = ev.content().as_message() {
                 let content = accord_core::matrix_sdk::ruma::events::room::message::RoomMessageEventContent::new(
                     msg.msgtype().clone(),
                 );
                 let this = this.clone();
-                menu = menu.item(MaterialMenuItem::new("Forward").leading(icon("forward", 20., ON_VAR)).on_click(
+                menu = menu.item(MaterialMenuItem::new(tr("Forward")).leading(icon("forward", 20., ON_VAR)).on_click(
                     move |_, _, cx| {
                         let content = content.clone();
                         let _ = this.update(cx, |_, cx| cx.emit(ChatEvent::Forward(Box::new(content))));
@@ -1370,13 +1371,14 @@ impl ChatView {
             }
             if let Some(event_id) = ev.event_id().filter(|_| self.thread_root.is_none()) {
                 let (this, room2, eid) = (this.clone(), room.clone(), event_id.to_string());
-                menu =
-                    menu.item(MaterialMenuItem::new("Reply in thread").leading(icon("forum", 20., ON_VAR)).on_click(
+                menu = menu.item(
+                    MaterialMenuItem::new(tr("Reply in thread")).leading(icon("forum", 20., ON_VAR)).on_click(
                         move |_, _, cx| {
                             let (room2, eid) = (room2.clone(), eid.clone());
                             let _ = this.update(cx, |_, cx| cx.emit(ChatEvent::OpenThread(room2, eid)));
                         },
-                    ));
+                    ),
+                );
                 let pinned = self.pinned.iter().any(|p| p == event_id.as_str());
                 let (tl, eid) = (self.sources[src].timeline.clone(), event_id.to_string());
                 let rt = self.rt.clone();
@@ -1397,7 +1399,7 @@ impl ChatView {
             }
             if let Some(json) = ev.original_json().or(ev.latest_json()).map(|j| j.json().get().to_owned()) {
                 let this = this.clone();
-                menu = menu.item(MaterialMenuItem::new("View source").leading(icon("code", 20., ON_VAR)).on_click(
+                menu = menu.item(MaterialMenuItem::new(tr("View source")).leading(icon("code", 20., ON_VAR)).on_click(
                     move |_, _, cx| {
                         let pretty = serde_json::from_str::<serde_json::Value>(&json)
                             .ok()
@@ -1413,13 +1415,13 @@ impl ChatView {
             if let Some(event_id) = ev.event_id() {
                 let link = format!("https://matrix.to/#/{}/{}", room.room, event_id);
                 menu =
-                    menu.item(MaterialMenuItem::new("Copy link").leading(icon("link", 20., ON_VAR)).on_click(
+                    menu.item(MaterialMenuItem::new(tr("Copy link")).leading(icon("link", 20., ON_VAR)).on_click(
                         move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone())),
                     ));
                 if !ev.is_own() {
                     let (mgr, rt, key, eid, this) =
                         (self.mgr.clone(), self.rt.clone(), room.clone(), event_id.to_string(), this.clone());
-                    menu = menu.item(MaterialMenuItem::new("Report").leading(icon("flag", 20., ON_VAR)).on_click(
+                    menu = menu.item(MaterialMenuItem::new(tr("Report")).leading(icon("flag", 20., ON_VAR)).on_click(
                         move |_, _, cx| {
                             let (mgr, key, eid) = (mgr.clone(), key.clone(), eid.clone());
                             rt.spawn(async move {
@@ -1437,7 +1439,7 @@ impl ChatView {
             }
             if ev.is_own() && ev.is_editable() {
                 let (evc, this) = (ev.clone(), this.clone());
-                menu = menu.item(MaterialMenuItem::new("Edit").leading(icon("edit", 20., ON_VAR)).on_click(
+                menu = menu.item(MaterialMenuItem::new(tr("Edit")).leading(icon("edit", 20., ON_VAR)).on_click(
                     move |_, window, cx| {
                         let _ = this.update(cx, |this, cx| this.start_edit(src, &evc, window, cx));
                     },
@@ -1445,7 +1447,7 @@ impl ChatView {
             }
             if ev.is_own() {
                 let (evc, this) = (ev.clone(), this.clone());
-                menu = menu.item(MaterialMenuItem::new("Delete").leading(icon("delete", 20., ON_VAR)).on_click(
+                menu = menu.item(MaterialMenuItem::new(tr("Delete")).leading(icon("delete", 20., ON_VAR)).on_click(
                     move |_, _, cx| {
                         let _ = this.update(cx, |this, cx| {
                             this.confirm_delete = Some((src, evc.clone()));
@@ -1542,14 +1544,15 @@ impl ChatView {
         const BIG: f32 = 20.;
         const SMALL: f32 = 6.;
         let (top_join, bottom_join) = (if grouped { SMALL } else { BIG }, if grouped_next { SMALL } else { BIG });
-        let (tl, tr, bl, br) = if own { (BIG, top_join, BIG, bottom_join) } else { (top_join, BIG, bottom_join, BIG) };
+        let (tl, top_r, bl, br) =
+            if own { (BIG, top_join, BIG, bottom_join) } else { (top_join, BIG, bottom_join, BIG) };
         let bubble = div()
             .min_w(px(0.))
             .flex()
             .flex_col()
             .gap(px(2.))
             .rounded_tl(px(tl))
-            .rounded_tr(px(tr))
+            .rounded_tr(px(top_r))
             .rounded_bl(px(bl))
             .rounded_br(px(br))
             .map(|d| match (media, deleted) {
@@ -1692,14 +1695,14 @@ impl ChatView {
                             d.child(
                                 MaterialButton::new(SharedString::from(format!("terms-{key}")))
                                     .variant(ButtonVariant::Tonal)
-                                    .child("Review terms")
+                                    .child(tr("Review terms"))
                                     .on_click(move |_, _, cx| cx.open_url(&url)),
                             )
                         })
                         .child(
                             MaterialButton::new(SharedString::from(format!("retry-{key}")))
                                 .variant(ButtonVariant::Text)
-                                .child("Retry")
+                                .child(tr("Retry"))
                                 .on_click(move |_, _, _| {
                                     if let Some(tl) = tl1.clone() {
                                         let id = id1.clone();
@@ -1712,7 +1715,7 @@ impl ChatView {
                         .child(
                             MaterialButton::new(SharedString::from(format!("abort-{key}")))
                                 .variant(ButtonVariant::Text)
-                                .child("Delete")
+                                .child(tr("Delete"))
                                 .on_click(move |_, _, _| {
                                     if let Some(tl) = tl2.clone() {
                                         let id = id2.clone();
@@ -2028,7 +2031,7 @@ impl Render for ChatView {
             })
             .when(has_unread_marker, |d| {
                 d.child(
-                    MaterialTooltip::plain("jump-unread-tip", "Jump to first unread").trigger(
+                    MaterialTooltip::plain("jump-unread-tip", tr("Jump to first unread")).trigger(
                         IconButton::new("jump-unread", sym("mark_chat_unread"), "Jump to first unread")
                             .on_click(cx.listener(|this, _, _, cx| this.jump_to_unread(cx))),
                     ),
@@ -2051,7 +2054,7 @@ impl Render for ChatView {
                     )
                 } else {
                     d.child(
-                        MaterialTooltip::plain("call-tip", "Start a call (Element Call)")
+                        MaterialTooltip::plain("call-tip", tr("Start a call (Element Call)"))
                             .trigger(IconButton::new("start-call", sym("call"), "Start a call").on_click(open)),
                     )
                 }
@@ -2065,7 +2068,7 @@ impl Render for ChatView {
                     IconButton::new("chat-more-btn", sym("more_vert"), "More"),
                     MaterialMenu::new("chat-more-items")
                         .width(220.)
-                        .item(MaterialMenuItem::new("Shared files").leading(icon("folder", 20., ON_VAR)).on_click(
+                        .item(MaterialMenuItem::new(tr("Shared files")).leading(icon("folder", 20., ON_VAR)).on_click(
                             move |_, _, cx| {
                                 let _ = t1.update(cx, |this, cx| {
                                     this.files_open = true;
@@ -2073,13 +2076,15 @@ impl Render for ChatView {
                                 });
                             },
                         ))
-                        .item(MaterialMenuItem::new("Export chat (HTML)").leading(icon("html", 20., ON_VAR)).on_click(
-                            move |_, window, cx| {
-                                let _ = t2.update(cx, |this, cx| this.export_chat(true, window, cx));
-                            },
-                        ))
                         .item(
-                            MaterialMenuItem::new("Export chat (JSON)")
+                            MaterialMenuItem::new(tr("Export chat (HTML)"))
+                                .leading(icon("html", 20., ON_VAR))
+                                .on_click(move |_, window, cx| {
+                                    let _ = t2.update(cx, |this, cx| this.export_chat(true, window, cx));
+                                }),
+                        )
+                        .item(
+                            MaterialMenuItem::new(tr("Export chat (JSON)"))
                                 .leading(icon("data_object", 20., ON_VAR))
                                 .on_click(move |_, window, cx| {
                                     let _ = t3.update(cx, |this, cx| this.export_chat(false, window, cx));
@@ -2094,13 +2099,13 @@ impl Render for ChatView {
                 }))
             })
             .child(
-                MaterialTooltip::plain("search-tip", "Search messages").trigger(
+                MaterialTooltip::plain("search-tip", tr("Search messages")).trigger(
                     IconButton::new("search", sym("search"), "Search messages")
                         .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx))),
                 ),
             )
             .when(self.thread_root.is_none(), |d| {
-                d.child(MaterialTooltip::plain("info-tip", "Room info").trigger(
+                d.child(MaterialTooltip::plain("info-tip", tr("Room info")).trigger(
                     IconButton::new("room-info", sym("info"), "Room info").on_click(
                         cx.listener(|this, _, _, cx| cx.emit(ChatEvent::ToggleInfo(this.summary.key.clone()))),
                     ),
@@ -2221,21 +2226,23 @@ impl Render for ChatView {
                     IconButton::new("attach", sym("add_circle"), "Attach"),
                     MaterialMenu::new("attach-items")
                         .width(200.)
-                        .item(MaterialMenuItem::new("Files").leading(icon("attach_file", 20., ON_VAR)).on_click(
+                        .item(MaterialMenuItem::new(tr("Files")).leading(icon("attach_file", 20., ON_VAR)).on_click(
                             move |_, _, cx| {
                                 let _ = t1.update(cx, |this, cx| this.pick_files(cx));
                             },
                         ))
-                        .item(MaterialMenuItem::new("Poll").leading(icon("ballot", 20., ON_VAR)).on_click(
+                        .item(MaterialMenuItem::new(tr("Poll")).leading(icon("ballot", 20., ON_VAR)).on_click(
                             move |_, window, cx| {
                                 let _ = t2.update(cx, |this, cx| this.start_poll(window, cx));
                             },
                         ))
-                        .item(MaterialMenuItem::new("Location").leading(icon("location_on", 20., ON_VAR)).on_click(
-                            move |_, window, cx| {
-                                let _ = t3.update(cx, |this, cx| this.start_location(window, cx));
-                            },
-                        )),
+                        .item(
+                            MaterialMenuItem::new(tr("Location")).leading(icon("location_on", 20., ON_VAR)).on_click(
+                                move |_, window, cx| {
+                                    let _ = t3.update(cx, |this, cx| this.start_location(window, cx));
+                                },
+                            ),
+                        ),
                 )
                 .anchor(gpui::Anchor::BottomLeft)
                 .open(self.attach_open)
@@ -2426,8 +2433,8 @@ impl Render for ChatView {
             MaterialDialog::new("confirm-delete")
                 .modal(true)
                 .width(360.)
-                .headline("Delete message?")
-                .supporting_text("It will be removed for everyone in the conversation.")
+                .headline(tr("Delete message?"))
+                .supporting_text(tr("It will be removed for everyone in the conversation."))
                 .on_dismiss({
                     let this = cx.entity().downgrade();
                     move |_, cx| {
@@ -2437,7 +2444,7 @@ impl Render for ChatView {
                         });
                     }
                 })
-                .action(MaterialButton::new("delete-cancel").variant(ButtonVariant::Text).child("Cancel").on_click(
+                .action(MaterialButton::new("delete-cancel").variant(ButtonVariant::Text).child(tr("Cancel")).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.confirm_delete = None;
                         cx.notify();
@@ -2446,7 +2453,7 @@ impl Render for ChatView {
                 .action(
                     MaterialButton::new("delete-confirm")
                         .variant(ButtonVariant::Filled)
-                        .child("Delete")
+                        .child(tr("Delete"))
                         .on_click(cx.listener(move |this, _, _, cx| this.delete(src, &item, cx))),
                 )
         });

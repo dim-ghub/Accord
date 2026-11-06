@@ -835,7 +835,7 @@ impl ChatView {
                     .child(
                         div().flex_1().child(
                             gpui_kit_material::prelude::TextField::new("emoji-search", &self.emoji_query)
-                                .label("Search emoji")
+                                .label(tr("Search emoji"))
                                 .w_full(),
                         ),
                     )
@@ -896,20 +896,20 @@ impl ChatView {
                 MaterialDialog::new("poll-dialog")
                     .modal(true)
                     .width(480.)
-                    .headline("Create a poll")
+                    .headline(tr("Create a poll"))
                     .content(
                         div()
                             .px(px(24.))
                             .flex()
                             .flex_col()
                             .gap(px(12.))
-                            .child(TextField::new("poll-q", &d.question).outlined().label("Question").w_full())
+                            .child(TextField::new("poll-q", &d.question).outlined().label(tr("Question")).w_full())
                             .child(answers)
                             .child(
                                 MaterialButton::new("poll-add")
                                     .variant(ButtonVariant::Text)
                                     .icon(sym("add"))
-                                    .child("Add an option")
+                                    .child(tr("Add an option"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         if let Some(d) = &mut this.poll_draft {
                                             if d.answers.len() < 20 {
@@ -924,7 +924,7 @@ impl ChatView {
                                     })),
                             )
                             .child(
-                                ListItem::new("poll-multi", "Allow several answers")
+                                ListItem::new("poll-multi", tr("Allow several answers"))
                                     .trailing(ListTrailing::Switch(multiple))
                                     .container(SURFACE_HI)
                                     .segment([true; 4])
@@ -936,15 +936,19 @@ impl ChatView {
                                     })),
                             ),
                     )
-                    .action(MaterialButton::new("poll-cancel").variant(ButtonVariant::Text).child("Cancel").on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.poll_draft = None;
-                            cx.notify();
-                        }),
-                    ))
                     .action(
-                        MaterialButton::new("poll-send").variant(ButtonVariant::Filled).child("Send poll").on_click(
+                        MaterialButton::new("poll-cancel").variant(ButtonVariant::Text).child(tr("Cancel")).on_click(
                             cx.listener(|this, _, _, cx| {
+                                this.poll_draft = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .action(
+                        MaterialButton::new("poll-send")
+                            .variant(ButtonVariant::Filled)
+                            .child(tr("Send poll"))
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 let Some(d) = this.poll_draft.take() else { return };
                                 let question = d.question.read(cx).value().trim().to_owned();
                                 let answers: Vec<String> = d
@@ -970,8 +974,7 @@ impl ChatView {
                                     });
                                 }
                                 cx.notify();
-                            }),
-                        ),
+                            })),
                     )
                     .into_any_element(),
             );
@@ -981,8 +984,8 @@ impl ChatView {
                 MaterialDialog::new("location-dialog")
                     .modal(true)
                     .width(440.)
-                    .headline("Share a location")
-                    .supporting_text("Paste coordinates (for example from a map app).")
+                    .headline(tr("Share a location"))
+                    .supporting_text(tr("Paste coordinates (for example from a map app)."))
                     .content(
                         div()
                             .px(px(24.))
@@ -993,28 +996,29 @@ impl ChatView {
                                 div()
                                     .flex()
                                     .gap(px(8.))
-                                    .child(
-                                        div().flex_1().child(
-                                            TextField::new("loc-lat", lat).outlined().label("Latitude").w_full(),
-                                        ),
-                                    )
-                                    .child(
-                                        div().flex_1().child(
-                                            TextField::new("loc-lon", lon).outlined().label("Longitude").w_full(),
-                                        ),
-                                    ),
+                                    .child(div().flex_1().child(
+                                        TextField::new("loc-lat", lat).outlined().label(tr("Latitude")).w_full(),
+                                    ))
+                                    .child(div().flex_1().child(
+                                        TextField::new("loc-lon", lon).outlined().label(tr("Longitude")).w_full(),
+                                    )),
                             )
                             .child(
-                                TextField::new("loc-desc", desc).outlined().label("Description (optional)").w_full(),
+                                TextField::new("loc-desc", desc)
+                                    .outlined()
+                                    .label(tr("Description (optional)"))
+                                    .w_full(),
                             ),
                     )
-                    .action(MaterialButton::new("loc-cancel").variant(ButtonVariant::Text).child("Cancel").on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.location_draft = None;
-                            cx.notify();
-                        }),
-                    ))
-                    .action(MaterialButton::new("loc-send").variant(ButtonVariant::Filled).child("Share").on_click(
+                    .action(
+                        MaterialButton::new("loc-cancel").variant(ButtonVariant::Text).child(tr("Cancel")).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.location_draft = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .action(MaterialButton::new("loc-send").variant(ButtonVariant::Filled).child(tr("Share")).on_click(
                         cx.listener(|this, _, _, cx| {
                             let Some([lat, lon, desc]) = this.location_draft.take() else { return };
                             // Accept "51.5, -0.12" pasted into the first field too.

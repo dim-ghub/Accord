@@ -110,7 +110,7 @@ impl SettingsView {
             rename: input(cx, window),
             renaming: None,
             confirm: None,
-            search: cx.new(|cx| InputState::new(window, cx).placeholder("Search settings")),
+            search: cx.new(|cx| InputState::new(window, cx).placeholder(tr("Search settings"))),
             mgr,
         };
         cx.observe(&this.search, |_, _, cx| cx.notify()).detach();
@@ -276,9 +276,9 @@ impl SettingsView {
             .child(
                 div()
                     .flex_1()
-                    .child(TextField::new("acct-label", &self.label).outlined().label("Name in Accord").w_full()),
+                    .child(TextField::new("acct-label", &self.label).outlined().label(tr("Name in Accord")).w_full()),
             )
-            .child(MaterialButton::new("acct-label-save").variant(ButtonVariant::Tonal).child("Rename").on_click(
+            .child(MaterialButton::new("acct-label-save").variant(ButtonVariant::Tonal).child(tr("Rename")).on_click(
                 cx.listener(move |this, _, window, cx| {
                     let label = this.label.read(cx).value().trim().to_owned();
                     this.update_meta(id, window, cx, move |m| m.label = label);
@@ -302,7 +302,7 @@ impl SettingsView {
             use accord_store::NotificationOverride as N;
             let this = cx.entity().downgrade();
             ConnectedButtonGroup::new("acct-notify", "Notifications from this account")
-                .options([("default", "All"), ("mentions", "Mentions only"), ("off", "Off")])
+                .options([("default", tr("All")), ("mentions", tr("Mentions only")), ("off", tr("Off"))])
                 .selected(match a.meta.notifications {
                     N::Default => "default",
                     N::MentionsOnly => "mentions",
@@ -382,24 +382,23 @@ impl SettingsView {
     }
 
     fn profile_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let name =
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(div().flex_1().child(
-                    TextField::new("profile-name", &self.display_name).outlined().label("Display name").w_full(),
-                ))
-                .child(MaterialButton::new("profile-save").variant(ButtonVariant::Tonal).child("Save").on_click(
-                    cx.listener(|this, _, window, cx| {
-                        let name = this.display_name.read(cx).value().trim().to_owned();
-                        this.act("Name changed", window, cx, move |a| {
-                            Box::pin(async move {
-                                a.set_display_name(Some(&name).filter(|n| !n.is_empty()).map(|s| s.as_str())).await
-                            })
-                        });
-                    }),
-                ));
+        let name = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(div().flex_1().child(
+                TextField::new("profile-name", &self.display_name).outlined().label(tr("Display name")).w_full(),
+            ))
+            .child(MaterialButton::new("profile-save").variant(ButtonVariant::Tonal).child(tr("Save")).on_click(
+                cx.listener(|this, _, window, cx| {
+                    let name = this.display_name.read(cx).value().trim().to_owned();
+                    this.act("Name changed", window, cx, move |a| {
+                        Box::pin(async move {
+                            a.set_display_name(Some(&name).filter(|n| !n.is_empty()).map(|s| s.as_str())).await
+                        })
+                    });
+                }),
+            ));
         let picture = Row::new("profile-avatar", "Change picture")
             .icon("image")
             .desc("Shown to everyone in every room")
@@ -447,11 +446,11 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(TextField::new("pw-current", &self.password).outlined().label("Current password").w_full())
-            .child(TextField::new("pw-new", &self.new_password).outlined().label("New password").w_full())
-            .child(TextField::new("pw-new2", &self.new_password2).outlined().label("New password again").w_full())
+            .child(TextField::new("pw-current", &self.password).outlined().label(tr("Current password")).w_full())
+            .child(TextField::new("pw-new", &self.new_password).outlined().label(tr("New password")).w_full())
+            .child(TextField::new("pw-new2", &self.new_password2).outlined().label(tr("New password again")).w_full())
             .child(div().flex().justify_end().child(
-                MaterialButton::new("pw-change").variant(ButtonVariant::Filled).child("Change password").on_click(
+                MaterialButton::new("pw-change").variant(ButtonVariant::Filled).child(tr("Change password")).on_click(
                     cx.listener(|this, _, window, cx| {
                         let current = this.password.read(cx).value().to_string();
                         let (new, again) = (
@@ -563,10 +562,15 @@ impl SettingsView {
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(div().flex_1().child(
-                TextField::new("sec-recovery", &self.recovery).outlined().label("Recovery key or passphrase").w_full(),
-            ))
-            .child(MaterialButton::new("sec-unlock").variant(ButtonVariant::Tonal).child("Unlock").on_click(
+            .child(
+                div().flex_1().child(
+                    TextField::new("sec-recovery", &self.recovery)
+                        .outlined()
+                        .label(tr("Recovery key or passphrase"))
+                        .w_full(),
+                ),
+            )
+            .child(MaterialButton::new("sec-unlock").variant(ButtonVariant::Tonal).child(tr("Unlock")).on_click(
                 cx.listener(|this, _, window, cx| {
                     let key = this.recovery.read(cx).value().trim().to_owned();
                     this.recovery.update(cx, |s, cx| s.set_value("", window, cx));
@@ -619,7 +623,7 @@ impl SettingsView {
                     "sec-pass-card",
                     TextField::new("sec-pass", &self.passphrase)
                         .outlined()
-                        .label("Passphrase for the key file")
+                        .label(tr("Passphrase for the key file"))
                         .w_full()
                         .into_any_element(),
                 ),
@@ -645,20 +649,20 @@ impl SettingsView {
                     .flex()
                     .items_center()
                     .gap(px(8.))
+                    .child(div().flex_1().child(
+                        TextField::new("rename-field", &self.rename).outlined().label(tr("Session name")).w_full(),
+                    ))
                     .child(
-                        div().flex_1().child(
-                            TextField::new("rename-field", &self.rename).outlined().label("Session name").w_full(),
+                        MaterialButton::new("rename-save").variant(ButtonVariant::Tonal).child(tr("Save")).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                let (name, id) = (this.rename.read(cx).value().trim().to_owned(), id1.clone());
+                                this.renaming = None;
+                                this.act("Renamed", window, cx, move |a| {
+                                    Box::pin(async move { a.rename_device(&id, &name).await })
+                                });
+                            }),
                         ),
-                    )
-                    .child(MaterialButton::new("rename-save").variant(ButtonVariant::Tonal).child("Save").on_click(
-                        cx.listener(move |this, _, window, cx| {
-                            let (name, id) = (this.rename.read(cx).value().trim().to_owned(), id1.clone());
-                            this.renaming = None;
-                            this.act("Renamed", window, cx, move |a| {
-                                Box::pin(async move { a.rename_device(&id, &name).await })
-                            });
-                        }),
-                    ));
+                    );
                 rows.push(card(SharedString::from(format!("rename-{}", d.id)), field.into_any_element()));
                 continue;
             }
@@ -707,7 +711,7 @@ impl SettingsView {
                 "sec-password-card",
                 TextField::new("sec-password", &self.password)
                     .outlined()
-                    .label("Password (to sign out sessions or reset encryption)")
+                    .label(tr("Password (to sign out sessions or reset encryption)"))
                     .w_full()
                     .into_any_element(),
             ));
@@ -726,7 +730,7 @@ impl SettingsView {
         let mode_group = |id: &'static str, one_to_one: bool, current: Option<Mode>| {
             let this = this.clone();
             ConnectedButtonGroup::new(id, "Default")
-                .options([("all", "All messages"), ("mentions", "Mentions"), ("mute", "Off")])
+                .options([("all", tr("All messages")), ("mentions", tr("Mentions")), ("mute", tr("Off"))])
                 .selected(match current {
                     Some(Mode::MentionsAndKeywordsOnly) => "mentions",
                     Some(Mode::Mute) => "mute",
@@ -766,9 +770,9 @@ impl SettingsView {
             .child(
                 div()
                     .flex_1()
-                    .child(TextField::new("n-keyword", &self.keyword).outlined().label("Add a keyword").w_full()),
+                    .child(TextField::new("n-keyword", &self.keyword).outlined().label(tr("Add a keyword")).w_full()),
             )
-            .child(MaterialButton::new("n-keyword-add").variant(ButtonVariant::Tonal).child("Add").on_click(
+            .child(MaterialButton::new("n-keyword-add").variant(ButtonVariant::Tonal).child(tr("Add")).on_click(
                 cx.listener(|this, _, window, cx| {
                     let k = this.keyword.read(cx).value().trim().to_owned();
                     if k.is_empty() {
@@ -837,7 +841,7 @@ impl SettingsView {
     fn appearance_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = Prefs::get(cx).clone();
         let theme = ConnectedButtonGroup::new("a-theme", "Theme")
-            .options([("dark", "Dark"), ("light", "Light"), ("system", "System")])
+            .options([("dark", tr("Dark")), ("light", tr("Light")), ("system", tr("System"))])
             .selected(match p.theme {
                 ThemeChoice::Dark => "dark",
                 ThemeChoice::Light => "light",
@@ -868,7 +872,7 @@ impl SettingsView {
             )
         }));
         let size = ConnectedButtonGroup::new("a-size", "Text size")
-            .options([("0.9", "Smaller"), ("1", "Default"), ("1.1", "Larger"), ("1.25", "Largest")])
+            .options([("0.9", tr("Smaller")), ("1", tr("Default")), ("1.1", tr("Larger")), ("1.25", tr("Largest"))])
             .selected(match p.text_scale {
                 s if s < 0.95 => "0.9",
                 s if s < 1.05 => "1",
@@ -881,14 +885,33 @@ impl SettingsView {
                 Prefs::update(window, cx, |p| p.text_scale = s);
             });
         let layout = ConnectedButtonGroup::new("a-layout", "Message layout")
-            .options([("bubbles", "Bubbles"), ("compact", "Compact")])
+            .options([("bubbles", tr("Bubbles")), ("compact", tr("Compact"))])
             .selected(if p.layout == Layout::Bubbles { "bubbles" } else { "compact" })
             .full_width()
             .on_change(|v, window, cx| {
                 let l = if v.as_ref() == "compact" { Layout::Compact } else { Layout::Bubbles };
                 Prefs::update(window, cx, |p| p.layout = l);
             });
+        let mut langs: Vec<(String, SharedString)> = vec![("system".into(), tr("System"))];
+        langs.extend(crate::i18n::LANGUAGES.iter().map(|(code, name)| ((*code).to_owned(), SharedString::from(*name))));
+        let language = ConnectedButtonGroup::new("a-language", "Language")
+            .options(langs)
+            .selected(p.language.clone())
+            .full_width()
+            .on_change(|v, window, cx| {
+                let v = v.to_string();
+                Prefs::update(window, cx, move |p| p.language = v);
+            });
         page()
+            .child(group(
+                Some("Language"),
+                vec![choice_card(
+                    "a-language-card",
+                    "Language",
+                    "Accord's own text; untranslated text stays in English",
+                    language.into_any_element(),
+                )],
+            ))
             .child(group(
                 Some("Theme"),
                 vec![
@@ -951,7 +974,7 @@ impl SettingsView {
                     .controls(
                         MaterialButton::new(SharedString::from(format!("unign-{u}")))
                             .variant(ButtonVariant::Text)
-                            .child("Stop ignoring")
+                            .child(tr("Stop ignoring"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let u = u2.clone();
                                 this.act("No longer ignored", window, cx, move |a| {
@@ -1077,7 +1100,7 @@ impl SettingsView {
                     .child(
                         typo(div().text_color(c(ON)), TypeRole::HeadlineMedium)
                             .font_weight(gpui::FontWeight::BOLD)
-                            .child("Accord"),
+                            .child(tr("Accord")),
                     )
                     .child(typo(div().text_color(c(PRIMARY)), TypeRole::LabelLarge).child(format!("Version {version}")))
                     .child(desc_text(
@@ -1093,14 +1116,14 @@ impl SettingsView {
                                 MaterialButton::new("about-source")
                                     .variant(ButtonVariant::Tonal)
                                     .icon(sym("code"))
-                                    .child("Source code")
+                                    .child(tr("Source code"))
                                     .on_click(|_, _, cx| cx.open_url("https://github.com/dim-ghub/Accord")),
                             )
                             .child(
                                 MaterialButton::new("about-licence")
                                     .variant(ButtonVariant::Outlined)
                                     .icon(sym("gavel"))
-                                    .child("GPL-3.0 licence")
+                                    .child(tr("GPL-3.0 licence"))
                                     .on_click(|_, _, cx| {
                                         cx.open_url("https://github.com/dim-ghub/Accord/blob/main/LICENSE")
                                     }),
@@ -1346,7 +1369,7 @@ impl SettingsView {
             any = true;
             list = list.child(
                 typo(div().pl(px(16.)).pt(px(16.)).pb(px(8.)).text_color(c(PRIMARY)), TypeRole::LabelLarge)
-                    .child(title.to_string()),
+                    .child(tr(title)),
             );
             let n = shown.len();
             let mut col = div().flex().flex_col().gap(px(4.));
@@ -1502,7 +1525,7 @@ const NAV: [(&str, &[NavEntry]); 3] = [
                 "palette",
                 "Appearance",
                 "Theme, colour, text size and layout",
-                "dark light accent bubbles compact",
+                "dark light accent bubbles compact language translation",
             ),
             (
                 Section::Chat,
@@ -1565,7 +1588,7 @@ fn group(title: Option<&str>, cards: Vec<gpui::Stateful<gpui::Div>>) -> AnyEleme
         .children(title.map(|t| {
             typo(div().pl(px(16.)).pt(px(8.)).pb(px(12.)).text_color(c(PRIMARY)), TypeRole::TitleSmall)
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .child(t.to_owned())
+                .child(tr(t))
         }))
         .child(
             div()
@@ -1578,11 +1601,13 @@ fn group(title: Option<&str>, cards: Vec<gpui::Stateful<gpui::Div>>) -> AnyEleme
 }
 
 fn title_text(t: impl Into<SharedString>) -> gpui::Div {
-    typo(div().text_color(c(ON)), TypeRole::TitleMedium).font_weight(gpui::FontWeight::MEDIUM).child(t.into())
+    let t: SharedString = t.into();
+    typo(div().text_color(c(ON)), TypeRole::TitleMedium).font_weight(gpui::FontWeight::MEDIUM).child(tr(&t))
 }
 
 fn desc_text(t: impl Into<SharedString>) -> gpui::Div {
-    typo(div().text_color(c(ON_VAR)), TypeRole::BodySmall).child(t.into())
+    let t: SharedString = t.into();
+    typo(div().text_color(c(ON_VAR)), TypeRole::BodySmall).child(tr(&t))
 }
 
 /// A card of free content (fields, buttons) in a group.
@@ -1809,9 +1834,9 @@ fn nav_item(
                 .child(
                     typo(div().truncate().text_color(c(title_c)), TypeRole::BodyLarge)
                         .when(selected, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-                        .child(title.to_owned()),
+                        .child(tr(title)),
                 )
-                .child(typo(div().truncate().text_color(c(sub_c)), TypeRole::BodyMedium).child(sub.to_owned())),
+                .child(typo(div().truncate().text_color(c(sub_c)), TypeRole::BodyMedium).child(tr(sub))),
         )
         .rounded_tl(radius(first))
         .rounded_tr(radius(first))
@@ -1838,15 +1863,15 @@ impl Render for SettingsView {
             MaterialDialog::new("recovery-key")
                 .modal(true)
                 .width(480.)
-                .headline("Your recovery key")
-                .supporting_text("Keep it somewhere safe, like a password manager. It unlocks your encrypted history on new devices.")
+                .headline(tr("Your recovery key"))
+                .supporting_text(tr("Keep it somewhere safe, like a password manager. It unlocks your encrypted history on new devices."))
                 .content(
                     div().mx(px(24.)).p(px(12.)).rounded(px(12.)).bg(c(SURFACE_HIER)).font_family("monospace").text_size(px(15.)).child(key),
                 )
-                .action(MaterialButton::new("key-copy").variant(ButtonVariant::Text).child("Copy").on_click(move |_, _, cx| {
+                .action(MaterialButton::new("key-copy").variant(ButtonVariant::Text).child(tr("Copy")).on_click(move |_, _, cx| {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()))
                 }))
-                .action(MaterialButton::new("key-done").variant(ButtonVariant::Filled).child("I've saved it").on_click(cx.listener(
+                .action(MaterialButton::new("key-done").variant(ButtonVariant::Filled).child(tr("I've saved it")).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.show_key = None;
                         cx.notify();
@@ -1857,15 +1882,15 @@ impl Render for SettingsView {
             MaterialDialog::new("settings-confirm")
                 .modal(true)
                 .width(420.)
-                .headline("Are you sure?")
+                .headline(tr("Are you sure?"))
                 .supporting_text(q.clone())
-                .action(MaterialButton::new("sc-no").variant(ButtonVariant::Text).child("Cancel").on_click(
+                .action(MaterialButton::new("sc-no").variant(ButtonVariant::Text).child(tr("Cancel")).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.confirm = None;
                         cx.notify();
                     }),
                 ))
-                .action(MaterialButton::new("sc-yes").variant(ButtonVariant::Filled).child("Continue").on_click(
+                .action(MaterialButton::new("sc-yes").variant(ButtonVariant::Filled).child(tr("Continue")).on_click(
                     cx.listener(|this, _, window, cx| {
                         if let Some((_, f)) = this.confirm.take() {
                             f(this, window, cx);
@@ -1910,7 +1935,7 @@ impl Render for SettingsView {
                             .child(
                                 typo(div().flex_1().min_w(px(0.)).truncate(), TypeRole::HeadlineMedium)
                                     .font_weight(gpui::FontWeight::BOLD)
-                                    .child(title),
+                                    .child(tr(title)),
                             )
                             .child(
                                 IconButton::new("settings-close", sym("close"), "Close")

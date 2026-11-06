@@ -269,13 +269,15 @@ impl RoomInfoView {
                             div().flex_1().child(
                                 TextField::new("invite-field", &self.invite)
                                     .outlined()
-                                    .label("Invite @name:server")
+                                    .label(tr("Invite @name:server"))
                                     .w_full(),
                             ),
                         )
                         .child(
-                            MaterialButton::new("invite-go").variant(ButtonVariant::Tonal).child("Invite").on_click(
-                                cx.listener(|this, _, window, cx| {
+                            MaterialButton::new("invite-go")
+                                .variant(ButtonVariant::Tonal)
+                                .child(tr("Invite"))
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     let user = this.invite.read(cx).value().trim().to_owned();
                                     if !user.starts_with('@') {
                                         this.notice = Some("Type a full ID, like @name:server".into());
@@ -286,8 +288,7 @@ impl RoomInfoView {
                                     this.act("Invited", window, cx, move |a, k| {
                                         Box::pin(async move { a.invite(&k.room, &user).await })
                                     });
-                                }),
-                            ),
+                                })),
                         ),
                 )
             })
@@ -327,7 +328,7 @@ impl RoomInfoView {
                 MaterialButton::new("person-message")
                     .variant(ButtonVariant::Filled)
                     .icon(sym("chat"))
-                    .child("Message")
+                    .child(tr("Message"))
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(InfoEvent::Message(key.clone(), u.clone())))),
             );
             let (key, u) = (self.summary.key.clone(), user.clone());
@@ -335,7 +336,7 @@ impl RoomInfoView {
                 MaterialButton::new("person-verify")
                     .variant(ButtonVariant::Tonal)
                     .icon(sym("verified_user"))
-                    .child("Verify")
+                    .child(tr("Verify"))
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(InfoEvent::Verify(key.clone(), u.clone())))),
             );
             let (u, ignored) = (user.clone(), m.is_ignored);
@@ -371,9 +372,9 @@ impl RoomInfoView {
             let u = user.clone();
             let this = cx.entity().downgrade();
             moderation =
-                moderation.child(typo(div().text_color(c(PRIMARY)), TypeRole::TitleSmall).child("Role")).child(
+                moderation.child(typo(div().text_color(c(PRIMARY)), TypeRole::TitleSmall).child(tr("Role"))).child(
                     ConnectedButtonGroup::new("role-group", "Role")
-                        .options([("member", "Member"), ("mod", "Moderator"), ("admin", "Admin")])
+                        .options([("member", tr("Member")), ("mod", tr("Moderator")), ("admin", tr("Admin"))])
                         .selected(selected)
                         .full_width()
                         .on_change(move |value, window, cx| {
@@ -396,7 +397,7 @@ impl RoomInfoView {
             if self.perms.kick {
                 let u = user.clone();
                 row = row.child(
-                    MaterialButton::new("person-kick").variant(ButtonVariant::Outlined).child("Remove").on_click(
+                    MaterialButton::new("person-kick").variant(ButtonVariant::Outlined).child(tr("Remove")).on_click(
                         cx.listener(move |this, _, _, cx| {
                             let u = u.clone();
                             this.ask(format!("Remove {u} from the room?"), move |this, cx| {
@@ -415,7 +416,7 @@ impl RoomInfoView {
             if self.perms.ban {
                 let u = user.clone();
                 row = row.child(
-                    MaterialButton::new("person-ban").variant(ButtonVariant::Outlined).child("Ban").on_click(
+                    MaterialButton::new("person-ban").variant(ButtonVariant::Outlined).child(tr("Ban")).on_click(
                         cx.listener(move |this, _, _, cx| {
                             let u = u.clone();
                             this.ask(format!("Ban {u}? They won't be able to rejoin."), move |this, cx| {
@@ -431,7 +432,7 @@ impl RoomInfoView {
                 );
             }
             moderation = moderation
-                .child(typo(div().text_color(c(PRIMARY)), TypeRole::TitleSmall).child("Moderation"))
+                .child(typo(div().text_color(c(PRIMARY)), TypeRole::TitleSmall).child(tr("Moderation")))
                 .child(row);
         }
         div()
@@ -442,7 +443,7 @@ impl RoomInfoView {
                 MaterialButton::new("person-back")
                     .variant(ButtonVariant::Text)
                     .icon(sym("arrow_back"))
-                    .child("Members")
+                    .child(tr("Members"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.selected = None;
                         cx.notify();
@@ -486,14 +487,14 @@ impl RoomInfoView {
         // Name, topic, picture.
         col = col
             .child(heading("Room"))
-            .child(TextField::new("set-name", &self.name).outlined().label("Name").disabled(!can).w_full())
-            .child(TextField::new("set-topic", &self.topic).outlined().label("Topic").disabled(!can).w_full());
+            .child(TextField::new("set-name", &self.name).outlined().label(tr("Name")).disabled(!can).w_full())
+            .child(TextField::new("set-topic", &self.topic).outlined().label(tr("Topic")).disabled(!can).w_full());
         if can {
             col = col.child(
                 div()
                     .flex()
                     .gap(px(8.))
-                    .child(MaterialButton::new("set-save").variant(ButtonVariant::Filled).child("Save").on_click(
+                    .child(MaterialButton::new("set-save").variant(ButtonVariant::Filled).child(tr("Save")).on_click(
                         cx.listener(|this, _, window, cx| {
                             let name = this.name.read(cx).value().to_string();
                             let topic = this.topic.read(cx).value().to_string();
@@ -509,7 +510,7 @@ impl RoomInfoView {
                         MaterialButton::new("set-avatar")
                             .variant(ButtonVariant::Tonal)
                             .icon(sym("image"))
-                            .child("Change picture")
+                            .child(tr("Change picture"))
                             .on_click(cx.listener(|this, _, window, cx| this.pick_avatar(window, cx))),
                     ),
             );
@@ -519,7 +520,7 @@ impl RoomInfoView {
         let this1 = this.clone();
         col = col.child(heading("Who can join")).child(
             ConnectedButtonGroup::new("join-rule", "Who can join")
-                .options([("invite", "Invite only"), ("knock", "Ask to join"), ("public", "Anyone")])
+                .options([("invite", tr("Invite only")), ("knock", tr("Ask to join")), ("public", tr("Anyone"))])
                 .selected(match s.join_rule.as_str() {
                     "public" => "public",
                     "knock" => "knock",
@@ -542,10 +543,10 @@ impl RoomInfoView {
         col = col.child(heading("Who can read history")).child(
             ConnectedButtonGroup::new("history", "Who can read history")
                 .options([
-                    ("joined", "Since joining"),
-                    ("invited", "Since invited"),
-                    ("shared", "Members"),
-                    ("world_readable", "Anyone"),
+                    ("joined", tr("Since joining")),
+                    ("invited", tr("Since invited")),
+                    ("shared", tr("Members")),
+                    ("world_readable", tr("Anyone")),
                 ])
                 .selected(s.history.clone())
                 .full_width()
@@ -566,13 +567,13 @@ impl RoomInfoView {
         col = col.child(heading("Encryption")).child(if s.encrypted {
             typo(div().flex().items_center().gap(px(8.)), TypeRole::BodyMedium)
                 .child(icon("lock", 18., OK))
-                .child("Messages are end-to-end encrypted.")
+                .child(tr("Messages are end-to-end encrypted."))
                 .into_any_element()
         } else if can {
             MaterialButton::new("enable-e2ee")
                 .variant(ButtonVariant::Tonal)
                 .icon(sym("lock"))
-                .child("Turn on encryption")
+                .child(tr("Turn on encryption"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.ask("Turn on end-to-end encryption? It can't be turned off again.".into(), |this, cx| {
                         this.pending =
@@ -584,7 +585,7 @@ impl RoomInfoView {
                 }))
                 .into_any_element()
         } else {
-            typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium).child("Not encrypted.").into_any_element()
+            typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium).child(tr("Not encrypted.")).into_any_element()
         });
 
         // Address and directory listing.
@@ -603,13 +604,15 @@ impl RoomInfoView {
                             div().flex_1().child(
                                 TextField::new("set-address", &self.address)
                                     .outlined()
-                                    .label("New address (#name)")
+                                    .label(tr("New address (#name)"))
                                     .w_full(),
                             ),
                         )
                         .child(
-                            MaterialButton::new("set-address-go").variant(ButtonVariant::Tonal).child("Set").on_click(
-                                cx.listener(|this, _, window, cx| {
+                            MaterialButton::new("set-address-go")
+                                .variant(ButtonVariant::Tonal)
+                                .child(tr("Set"))
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     let local = this.address.read(cx).value().trim().to_owned();
                                     if local.is_empty() {
                                         return;
@@ -617,13 +620,12 @@ impl RoomInfoView {
                                     this.act("Address set", window, cx, move |a, k| {
                                         Box::pin(async move { a.set_room_address(&k.room, &local).await.map(|_| ()) })
                                     });
-                                }),
-                            ),
+                                })),
                         ),
                 )
                 .child(
-                    ListItem::new("publish", "List in the public directory")
-                        .supporting("People can find it when they explore your server")
+                    ListItem::new("publish", tr("List in the public directory"))
+                        .supporting(tr("People can find it when they explore your server"))
                         .trailing(ListTrailing::Switch(s.published))
                         .container(SURFACE_HI)
                         .segment([true; 4])
@@ -653,7 +655,7 @@ impl RoomInfoView {
             let this4 = this.clone();
             col = col.child(heading("Disappearing messages")).child(
                 ConnectedButtonGroup::new("disappearing", "Disappearing messages")
-                    .options([("off", "Off"), ("hour", "1 hour"), ("day", "1 day"), ("week", "1 week")])
+                    .options([("off", tr("Off")), ("hour", tr("1 hour")), ("day", tr("1 day")), ("week", tr("1 week"))])
                     .selected(current)
                     .full_width()
                     .on_change(move |v, window, cx| {
@@ -684,7 +686,12 @@ impl RoomInfoView {
         let this3 = this.clone();
         col = col.child(heading("Notifications")).child(
             ConnectedButtonGroup::new("notify-mode", "Notifications")
-                .options([("default", "Default"), ("all", "All"), ("mentions", "Mentions"), ("mute", "Mute")])
+                .options([
+                    ("default", tr("Default")),
+                    ("all", tr("All")),
+                    ("mentions", tr("Mentions")),
+                    ("mute", tr("Mute")),
+                ])
                 .selected(mode)
                 .full_width()
                 .on_change(move |v, window, cx| {
@@ -801,8 +808,8 @@ impl RoomInfoView {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(div().w(px(120.)).child(TextField::new("upgrade-to", &self.upgrade_to).outlined().label("Upgrade to")))
-                        .child(MaterialButton::new("upgrade-go").variant(ButtonVariant::Outlined).child("Upgrade").on_click(
+                        .child(div().w(px(120.)).child(TextField::new("upgrade-to", &self.upgrade_to).outlined().label(tr("Upgrade to"))))
+                        .child(MaterialButton::new("upgrade-go").variant(ButtonVariant::Outlined).child(tr("Upgrade")).on_click(
                             cx.listener(|this, _, _, cx| {
                                 let v = this.upgrade_to.read(cx).value().trim().to_owned();
                                 this.ask(
@@ -846,7 +853,7 @@ impl RoomInfoView {
     fn render_banned(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.banned.is_empty() {
             return typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium)
-                .child("Nobody is banned.")
+                .child(tr("Nobody is banned."))
                 .into_any_element();
         }
         let n = self.banned.len();
@@ -903,7 +910,7 @@ impl Render for RoomInfoView {
             });
         let this = cx.entity().downgrade();
         let tabs = ConnectedButtonGroup::new("info-tabs", "Room info")
-            .options([("members", "Members"), ("settings", "Settings"), ("banned", "Banned")])
+            .options([("members", tr("Members")), ("settings", tr("Settings")), ("banned", tr("Banned"))])
             .selected(match self.tab {
                 Tab::Members => "members",
                 Tab::Settings => "settings",
@@ -935,22 +942,24 @@ impl Render for RoomInfoView {
             MaterialDialog::new("info-confirm")
                 .modal(true)
                 .width(380.)
-                .headline("Are you sure?")
+                .headline(tr("Are you sure?"))
                 .supporting_text(q.clone())
-                .action(MaterialButton::new("confirm-no").variant(ButtonVariant::Text).child("Cancel").on_click(
+                .action(MaterialButton::new("confirm-no").variant(ButtonVariant::Text).child(tr("Cancel")).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.confirm = None;
                         cx.notify();
                     }),
                 ))
-                .action(MaterialButton::new("confirm-yes").variant(ButtonVariant::Filled).child("Continue").on_click(
-                    cx.listener(|this, _, _, cx| {
-                        if let Some((_, f)) = this.confirm.take() {
-                            f(this, cx);
-                        }
-                        cx.notify();
-                    }),
-                ))
+                .action(
+                    MaterialButton::new("confirm-yes").variant(ButtonVariant::Filled).child(tr("Continue")).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            if let Some((_, f)) = this.confirm.take() {
+                                f(this, cx);
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                )
         });
         div()
             .size_full()
@@ -966,7 +975,7 @@ impl Render for RoomInfoView {
                     .justify_between()
                     .bg(c(ColorRole::SURFACE_CONTAINER_LOW))
                     .rounded_t(px(28.))
-                    .child(typo(div(), TypeRole::TitleMedium).child("Room info"))
+                    .child(typo(div(), TypeRole::TitleMedium).child(tr("Room info")))
                     .child(
                         IconButton::new("info-close", sym("close"), "Close")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(InfoEvent::Close))),

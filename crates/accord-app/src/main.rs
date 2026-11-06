@@ -13,6 +13,7 @@ mod chat;
 mod create;
 mod demo;
 mod highlight;
+mod i18n;
 mod info;
 mod login;
 mod prefs;
@@ -63,6 +64,7 @@ fn main() -> anyhow::Result<()> {
         if demo { Arc::new(accord_store::MemorySecretStore::default()) } else { secret_store(&paths)? };
 
     let prefs = prefs::Prefs::load(&paths.data);
+    i18n::set_language(&prefs.language);
     let reminders = reminders::Reminders::load(&paths.data);
     accord_notify::set_sounds(prefs.notification_sounds);
     // `--minimised` starts in the tray (for a desktop's own autostart entry).

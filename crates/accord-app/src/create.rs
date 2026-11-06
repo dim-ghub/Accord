@@ -438,7 +438,7 @@ impl CreateView {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(typo(div().px(px(4.)).text_color(c(PRIMARY)), TypeRole::TitleSmall).child("Account"))
+                .child(typo(div().px(px(4.)).text_color(c(PRIMARY)), TypeRole::TitleSmall).child(tr("Account")))
                 .child(list)
                 .into_any_element(),
         )
@@ -450,7 +450,7 @@ impl CreateView {
             if self.account == Some(key.account) {
                 rows.push(
                     ListItem::new("create-in-parent", SharedString::from(format!("Add to {space_name}")))
-                        .supporting("Members of the space will find it there")
+                        .supporting(tr("Members of the space will find it there"))
                         .leading(ListLeading::Icon(sym("workspaces")))
                         .trailing(ListTrailing::Switch(self.in_parent))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -462,8 +462,8 @@ impl CreateView {
         }
         if self.mode == Mode::Room {
             rows.push(
-                ListItem::new("create-e2ee", "End-to-end encryption")
-                    .supporting("Can't be turned off later")
+                ListItem::new("create-e2ee", tr("End-to-end encryption"))
+                    .supporting(tr("Can't be turned off later"))
                     .leading(ListLeading::Icon(sym("lock")))
                     .trailing(ListTrailing::Switch(self.encrypted))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -625,7 +625,7 @@ impl Render for CreateView {
                 ];
                 body = body.child(
                     typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium)
-                        .child("Accord opens a chat with the network's bridge bot and asks it to sign you in. Follow its steps there (scan a QR code or enter a code)."),
+                        .child(tr("Accord opens a chat with the network's bridge bot and asks it to sign you in. Follow its steps there (scan a QR code or enter a code).")),
                 );
                 let n = NETWORKS.len();
                 let mut list = div().flex().flex_col().gap(px(2.));
@@ -692,7 +692,8 @@ impl Render for CreateView {
                 if n > 0 {
                     body = body.child(list);
                 } else if !self.rooms_loading {
-                    body = body.child(typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium).child("No rooms found."));
+                    body = body
+                        .child(typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium).child(tr("No rooms found.")));
                 }
                 if let Some(p) = self.account_picker(cx) {
                     body = body.child(p);
@@ -708,7 +709,7 @@ impl Render for CreateView {
                         .child(
                             MaterialButton::new("join-preview")
                                 .variant(ButtonVariant::Tonal)
-                                .child("Preview")
+                                .child(tr("Preview"))
                                 .on_click(cx.listener(|this, _, _, cx| this.preview_address(cx))),
                         ),
                 );
@@ -744,7 +745,7 @@ impl Render for CreateView {
                     .items_center()
                     .gap(px(16.))
                     .child(LoadingIndicator::new("create-loading", "Working"))
-                    .child(typo(div().text_color(c(ON_VAR)), TypeRole::BodyLarge).child("Talking to the server…")),
+                    .child(typo(div().text_color(c(ON_VAR)), TypeRole::BodyLarge).child(tr("Talking to the server…"))),
             );
         }
         if let Some(n) = &self.notice {
@@ -779,14 +780,14 @@ impl Render for CreateView {
             dialog.action(
                 MaterialButton::new("create-cancel")
                     .variant(ButtonVariant::Text)
-                    .child("Cancel")
+                    .child(tr("Cancel"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(CreateEvent::Close))),
             )
         } else {
             dialog.action(
                 MaterialButton::new("create-back")
                     .variant(ButtonVariant::Text)
-                    .child("Back")
+                    .child(tr("Back"))
                     .on_click(cx.listener(|this, _, _, cx| this.set_mode(Mode::Menu, cx))),
             )
         };

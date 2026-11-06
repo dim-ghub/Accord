@@ -93,6 +93,8 @@ pub fn enter<E: IntoElement + Styled + 'static>(el: E, id: impl Into<ElementId>,
     })
 }
 
+pub use crate::i18n::tr;
+
 // Surfaces, from the darkest (rail) to the most raised.
 pub const RAIL: ColorRole = ColorRole::SURFACE_CONTAINER_LOWEST;
 pub const BG: ColorRole = ColorRole::SURFACE;
@@ -267,7 +269,9 @@ pub fn count_pill(text: impl Into<SharedString>, mention: bool) -> Div {
 
 /// Material list subheader.
 pub fn section_label(text: impl Into<SharedString>) -> Div {
-    typo(div().px(px(16.)).pt(px(16.)).pb(px(4.)).text_color(c(PRIMARY)), TypeRole::TitleSmall).child(text.into())
+    let text: SharedString = text.into();
+    typo(div().px(px(16.)).pt(px(16.)).pb(px(4.)).text_color(c(PRIMARY)), TypeRole::TitleSmall)
+        .child(crate::i18n::tr(&text))
 }
 
 /// Custom clickable elements made usable without a mouse: in the Tab order (Enter and Space

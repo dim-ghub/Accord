@@ -597,7 +597,7 @@ impl AppView {
             row.child(
                 MaterialButton::new(SharedString::from(format!("join-{key}")))
                     .variant(ButtonVariant::Tonal)
-                    .child("Join")
+                    .child(tr("Join"))
                     .on_click(move |_, _, _| {
                         let (mgr, key, via) = (mgr.clone(), key.clone(), via.clone());
                         rt.spawn(async move {
@@ -835,7 +835,9 @@ impl AppView {
                             }
                             cx.notify();
                         }))
-                        .child(TextField::new("quick-field", input).outlined().label("Search all accounts").w_full())
+                        .child(
+                            TextField::new("quick-field", input).outlined().label(tr("Search all accounts")).w_full(),
+                        )
                         .child(list),
                 )
                 .on_dismiss(move |window, cx| {
@@ -1011,19 +1013,20 @@ impl AppView {
                 .modal(true)
                 .width(440.)
                 .headline(headline)
-                .supporting_text("The network's bridge answers in your chat with it, with links to open.")
+                .supporting_text(tr("The network's bridge answers in your chat with it, with links to open."))
                 .content(
                     div()
                         .px(px(24.))
                         .child(TextField::new("bridge-prompt-field", &input).outlined().label(label).w_full()),
                 )
                 .action(
-                    MaterialButton::new("bridge-prompt-cancel").variant(ButtonVariant::Text).child("Cancel").on_click(
-                        cx.listener(|this, _, _, cx| {
+                    MaterialButton::new("bridge-prompt-cancel")
+                        .variant(ButtonVariant::Text)
+                        .child(tr("Cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.bridge_prompt = None;
                             cx.notify();
-                        }),
-                    ),
+                        })),
                 )
                 .action(MaterialButton::new("bridge-prompt-go").variant(ButtonVariant::Filled).child(go).on_click(
                     cx.listener(move |this, _, _, cx| {
@@ -1351,7 +1354,7 @@ impl AppView {
                 MaterialButton::new("call-join")
                     .variant(ButtonVariant::Filled)
                     .icon(sym("call"))
-                    .child("Join")
+                    .child(tr("Join"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Ok(a) = mgr.account(&room2.account) {
                             cx.open_url(&a.call_link(&room2.room));
@@ -1882,15 +1885,17 @@ impl AppView {
                     .into_iter()
                     .map(|(label, at)| {
                         let (k, name) = (key.clone(), room_name.clone());
-                        MaterialMenuItem::new(label).leading(icon("alarm", 20., ON_VAR)).on_click(move |_, _, cx| {
-                            cx.global_mut::<crate::reminders::Reminders>().set(k.clone(), at, name.clone())
-                        })
+                        MaterialMenuItem::new(tr(label)).leading(icon("alarm", 20., ON_VAR)).on_click(
+                            move |_, _, cx| {
+                                cx.global_mut::<crate::reminders::Reminders>().set(k.clone(), at, name.clone())
+                            },
+                        )
                     })
                     .collect(),
             };
             let act = |label: &str, ic: &str, action: RoomAction| {
                 let (mgr, rt, key) = (mgr.clone(), rt.clone(), key.clone());
-                MaterialMenuItem::new(label.to_owned())
+                MaterialMenuItem::new(tr(label))
                     .leading(icon(ic, 20., ON_VAR))
                     .on_click(move |_, _, _| run_room_action(&mgr, &rt, key.clone(), action.clone()))
             };
@@ -1900,7 +1905,7 @@ impl AppView {
             let (this, summary) = (this.clone(), summary.clone());
             let remove = in_space.clone().map(|space| {
                 let (mgr, rt, child) = (mgr.clone(), rt.clone(), summary.key.clone());
-                MaterialMenuItem::new("Remove from space").leading(icon("playlist_remove", 20., ON_VAR)).on_click(
+                MaterialMenuItem::new(tr("Remove from space")).leading(icon("playlist_remove", 20., ON_VAR)).on_click(
                     move |_, _, _| {
                         let (mgr, space, child) = (mgr.clone(), space.clone(), child.clone());
                         rt.spawn(async move {
@@ -1944,8 +1949,8 @@ impl AppView {
                         })),
                     ),
                 )
-                .group(MenuGroup::new().label("Remind me").items(remind_items))
-                .group(MenuGroup::new().label("Notifications").items([
+                .group(MenuGroup::new().label(tr("Remind me")).items(remind_items))
+                .group(MenuGroup::new().label(tr("Notifications")).items([
                     notify("Default", "notifications", None),
                     notify("All messages", "notifications_active", Some(Mode::AllMessages)),
                     notify("Mentions only", "alternate_email", Some(Mode::MentionsAndKeywordsOnly)),
@@ -1953,10 +1958,10 @@ impl AppView {
                 ]))
                 .group(MenuGroup::new().items(remove.into_iter().chain(
                     [
-                        MaterialMenuItem::new("Copy link").leading(icon("link", 20., ON_VAR)).on_click(
+                        MaterialMenuItem::new(tr("Copy link")).leading(icon("link", 20., ON_VAR)).on_click(
                             move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone())),
                         ),
-                        MaterialMenuItem::new("Leave").leading(icon("logout", 20., ON_VAR)).on_click(
+                        MaterialMenuItem::new(tr("Leave")).leading(icon("logout", 20., ON_VAR)).on_click(
                             move |_, _, cx| {
                                 let summary = summary.clone();
                                 let _ = this.update(cx, |this, cx| {
@@ -2001,7 +2006,7 @@ impl AppView {
         let (invites, joined): (Vec<_>, Vec<_>) =
             shown.into_iter().partition(|(_, r)| r.membership == accord_core::Membership::Invited);
         if !invites.is_empty() {
-            out.push(PanelItem::Label(format!("Invites · {}", invites.len())));
+            out.push(PanelItem::Label(format!("{} · {}", tr("Invites"), invites.len())));
             let n = invites.len();
             for (i, (ix, r)) in invites.iter().enumerate() {
                 out.push(PanelItem::Invite(*ix, r.key.clone(), list_corners(i, n)));
@@ -2011,7 +2016,7 @@ impl AppView {
         let (requests, joined): (Vec<_>, Vec<_>) =
             joined.into_iter().partition(|(_, r)| r.bridge.as_ref().is_some_and(|b| b.message_request));
         if !requests.is_empty() {
-            out.push(PanelItem::Label(format!("Message requests · {}", requests.len())));
+            out.push(PanelItem::Label(format!("{} · {}", tr("Message requests"), requests.len())));
             let n = requests.len();
             for (i, (ix, r)) in requests.iter().enumerate() {
                 out.push(PanelItem::Room(*ix, r.key.clone(), list_corners(i, n), r.preview.is_some()));
@@ -2103,7 +2108,7 @@ impl AppView {
 
     fn render_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (title, banner): (String, Option<(u32, u32, String)>) = match &self.server {
-            Server::Home => ("Home".into(), None),
+            Server::Home => (tr("Home").to_string(), None),
             Server::Bridge(p) => {
                 let name =
                     self.bridges.iter().find(|n| &n.protocol == p).map(|n| n.name.clone()).unwrap_or_else(|| p.clone());
@@ -2138,7 +2143,7 @@ impl AppView {
         );
         let filter = self.filter;
         let chip = |id: &'static str, label: &'static str, f: RoomFilter, this: gpui::WeakEntity<Self>| {
-            FilterChip::new(id, label).selected(filter == f).on_toggle(move |on, _, cx| {
+            FilterChip::new(id, tr(label)).selected(filter == f).on_toggle(move |on, _, cx| {
                 let _ = this.update(cx, |this, cx| {
                     this.filter = if *on { f } else { RoomFilter::All };
                     this.refresh(cx);
@@ -2197,7 +2202,7 @@ impl AppView {
                             MaterialButton::new("bridge-reconnect")
                                 .variant(ButtonVariant::Filled)
                                 .icon(sym("sync"))
-                                .child("Reconnect")
+                                .child(tr("Reconnect"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.connect_network(proto.clone(), window, cx)
                                 })),
@@ -2212,14 +2217,14 @@ impl AppView {
                             .bottom(px(8.))
                             .right(px(8.))
                             .flex()
-                            .child(MaterialTooltip::plain("bridge-new-tip", "New chat").trigger(
+                            .child(MaterialTooltip::plain("bridge-new-tip", tr("New chat")).trigger(
                                 IconButton::new("bridge-new", sym("edit_square"), "New chat").on_click(cx.listener(
                                     move |this, _, window, cx| {
                                         this.open_bridge_prompt(proto.clone(), false, window, cx)
                                     },
                                 )),
                             ))
-                            .child(MaterialTooltip::plain("bridge-find-tip", "Find people").trigger(
+                            .child(MaterialTooltip::plain("bridge-find-tip", tr("Find people")).trigger(
                                 IconButton::new("bridge-find", sym("person_search"), "Find people").on_click(
                                     cx.listener(move |this, _, window, cx| {
                                         this.open_bridge_prompt(p2.clone(), true, window, cx)
@@ -2275,7 +2280,7 @@ impl AppView {
                     MaterialButton::new("user-panel-add")
                         .variant(ButtonVariant::Tonal)
                         .icon(sym("person_add"))
-                        .child("Add an account")
+                        .child(tr("Add an account"))
                         .on_click(cx.listener(|this, _, window, cx| this.open_login(None, window, cx))),
                 )
                 .into_any_element();
@@ -2426,8 +2431,8 @@ impl AppView {
         const ROW: f32 = 56.;
         const ACTION: f32 = 48.;
         const GAP: f32 = 2.;
-        let mut rows: Vec<ListItem> = vec![ListItem::new("sw-all", "All accounts")
-            .supporting("Spaces from every account")
+        let mut rows: Vec<ListItem> = vec![ListItem::new("sw-all", tr("All accounts"))
+            .supporting(tr("Spaces from every account"))
             .leading(ListLeading::Radio(self.rail_filter.is_none()))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.rail_filter = None;
@@ -2523,7 +2528,7 @@ impl AppView {
             VerifyStage::Waiting if v.label.starts_with('@') => dialog
                 .width(560.)
                 .headline(format!("Verify {}", v.label))
-                .supporting_text("They need to accept the request in their app. Then you'll both compare emojis.")
+                .supporting_text(tr("They need to accept the request in their app. Then you'll both compare emojis."))
                 .content(
                     div()
                         .flex()
@@ -2534,7 +2539,7 @@ impl AppView {
             VerifyStage::Waiting => dialog
                 .width(560.)
                 .headline(format!("Verify this device · {}", v.label))
-                .supporting_text("Accept the request on another signed-in device, such as your phone.")
+                .supporting_text(tr("Accept the request on another signed-in device, such as your phone."))
                 .content(
                     div().flex().justify_center().py(px(8.)).child(LoadingIndicator::new("verify-wait", "Waiting")),
                 ),
@@ -2545,11 +2550,13 @@ impl AppView {
                 } else {
                     "Verify this device".into()
                 })
-                .supporting_text("Scan this code with the other device, or compare emojis instead.")
+                .supporting_text(tr("Scan this code with the other device, or compare emojis instead."))
                 .content(div().flex().justify_center().py(px(8.)).child(crate::login::qr_image(bytes)))
                 .action(
-                    MaterialButton::new("v-sas").variant(ButtonVariant::Text).child("Compare emojis instead").on_click(
-                        cx.listener(|this, _, _, cx| {
+                    MaterialButton::new("v-sas")
+                        .variant(ButtonVariant::Text)
+                        .child(tr("Compare emojis instead"))
+                        .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(v) = &mut this.verify {
                                 if let Some(tx) = v.want_sas.take() {
                                     let _ = tx.send(());
@@ -2557,29 +2564,28 @@ impl AppView {
                                 v.stage = VerifyStage::Waiting;
                             }
                             cx.notify();
-                        }),
-                    ),
+                        })),
                 ),
             VerifyStage::Scanned => dialog
                 .width(480.)
-                .headline("Code scanned")
-                .supporting_text("Does the other device say it scanned the code and the check passed?")
+                .headline(tr("Code scanned"))
+                .supporting_text(tr("Does the other device say it scanned the code and the check passed?"))
                 .action(
                     MaterialButton::new("v-scan-no")
                         .variant(ButtonVariant::Text)
-                        .child("No")
+                        .child(tr("No"))
                         .on_click(cx.listener(|this, _, _, cx| this.answer_verify(false, cx))),
                 )
                 .action(
                     MaterialButton::new("v-scan-yes")
                         .variant(ButtonVariant::Filled)
-                        .child("Yes")
+                        .child(tr("Yes"))
                         .on_click(cx.listener(|this, _, _, cx| this.answer_verify(true, cx))),
                 ),
             VerifyStage::Compare(emojis) => dialog
                 .width(820.)
-                .headline("Compare emojis")
-                .supporting_text("Your other device should show the same seven, in the same order.")
+                .headline(tr("Compare emojis"))
+                .supporting_text(tr("Your other device should show the same seven, in the same order."))
                 .content(div().flex().gap(px(8.)).children(emojis.iter().map(|e| {
                     div()
                         .w(px(96.))
@@ -2596,19 +2602,19 @@ impl AppView {
                 .action(
                     MaterialButton::new("v-no")
                         .variant(ButtonVariant::Text)
-                        .child("They don't match")
+                        .child(tr("They don't match"))
                         .on_click(cx.listener(|this, _, _, cx| this.answer_verify(false, cx))),
                 )
                 .action(
                     MaterialButton::new("v-yes")
                         .variant(ButtonVariant::Filled)
-                        .child("They match")
+                        .child(tr("They match"))
                         .on_click(cx.listener(|this, _, _, cx| this.answer_verify(true, cx))),
                 ),
             VerifyStage::Finished(text) => {
-                dialog.width(480.).headline("Device verification").supporting_text(text.clone()).action(
-                    MaterialButton::new("v-close").variant(ButtonVariant::Filled).child("Done").on_click(cx.listener(
-                        |this, _, _, cx| {
+                dialog.width(480.).headline(tr("Device verification")).supporting_text(text.clone()).action(
+                    MaterialButton::new("v-close").variant(ButtonVariant::Filled).child(tr("Done")).on_click(
+                        cx.listener(|this, _, _, cx| {
                             this.verify_open = false;
                             cx.spawn(async move |this, cx| {
                                 cx.background_executor().timer(Duration::from_millis(700)).await;
@@ -2621,8 +2627,8 @@ impl AppView {
                             })
                             .detach();
                             cx.notify();
-                        },
-                    )),
+                        }),
+                    ),
                 )
             }
         };
@@ -2649,16 +2655,16 @@ impl AppView {
             .justify_center()
             .gap(px(16.))
             .child(gpui::img(logo_image()).size(px(96.)))
-            .child(typo(div(), TypeRole::HeadlineSmall).child(if no_accounts {
+            .child(typo(div(), TypeRole::HeadlineSmall).child(tr(if no_accounts {
                 "Welcome to Accord"
             } else {
                 "Pick a conversation"
-            }))
-            .child(typo(div().text_color(c(ON_VAR)), TypeRole::BodyLarge).child(if no_accounts {
+            })))
+            .child(typo(div().text_color(c(ON_VAR)), TypeRole::BodyLarge).child(tr(if no_accounts {
                 "Add your Beeper and Matrix accounts. They all stay signed in at once."
             } else {
                 "Your chats from every account, in one place."
-            }))
+            })))
             .when(no_accounts, |d| {
                 d.child(
                     ExtendedFab::new("welcome-add", sym("person_add"), "Add account")
@@ -2876,18 +2882,19 @@ impl Render for AppView {
                             });
                         })
                         .action(
-                            MaterialButton::new("leave-cancel").variant(ButtonVariant::Text).child("Cancel").on_click(
-                                cx.listener(|this, _, _, cx| {
+                            MaterialButton::new("leave-cancel")
+                                .variant(ButtonVariant::Text)
+                                .child(tr("Cancel"))
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     this.confirm_leave = None;
                                     cx.notify();
-                                }),
-                            ),
+                                })),
                         )
                         .action({
                             let r2 = r.clone();
                             MaterialButton::new("leave-forget")
                                 .variant(ButtonVariant::Text)
-                                .child("Leave and forget")
+                                .child(tr("Leave and forget"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     run_room_action(&this.mgr, &this.rt, r2.key.clone(), RoomAction::LeaveAndForget);
                                     if this.room.as_ref() == Some(&r2.key) {
@@ -2901,7 +2908,7 @@ impl Render for AppView {
                         .action(
                             MaterialButton::new("leave-confirm")
                                 .variant(ButtonVariant::Filled)
-                                .child("Leave")
+                                .child(tr("Leave"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     run_room_action(&this.mgr, &this.rt, r.key.clone(), RoomAction::Leave);
                                     if this.room.as_ref() == Some(&r.key) {
