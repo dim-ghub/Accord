@@ -306,6 +306,10 @@ pub(super) struct VideoView {
     image: Option<std::sync::Arc<gpui::RenderImage>>,
     seen: u64,
     error: Option<String>,
+    /// The seek bar (0–1000); follows playback unless being dragged.
+    seek: gpui::Entity<gpui_kit::base::slider::SliderState>,
+    scrubbing: bool,
+    _seek_sub: gpui::Subscription,
 }
 
 impl ChatView {
@@ -382,6 +386,21 @@ impl ChatView {
             return;
         }
         cx.global_mut::<AudioOut>().pause();
+        use gpui_kit::base::slider::{SliderEvent, SliderState, SliderValue};
+        let seek = cx.new(|_| SliderState::new().min(0.).max(1000.).step(1.).default_value(0.));
+        let seek_sub = cx.subscribe(&seek, |this, _, ev: &SliderEvent, cx| {
+            let Some(v) = this.video.as_mut() else { return };
+            match ev {
+                SliderEvent::Change(_) => v.scrubbing = true,
+                SliderEvent::Release(value) => {
+                    v.scrubbing = false;
+                    if let (Some(p), SliderValue::Single(x)) = (&v.player, value) {
+                        p.seek(x / 1000.);
+                    }
+                }
+            }
+            cx.notify();
+        });
         self.video = Some(VideoView {
             name,
             source: source.clone(),
@@ -390,6 +409,9 @@ impl ChatView {
             image: None,
             seen: 0,
             error: None,
+            seek,
+            scrubbing: false,
+            _seek_sub: seek_sub,
         });
         let (tx, rx) = oneshot::channel::<Result<std::path::PathBuf, String>>();
         let mgr = self.mgr.clone();
@@ -469,32 +491,22 @@ impl ChatView {
                 .into_any_element(),
             (None, None) => LoadingIndicator::new("video-loading", "Loading").into_any_element(),
         };
-        const SEGMENTS: usize = 80;
-        let mut seek = div().flex_1().h(px(24.)).flex().items_center();
-        for i in 0..SEGMENTS {
-            let at = i as f32 / SEGMENTS as f32;
-            seek = seek.child(
-                div()
-                    .id(SharedString::from(format!("vseek-{i}")))
-                    .flex_1()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(p) = this.video.as_ref().and_then(|v| v.player.as_ref()) {
-                            p.seek(at);
-                        }
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
-                    .child(div().w_full().h(px(4.)).bg(if at < progress {
-                        c(PRIMARY)
-                    } else {
-                        gpui::rgba(0xffffff44)
-                    })),
-            );
+        // The kit's slider, following playback unless it's being dragged.
+        let state = v.seek.clone();
+        if !v.scrubbing {
+            let target = progress * 1000.;
+            let current = match state.read(cx).value() {
+                gpui_kit::base::slider::SliderValue::Single(x) => x,
+                _ => 0.,
+            };
+            if (current - target).abs() > 0.5 {
+                state.update(cx, |s, cx| s.set_value(target, window, cx));
+            }
         }
+        let seek = div()
+            .flex_1()
+            .min_w(px(0.))
+            .child(MaterialSlider::new(&state, tr("Seek")).id("video-seek").size(SliderSize::XSmall));
         let controls = div()
             .id("video-controls")
             .w(px(640.))
