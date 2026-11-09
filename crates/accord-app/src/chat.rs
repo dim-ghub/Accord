@@ -2277,35 +2277,39 @@ impl Render for ChatView {
         let uploads = (!self.uploads.is_empty()).then(|| {
             div().mx(px(12.)).mb(px(6.)).flex().flex_wrap().gap(px(6.)).children(self.uploads.iter().map(|u| {
                 let id = u.id;
-                // The chip fills from the left as the file goes up.
+                // Name, percentage and the kit's progress bar.
                 div()
-                    .relative()
-                    .h(px(36.))
+                    .w(px(280.))
                     .pl(px(14.))
                     .pr(px(4.))
-                    .rounded_full()
-                    .overflow_hidden()
+                    .py(px(4.))
+                    .rounded(px(18.))
                     .bg(c(SURFACE_HIER))
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .child(
                         div()
-                            .absolute()
-                            .left_0()
-                            .top_0()
-                            .bottom_0()
-                            .w(gpui::relative(u.progress.clamp(0., 1.)))
-                            .rounded_full()
-                            .bg(c(ColorRole::PRIMARY_CONTAINER)),
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(typo(div().truncate(), TypeRole::LabelMedium).child(format!(
+                                "{} · {}%",
+                                u.name,
+                                (u.progress * 100.).round() as u32
+                            )))
+                            .child(
+                                gpui_kit_material::prelude::LinearProgress::new(
+                                    SharedString::from(format!("up-progress-{id}")),
+                                    tr("Uploading"),
+                                )
+                                .value(Some(u.progress.clamp(0., 1.))),
+                            ),
                     )
-                    .child(typo(div().relative().max_w(px(260.)).truncate(), TypeRole::LabelMedium).child(format!(
-                        "{} · {}%",
-                        u.name,
-                        (u.progress * 100.).round() as u32
-                    )))
                     .child(
-                        div().relative().child(
+                        div().child(
                             IconButton::new(
                                 SharedString::from(format!("up-cancel-{id}")),
                                 sym("close"),

@@ -1323,18 +1323,9 @@ impl AppView {
             .when_some(call_id, |d, id| {
                 let (mgr, room) = (self.mgr.clone(), room.clone());
                 d.child(
-                    div()
-                        .id("call-decline")
-                        .accessible(gpui::Role::Button, "Decline call")
-                        .size(px(40.))
-                        .rounded_full()
-                        .bg(c(DANGER))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.9))
-                        .child(icon("call_end", 22., ON_DANGER))
+                    IconButton::new("call-decline", sym("call_end"), "Decline")
+                        .variant(gpui_kit_material::prelude::IconButtonVariant::Filled)
+                        .tone(gpui_kit_material::prelude::ButtonTone::Danger)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let (mgr, room, id) = (mgr.clone(), room.clone(), id.clone());
                             this.rt.spawn(async move {

@@ -282,11 +282,9 @@ impl ChatView {
             )
             .child(div().size(px(10.)).rounded_full().bg(c(DANGER)).opacity(if blink { 1. } else { 0.3 }))
             .child(typo(div().w(px(44.)).text_color(c(ON)), TypeRole::LabelLarge).child(fmt_time(elapsed)))
-            .child(
-                div().flex_1().h(px(6.)).rounded_full().bg(c(SURFACE_HIER)).child(
-                    div().h_full().rounded_full().bg(c(PRIMARY)).w(gpui::relative(level.sqrt().clamp(0.02, 1.))),
-                ),
-            )
+            .child(div().flex_1().min_w(px(0.)).child(
+                LinearProgress::new("record-level", tr("Microphone level")).value(Some(level.sqrt().clamp(0., 1.))),
+            ))
             .child(
                 typo(div().pr(px(8.)).text_color(c(ON_VAR)), TypeRole::BodySmall)
                     .child(tr("Recording… send with the arrow")),

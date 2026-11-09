@@ -1447,31 +1447,14 @@ impl SettingsView {
             .pt(px(16.))
             .flex()
             .flex_col()
-            .child(
-                // A search pill, as in the reference design.
-                div()
-                    .h(px(56.))
-                    .flex_none()
-                    .px(px(16.))
-                    .rounded_full()
-                    .bg(c(SURFACE_HIER))
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(icon("search", 24., ON_VAR))
-                    .child(div().flex_1().min_w(px(0.)).text_size(px(16.)).child({
-                        use gpui_kit::component::Sizable;
-                        gpui_kit::component::input::Input::new(&self.search).appearance(false).large()
-                    }))
-                    .when(!q.is_empty(), |d| {
-                        d.child(IconButton::new("settings-search-clear", sym("close"), "Clear").on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.search.update(cx, |s, cx| s.set_value("", window, cx));
-                                cx.notify();
-                            },
-                        )))
-                    }),
-            )
+            .child(SearchField::new(&self.search).leading(icon("search", 24., ON_VAR)).when(!q.is_empty(), |f| {
+                f.trailing(IconButton::new("settings-search-clear", sym("close"), "Clear").on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.search.update(cx, |s, cx| s.set_value("", window, cx));
+                        cx.notify();
+                    },
+                )))
+            }))
             .child(div().h(px(8.)))
             .child(list)
             .into_any_element()
