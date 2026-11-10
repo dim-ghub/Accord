@@ -200,6 +200,19 @@ pub struct BridgeStatus {
     pub state: String,
     /// What Beeper says about it, when something is wrong.
     pub message: Option<String>,
+    /// Each signed-in login on the network (a network can have several).
+    pub logins: Vec<RemoteLogin>,
+}
+
+/// One login on a network (e.g. one WhatsApp number).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteLogin {
+    /// The bridge's login id (what `logout <id>` takes).
+    pub id: String,
+    /// The name the network gives it (phone number, username), if known.
+    pub name: Option<String>,
+    pub state: String,
+    pub message: Option<String>,
 }
 
 impl BridgeStatus {
@@ -245,10 +258,34 @@ impl crate::account::Account {
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
         let v: serde_json::Value = res.json().await.map_err(|e| Error::Other(e.to_string()))?;
+        Ok(parse_bridge_states(&v))
+    }
+}
+
+/// Each bridge and its logins, from Beeper's `/whoami`.
+pub fn parse_bridge_states(v: &serde_json::Value) -> Vec<BridgeStatus> {
+    {
         let mut out = Vec::new();
-        let Some(bridges) = v.pointer("/user/bridges").and_then(|b| b.as_object()) else { return Ok(out) };
+        let Some(bridges) = v.pointer("/user/bridges").and_then(|b| b.as_object()) else { return out };
         for (name, b) in bridges {
             let protocol = crate::bridge::normalise_protocol(name).to_owned();
+            let logins: Vec<RemoteLogin> = b
+                .get("remoteState")
+                .and_then(|r| r.as_object())
+                .map(|m| {
+                    m.iter()
+                        .map(|(id, r)| {
+                            let s = |k: &str| r.get(k).and_then(|v| v.as_str()).map(ToOwned::to_owned);
+                            RemoteLogin {
+                                id: s("remote_id").unwrap_or_else(|| id.clone()),
+                                name: s("remote_name").filter(|n| !n.is_empty()),
+                                state: s("state_event").unwrap_or_else(|| "UNKNOWN".into()),
+                                message: s("message").or_else(|| s("error")),
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             // The remote (network login) state is what matters; fall back to the bridge's own.
             let remote = b.get("remoteState").and_then(|r| r.as_object()).and_then(|r| r.values().next());
             let (state, message) = match remote {
@@ -261,11 +298,13 @@ impl crate::account::Account {
                     None,
                 ),
             };
-            out.push(BridgeStatus { protocol, state, message });
+            out.push(BridgeStatus { protocol, state, message, logins });
         }
-        Ok(out)
+        out
     }
+}
 
+impl crate::account::Account {
     /// Start signing in to a network: open the chat with its bridge bot and send `login`.
     /// The bot answers in that chat (a QR code, a code to enter, or questions).
     pub async fn connect_network(&self, protocol: &str) -> Result<matrix_sdk::ruma::OwnedRoomId> {
@@ -302,5 +341,30 @@ impl crate::account::Account {
         let _ = r.send_raw("com.beeper.delete_chat", serde_json::json!({ "from_message_request": true })).await;
         r.leave().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod bridge_state_tests {
+    use super::*;
+
+    #[test]
+    fn logins_from_whoami() {
+        let v = serde_json::json!({"user": {"bridges": {
+            "whatsapp": {"bridgeState": {"stateEvent": "RUNNING"}, "remoteState": {
+                "123": {"state_event": "CONNECTED", "remote_id": "123", "remote_name": "+44 7700 900000"},
+                "456": {"state_event": "BAD_CREDENTIALS", "remote_id": "456", "message": "Logged out from phone"}
+            }},
+            "signal": {"bridgeState": {"stateEvent": "RUNNING"}}
+        }}});
+        let mut b = parse_bridge_states(&v);
+        b.sort_by(|a, b| a.protocol.cmp(&b.protocol));
+        assert_eq!(b[0].protocol, "signal");
+        assert!(b[0].logins.is_empty());
+        assert_eq!(b[1].logins.len(), 2);
+        let bad = b[1].logins.iter().find(|l| l.id == "456").unwrap();
+        assert_eq!(bad.state, "BAD_CREDENTIALS");
+        assert_eq!(bad.message.as_deref(), Some("Logged out from phone"));
+        assert!(b[1].logins.iter().any(|l| l.name.as_deref() == Some("+44 7700 900000")));
     }
 }

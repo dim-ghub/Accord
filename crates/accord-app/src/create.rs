@@ -611,18 +611,7 @@ impl Render for CreateView {
                 }
             }
             Mode::Connect => {
-                const NETWORKS: [(&str, &str); 10] = [
-                    ("whatsapp", "WhatsApp"),
-                    ("telegram", "Telegram"),
-                    ("signal", "Signal"),
-                    ("gmessages", "Google Messages"),
-                    ("discord", "Discord"),
-                    ("instagram", "Instagram"),
-                    ("facebook", "Facebook Messenger"),
-                    ("slack", "Slack"),
-                    ("linkedin", "LinkedIn"),
-                    ("twitter", "X (Twitter)"),
-                ];
+                const NETWORKS: [(&str, &str); 10] = crate::create::NETWORKS;
                 body = body.child(
                     typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium)
                         .child(tr("Accord opens a chat with the network's bridge bot and asks it to sign you in. Follow its steps there (scan a QR code or enter a code).")),
@@ -803,3 +792,17 @@ impl Render for CreateView {
         dialog
     }
 }
+
+/// Networks Beeper can connect, by bridge protocol id.
+pub(crate) const NETWORKS: [(&str, &str); 10] = [
+    ("whatsapp", "WhatsApp"),
+    ("telegram", "Telegram"),
+    ("signal", "Signal"),
+    ("gmessages", "Google Messages"),
+    ("discord", "Discord"),
+    ("instagram", "Instagram"),
+    ("facebook", "Facebook Messenger"),
+    ("slack", "Slack"),
+    ("linkedin", "LinkedIn"),
+    ("twitter", "X (Twitter)"),
+];

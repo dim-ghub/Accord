@@ -1084,6 +1084,10 @@ impl AppView {
                 this.refresh(cx);
             }
             SettingsEvent::AddAccount => this.open_login(None, window, cx),
+            SettingsEvent::OpenRoom(key) => {
+                this.settings = None;
+                this.wait_and_open(key.clone(), cx);
+            }
             SettingsEvent::Verify(id) => {
                 this.start_verification(*id, None);
                 cx.notify();

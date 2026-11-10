@@ -19,12 +19,15 @@ pub enum SettingsEvent {
     Close,
     AddAccount,
     Verify(AccountId),
+    /// Open a chat (a bridge bot's, after a connection command).
+    OpenRoom(accord_core::RoomKey),
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Section {
     Accounts,
     Profile,
+    Connections,
     Security,
     Notifications,
     Appearance,
@@ -46,6 +49,8 @@ struct AccountData {
     group_mode: Option<accord_core::RoomNotificationMode>,
     manage_url: Option<String>,
     ignored: Vec<String>,
+    /// Beeper: each network's bridge and its logins.
+    bridges: Option<Vec<accord_core::BridgeStatus>>,
 }
 
 pub struct SettingsView {
@@ -141,6 +146,11 @@ impl SettingsView {
                 dm_mode: Some(a.default_notification_mode(true).await),
                 group_mode: Some(a.default_notification_mode(false).await),
                 manage_url: a.account_management_url().await,
+                bridges: if a.meta().kind == accord_store::AccountKind::Beeper {
+                    Some(a.bridge_states().await.unwrap_or_default())
+                } else {
+                    None
+                },
                 ignored: a.ignored_users(),
             })
         });
@@ -518,6 +528,139 @@ impl SettingsView {
                 ],
             ),
         ]
+    }
+
+    /// Beeper connections: each network, its logins and their state; sign in, sign out, list.
+    /// The bridge bot does the work and answers in its chat, which opens.
+    fn connections_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut p = page().children(self.account_picker(cx));
+        let Some(bridges) = &self.data.bridges else {
+            return p
+                .child(group(
+                    None,
+                    vec![card(
+                        "conn-none",
+                        desc_text("Connections are for Beeper accounts. Add one under Accounts, or pick it above, to manage its networks here.")
+                            .into_any_element(),
+                    )],
+                ))
+                .into_any_element();
+        };
+        let Some(account) = self.account else { return p.into_any_element() };
+        let command = |cx: &mut Context<Self>, proto: String, cmd: String| {
+            handler(cx, move |this, _, cx| this.bridge_command(account, proto.clone(), cmd.clone(), cx))
+        };
+        let state_text = |state: &str| -> &'static str {
+            match state {
+                "CONNECTED" | "RUNNING" => "Connected",
+                "CONNECTING" => "Connecting",
+                "BACKFILLING" => "Syncing history",
+                "TRANSIENT_DISCONNECT" => "Reconnecting",
+                "BAD_CREDENTIALS" => "Needs you to sign in again",
+                "LOGGED_OUT" => "Signed out",
+                _ => "Something's wrong",
+            }
+        };
+        for (proto, name) in crate::create::NETWORKS {
+            let Some(b) = bridges.iter().find(|b| b.protocol == proto) else { continue };
+            let mut rows = Vec::new();
+            for l in &b.logins {
+                let ok = matches!(l.state.as_str(), "CONNECTED" | "RUNNING" | "BACKFILLING" | "CONNECTING");
+                let desc = match &l.message {
+                    Some(m) if !ok => format!("{} · {m}", tr(state_text(&l.state))),
+                    _ => tr(state_text(&l.state)).to_string(),
+                };
+                let (proto2, id) = (proto.to_owned(), l.id.clone());
+                rows.push(
+                    Row::new(format!("conn-{proto}-{}", l.id), l.name.clone().unwrap_or_else(|| l.id.clone()))
+                        .leading(
+                            icon(if ok { "check_circle" } else { "error" }, 24., if ok { OK } else { WARN })
+                                .into_any_element(),
+                        )
+                        .desc(desc)
+                        .controls(
+                            MaterialButton::new(SharedString::from(format!("conn-out-{proto}-{}", l.id)))
+                                .variant(ButtonVariant::Text)
+                                .child(tr("Sign out"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let (proto, id) = (proto2.clone(), id.clone());
+                                    this.confirm = Some((
+                                        tr("Sign this login out of the network? Its chats stop syncing until you sign in again.")
+                                            .to_string(),
+                                        Box::new(move |this, _, cx| {
+                                            this.bridge_command(account, proto.clone(), format!("logout {id}"), cx)
+                                        }),
+                                    ));
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                        )
+                        .plain(),
+                );
+            }
+            if b.logins.is_empty() {
+                rows.push(
+                    Row::new(format!("conn-{proto}-state"), tr(state_text(&b.state)))
+                        .icon("info")
+                        .desc(b.message.clone().unwrap_or_else(|| "No login on this network yet".to_owned()))
+                        .plain(),
+                );
+            }
+            rows.push(
+                Row::new(
+                    format!("conn-{proto}-add"),
+                    if b.logins.is_empty() { "Sign in" } else { "Add another login" },
+                )
+                .icon("add_link")
+                .chevron()
+                .on_click(command(cx, proto.to_owned(), "login".into())),
+            );
+            rows.push(
+                Row::new(format!("conn-{proto}-list"), "List logins")
+                    .icon("list")
+                    .desc("The bridge answers in its chat")
+                    .chevron()
+                    .on_click(command(cx, proto.to_owned(), "list-logins".into())),
+            );
+            p = p.child(group(Some(name), rows));
+        }
+        // Networks not connected yet.
+        let rest: Vec<gpui::Stateful<gpui::Div>> = crate::create::NETWORKS
+            .iter()
+            .filter(|(proto, _)| !bridges.iter().any(|b| b.protocol == *proto))
+            .map(|(proto, name)| {
+                Row::new(format!("conn-new-{proto}"), *name)
+                    .icon("add_link")
+                    .desc("Connect")
+                    .chevron()
+                    .on_click(command(cx, (*proto).to_owned(), "login".into()))
+            })
+            .collect();
+        if !rest.is_empty() {
+            p = p.child(group(Some("Connect a network"), rest));
+        }
+        p.into_any_element()
+    }
+
+    /// Send a command to a network's bridge bot, then open its chat.
+    fn bridge_command(&mut self, account: AccountId, protocol: String, command: String, cx: &mut Context<Self>) {
+        let mgr = self.mgr.clone();
+        let task = on_backend(&self.rt, async move {
+            let room = mgr.account(&account)?.bridge_command(&protocol, &command).await?;
+            Ok::<_, accord_core::Error>(accord_core::RoomKey::new(account, room))
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Some(Ok(key)) => cx.emit(SettingsEvent::OpenRoom(key)),
+                    Some(Err(e)) => this.notice = Some(format!("{}: {e}", tr("Couldn't reach the bridge"))),
+                    None => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn security_section(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1485,6 +1628,13 @@ const NAV: [(&str, &[NavEntry]); 3] = [
                 "display name avatar picture password deactivate close account",
             ),
             (
+                Section::Connections,
+                "hub",
+                "Connections",
+                "Networks connected through Beeper",
+                "bridges whatsapp telegram signal discord instagram login logout networks",
+            ),
+            (
                 Section::Security,
                 "shield_lock",
                 "Encryption & sessions",
@@ -1834,6 +1984,7 @@ impl Render for SettingsView {
         let body = match self.section {
             Section::Accounts => self.accounts_section(cx),
             Section::Profile => self.profile_section(cx),
+            Section::Connections => self.connections_section(cx),
             Section::Security => self.security_section(cx),
             Section::Notifications => self.notifications_section(cx),
             Section::Appearance => self.appearance_section(cx),
