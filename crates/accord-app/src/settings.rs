@@ -6,7 +6,13 @@ use std::{rc::Rc, sync::Arc};
 use accord_core::{AccountId, AccountManager, AccountState, AccountSummary, DeviceInfo, EncryptionStatus};
 use gpui::{div, prelude::*, px, AnyElement, Context, Entity, EventEmitter, SharedString, Window};
 use gpui_kit::component::input::InputState;
-use gpui_kit_material::{prelude::*, tokens::typography::TypeRole};
+use gpui_kit_material::{
+    prelude::*,
+    tokens::{
+        shape::{list_corners, OuterCorners},
+        typography::TypeRole,
+    },
+};
 use tokio::runtime::Handle;
 
 use crate::{
@@ -76,6 +82,8 @@ pub struct SettingsView {
     rename: Entity<InputState>,
     renaming: Option<String>,
     confirm: Option<(String, Confirmed)>,
+    /// The session whose menu is open.
+    session_menu: Option<String>,
     /// Filters the navigation.
     search: Entity<InputState>,
 }
@@ -115,6 +123,7 @@ impl SettingsView {
             rename: input(cx, window),
             renaming: None,
             confirm: None,
+            session_menu: None,
             search: cx.new(|cx| InputState::new(window, cx).placeholder(tr("Search settings"))),
             mgr,
         };
@@ -227,9 +236,8 @@ impl SettingsView {
     }
 
     fn accounts_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let n = self.accounts.len();
         let mut rows = Vec::new();
-        for (i, a) in self.accounts.iter().enumerate() {
+        for a in &self.accounts {
             let id = a.meta.id;
             let status = match &a.state {
                 AccountState::Syncing => "Online",
@@ -239,23 +247,10 @@ impl SettingsView {
                 AccountState::Disabled => "Paused",
                 AccountState::Error(_) => "Error",
             };
-            let arrows = div()
-                .flex()
-                .child(
-                    IconButton::new(SharedString::from(format!("up-{id}")), sym("arrow_upward"), "Move up")
-                        .disabled(i == 0)
-                        .on_click(cx.listener(move |this, _, window, cx| this.move_account(id, -1, window, cx))),
-                )
-                .child(
-                    IconButton::new(SharedString::from(format!("down-{id}")), sym("arrow_downward"), "Move down")
-                        .disabled(i + 1 == n)
-                        .on_click(cx.listener(move |this, _, window, cx| this.move_account(id, 1, window, cx))),
-                );
             rows.push(
                 Row::new(format!("acct-{id}"), a.meta.label.clone())
-                    .leading(div().size(px(14.)).rounded_full().bg(hex(a.meta.color & 0xFFFFFF)).into_any_element())
+                    .tint("person", tint_for(a.meta.color))
                     .desc(format!("{} · {status}", a.meta.user_id))
-                    .controls(arrows.into_any_element())
                     .selected(Some(id) == self.account)
                     .on_click(handler(cx, move |this, window, cx| {
                         if this.account != Some(id) {
@@ -350,6 +345,24 @@ impl SettingsView {
                 }),
             ),
         ];
+        // Order on the rail and in lists.
+        let pos = self.accounts.iter().position(|x| x.meta.id == id).unwrap_or(0);
+        if pos > 0 {
+            rows.push(
+                Row::new("acct-up", "Move up")
+                    .icon("arrow_upward")
+                    .desc("Earlier on the rail and in lists")
+                    .on_click(handler(cx, move |this, window, cx| this.move_account(id, -1, window, cx))),
+            );
+        }
+        if pos + 1 < self.accounts.len() {
+            rows.push(
+                Row::new("acct-down", "Move down")
+                    .icon("arrow_downward")
+                    .desc("Later on the rail and in lists")
+                    .on_click(handler(cx, move |this, window, cx| this.move_account(id, 1, window, cx))),
+            );
+        }
         if let Some(url) = self.data.manage_url.clone() {
             rows.push(
                 Row::new("acct-manage", "Manage account online")
@@ -573,29 +586,23 @@ impl SettingsView {
                 let (proto2, id) = (proto.to_owned(), l.id.clone());
                 rows.push(
                     Row::new(format!("conn-{proto}-{}", l.id), l.name.clone().unwrap_or_else(|| l.id.clone()))
-                        .leading(
-                            icon(if ok { "check_circle" } else { "error" }, 24., if ok { OK } else { WARN })
-                                .into_any_element(),
+                        .tint(
+                            if ok { "check_circle" } else { "error" },
+                            if ok { Tint::Green } else { Tint::Amber },
                         )
                         .desc(desc)
-                        .controls(
-                            MaterialButton::new(SharedString::from(format!("conn-out-{proto}-{}", l.id)))
-                                .variant(ButtonVariant::Text)
-                                .child(tr("Sign out"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let (proto, id) = (proto2.clone(), id.clone());
-                                    this.confirm = Some((
-                                        tr("Sign this login out of the network? Its chats stop syncing until you sign in again.")
-                                            .to_string(),
-                                        Box::new(move |this, _, cx| {
-                                            this.bridge_command(account, proto.clone(), format!("logout {id}"), cx)
-                                        }),
-                                    ));
-                                    cx.notify();
-                                }))
-                                .into_any_element(),
-                        )
-                        .plain(),
+                        .trailing_text("Sign out")
+                        .on_click(handler(cx, move |this, _, cx| {
+                            let (proto, id) = (proto2.clone(), id.clone());
+                            this.confirm = Some((
+                                tr("Sign this login out of the network? Its chats stop syncing until you sign in again.")
+                                    .to_string(),
+                                Box::new(move |this, _, cx| {
+                                    this.bridge_command(account, proto.clone(), format!("logout {id}"), cx)
+                                }),
+                            ));
+                            cx.notify();
+                        })),
                 );
             }
             if b.logins.is_empty() {
@@ -625,7 +632,7 @@ impl SettingsView {
             p = p.child(group(Some(name), rows));
         }
         // Networks not connected yet.
-        let rest: Vec<gpui::Stateful<gpui::Div>> = crate::create::NETWORKS
+        let rest: Vec<Seg> = crate::create::NETWORKS
             .iter()
             .filter(|(proto, _)| !bridges.iter().any(|b| b.protocol == *proto))
             .map(|(proto, name)| {
@@ -668,10 +675,7 @@ impl SettingsView {
         if let Some(s) = &self.data.status {
             let line = |id: &'static str, ok: bool, yes: &'static str, no: &'static str| {
                 Row::new(id, if ok { yes } else { no })
-                    .leading(
-                        icon(if ok { "check_circle" } else { "error" }, 24., if ok { OK } else { WARN })
-                            .into_any_element(),
-                    )
+                    .tint(if ok { "check_circle" } else { "error" }, if ok { Tint::Green } else { Tint::Amber })
                     .plain()
             };
             p = p.child(group(
@@ -823,31 +827,51 @@ impl SettingsView {
                 .join(" · ");
             let current = d.current;
             let name2 = name.clone();
-            let buttons = div()
-                .flex()
-                .child(IconButton::new(SharedString::from(format!("rename-{}", d.id)), sym("edit"), "Rename").on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        this.renaming = Some(id1.clone());
-                        let n = name2.clone();
-                        this.rename.update(cx, |s, cx| s.set_value(n, window, cx));
-                        cx.notify();
-                    }),
-                ))
-                .when(!current, |r| {
-                    r.child(
-                        IconButton::new(SharedString::from(format!("signout-{}", d.id)), sym("logout"), "Sign out")
-                            .on_click(
-                                cx.listener(move |this, _, window, cx| this.sign_out_device(id2.clone(), window, cx)),
-                            ),
-                    )
-                });
-            rows.push(
-                Row::new(format!("dev-{}", d.id), if current { format!("{name} (this one)") } else { name })
-                    .icon(if current { "computer" } else { "devices" })
-                    .desc(sub)
-                    .controls(buttons.into_any_element())
-                    .plain(),
+            // The row opens a menu: rename, and sign out for other sessions.
+            let this = cx.entity().downgrade();
+            let (t1, t2) = (this.clone(), this);
+            let mut menu = MaterialMenu::new(SharedString::from(format!("dev-menu-{}", d.id))).width(200.).item(
+                MaterialMenuItem::new(tr("Rename")).leading(icon("edit", 20., ON_VAR)).on_click(
+                    move |_, window, cx| {
+                        let (id, n) = (id1.clone(), name2.clone());
+                        let _ = t1.update(cx, |this, cx| {
+                            this.session_menu = None;
+                            this.renaming = Some(id);
+                            this.rename.update(cx, |s, cx| s.set_value(n, window, cx));
+                            cx.notify();
+                        });
+                    },
+                ),
             );
+            if !current {
+                menu = menu.item(MaterialMenuItem::new(tr("Sign out")).leading(icon("logout", 20., ON_VAR)).on_click(
+                    move |_, window, cx| {
+                        let id = id2.clone();
+                        let _ = t2.update(cx, |this, cx| {
+                            this.session_menu = None;
+                            this.sign_out_device(id, window, cx);
+                        });
+                    },
+                ));
+            }
+            let item = Row::new(format!("dev-{}", d.id), if current { format!("{name} (this one)") } else { name })
+                .icon(if current { "computer" } else { "devices" })
+                .desc(sub)
+                .icon_trailing_more()
+                .item();
+            let (dev, open) = (d.id.clone(), self.session_menu.as_deref() == Some(d.id.as_str()));
+            let on_open = cx.listener(move |this, open: &bool, _, cx| {
+                this.session_menu = open.then(|| dev.clone());
+                cx.notify();
+            });
+            let popup_id = SharedString::from(format!("dev-popup-{}", d.id));
+            rows.push(Box::new(move |corners| {
+                MenuPopup::new(popup_id, item.segment(corners), menu)
+                    .anchor(gpui::Anchor::TopRight)
+                    .open(open)
+                    .on_open_change(on_open)
+                    .into_any_element()
+            }));
         }
         if self.data.manage_url.is_none() {
             rows.push(card(
@@ -1108,25 +1132,18 @@ impl SettingsView {
                 });
             }),
         );
-        let mut ignored: Vec<gpui::Stateful<gpui::Div>> = Vec::new();
+        let mut ignored: Vec<Seg> = Vec::new();
         for u in &self.data.ignored {
             let u2 = u.clone();
             ignored.push(
-                Row::new(format!("ign-{u}"), u.clone())
-                    .icon("person_off")
-                    .controls(
-                        MaterialButton::new(SharedString::from(format!("unign-{u}")))
-                            .variant(ButtonVariant::Text)
-                            .child(tr("Stop ignoring"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let u = u2.clone();
-                                this.act("No longer ignored", window, cx, move |a| {
-                                    Box::pin(async move { a.unignore_user(&u).await })
-                                });
-                            }))
-                            .into_any_element(),
-                    )
-                    .plain(),
+                Row::new(format!("ign-{u}"), u.clone()).icon("person_off").trailing_text("Stop ignoring").on_click(
+                    handler(cx, move |this, window, cx| {
+                        let u = u2.clone();
+                        this.act("No longer ignored", window, cx, move |a| {
+                            Box::pin(async move { a.unignore_user(&u).await })
+                        });
+                    }),
+                ),
             );
         }
         if ignored.is_empty() {
@@ -1198,24 +1215,7 @@ impl SettingsView {
         let rows = KEYS
             .iter()
             .enumerate()
-            .map(|(i, (k, what))| {
-                Row::new(format!("key-{i}"), *what)
-                    .controls(
-                        typo(
-                            div()
-                                .px(px(10.))
-                                .py(px(4.))
-                                .rounded(px(8.))
-                                .bg(c(SURFACE_HIER))
-                                .font_family("monospace")
-                                .text_color(c(PRIMARY)),
-                            TypeRole::LabelLarge,
-                        )
-                        .child(*k)
-                        .into_any_element(),
-                    )
-                    .plain()
-            })
+            .map(|(i, (k, what))| Row::new(format!("key-{i}"), *what).icon("keyboard").trailing_text(*k).plain())
             .collect();
         page().child(group(Some("Keyboard shortcuts"), rows)).into_any_element()
     }
@@ -1274,7 +1274,7 @@ impl SettingsView {
                     ),
             );
         page()
-            .child(group(None, vec![header]))
+            .child(group(None, vec![Box::new(move |corners| shape(header, corners).into_any_element())]))
             .child(group(
                 Some("Help & data"),
                 vec![
@@ -1499,7 +1499,7 @@ impl SettingsView {
 
     // ---- navigation --------------------------------------------------------------------------
 
-    fn render_nav(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_nav(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let q = self.search.read(cx).value().trim().to_lowercase();
         let matches = |e: &NavEntry| q.is_empty() || [e.2, e.3, e.4].iter().any(|t| t.to_lowercase().contains(&q));
         let mut list = div().id("settings-nav").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col();
@@ -1515,17 +1515,9 @@ impl SettingsView {
                     .child(tr(title)),
             );
             let n = shown.len();
-            let mut col = div().flex().flex_col().gap(px(4.));
+            let mut col = div().flex().flex_col().gap(px(2.));
             for (i, &&(s, ic, name, sub, _)) in shown.iter().enumerate() {
                 let selected = s == self.section;
-                // The selected card rounds all its corners, as the selected room does.
-                let morph = tween(
-                    SharedString::from(format!("nav-morph-{name}")),
-                    if selected { 1. } else { 0. },
-                    MotionToken::FastSpatial,
-                    window,
-                    cx,
-                );
                 col = col.child(nav_item(
                     SharedString::from(format!("nav-{name}")),
                     ic,
@@ -1533,7 +1525,7 @@ impl SettingsView {
                     sub,
                     selected,
                     false,
-                    (i == 0, i + 1 == n, morph),
+                    list_corners(i, n),
                     cx.listener(move |this, _, _, cx| {
                         this.section = s;
                         this.notice = None;
@@ -1561,7 +1553,7 @@ impl SettingsView {
                     },
                     false,
                     true,
-                    (true, true, 0.),
+                    [true; 4],
                     cx.listener(move |this, _, _, cx| {
                         this.confirm = Some((
                             "Sign this account out and remove it from Accord? Its local data is deleted. \
@@ -1686,9 +1678,6 @@ fn section_title(s: Section) -> &'static str {
     NAV.iter().flat_map(|(_, e)| e.iter()).find(|e| e.0 == s).map(|e| e.2).unwrap_or_default()
 }
 
-const OUTER_R: f32 = 20.;
-const INNER_R: f32 = 5.;
-
 type Handler = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
 
 /// A click handler that runs on the settings view.
@@ -1700,10 +1689,14 @@ fn handler(
     Rc::new(move |window, cx| l(&(), window, cx))
 }
 
-/// Connected corners: 20 at the ends of a group, 5 between its cards.
-fn shape<E: Styled>(el: E, first: bool, last: bool) -> E {
-    let r = |o: bool| px(if o { OUTER_R } else { INNER_R });
-    el.rounded_tl(r(first)).rounded_tr(r(first)).rounded_bl(r(last)).rounded_br(r(last))
+/// One piece of a group, built once the group knows its corners (the kit's connected
+/// segments: outer corners round, inner ones tight).
+type Seg = Box<dyn FnOnce(OuterCorners) -> AnyElement>;
+
+/// The same corners as the kit's list segments, for cards of fields and choices.
+fn shape<E: Styled>(el: E, corners: OuterCorners) -> E {
+    let r = |o: bool| px(if o { 16. } else { 4. });
+    el.rounded_tl(r(corners[0])).rounded_tr(r(corners[1])).rounded_br(r(corners[2])).rounded_bl(r(corners[3]))
 }
 
 /// A page: its groups, 16 apart.
@@ -1711,9 +1704,9 @@ fn page() -> gpui::Div {
     div().w_full().py(px(16.)).flex().flex_col().gap(px(16.))
 }
 
-/// A titled group of connected cards.
-fn group(title: Option<&str>, cards: Vec<gpui::Stateful<gpui::Div>>) -> AnyElement {
-    let n = cards.len();
+/// A titled group of connected list items and cards.
+fn group(title: Option<&str>, segs: Vec<Seg>) -> AnyElement {
+    let n = segs.len();
     div()
         .px(px(16.))
         .flex()
@@ -1727,34 +1720,32 @@ fn group(title: Option<&str>, cards: Vec<gpui::Stateful<gpui::Div>>) -> AnyEleme
             div()
                 .flex()
                 .flex_col()
-                .gap(px(4.))
-                .children(cards.into_iter().enumerate().map(|(i, el)| shape(el, i == 0, i + 1 == n))),
+                .gap(px(2.))
+                .children(segs.into_iter().enumerate().map(|(i, f)| f(list_corners(i, n)))),
         )
         .into_any_element()
 }
 
 fn title_text(t: impl Into<SharedString>) -> gpui::Div {
     let t: SharedString = t.into();
-    typo(div().text_color(c(ON)), TypeRole::TitleMedium).font_weight(gpui::FontWeight::MEDIUM).child(tr(&t))
+    typo(div().text_color(c(ON)), TypeRole::TitleMedium).child(tr(&t))
 }
 
 fn desc_text(t: impl Into<SharedString>) -> gpui::Div {
     let t: SharedString = t.into();
-    typo(div().text_color(c(ON_VAR)), TypeRole::BodySmall).child(tr(&t))
+    typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium).child(tr(&t))
 }
 
 /// A card of free content (fields, buttons) in a group.
-fn card(id: impl Into<SharedString>, content: AnyElement) -> gpui::Stateful<gpui::Div> {
-    div().id(id.into()).p(px(16.)).bg(c(ColorRole::SURFACE_CONTAINER)).child(content)
+fn card(id: impl Into<SharedString>, content: AnyElement) -> Seg {
+    let id = id.into();
+    Box::new(move |corners| {
+        shape(div().id(id).p(px(16.)).bg(c(ColorRole::SURFACE_CONTAINER)), corners).child(content).into_any_element()
+    })
 }
 
 /// A card with a title, a description and a control under them (a button group, swatches).
-fn choice_card(
-    id: &'static str,
-    title: &'static str,
-    desc: &'static str,
-    control: AnyElement,
-) -> gpui::Stateful<gpui::Div> {
+fn choice_card(id: &'static str, title: &'static str, desc: &'static str, control: AnyElement) -> Seg {
     card(
         id,
         div()
@@ -1767,43 +1758,40 @@ fn choice_card(
     )
 }
 
-/// A row with a switch; clicking anywhere on it toggles.
-fn switch_row(
-    id: &'static str,
-    title: &'static str,
-    desc: Option<&'static str>,
-    on: bool,
-    f: Handler,
-) -> gpui::Stateful<gpui::Div> {
-    let g = f.clone();
-    let switch = div()
-        .id(SharedString::from(format!("{id}-sw")))
-        // The switch handles its own click; the row mustn't toggle a second time.
-        .on_click(|_, _, cx| cx.stop_propagation())
-        .child(
-            MaterialSwitch::new(SharedString::from(format!("{id}-switch")), title)
-                .show_label(false)
-                .checked(on)
-                .on_change(move |_, window, cx| g(window, cx)),
-        );
-    let mut row = Row::new(id, title).controls(switch.into_any_element());
+/// A list item with a switch; clicking the row toggles it.
+fn switch_row(id: &'static str, title: &'static str, desc: Option<&'static str>, on: bool, f: Handler) -> Seg {
+    let mut row = Row::new(id, title).switch(on);
     if let Some(d) = desc {
         row = row.desc(d);
     }
     row.on_click(f)
 }
 
-/// One settings row: icon, title, description, and something on the right.
+/// The account colour as the kit's nearest category tint.
+fn tint_for(color: u32) -> Tint {
+    match color & 0xFFFFFF {
+        0x5BC0EB => Tint::Blue,
+        0x43A047 => Tint::Green,
+        0xF9A825 | 0x8D6E63 => Tint::Amber,
+        0xF4511E => Tint::Orange,
+        0xE91E63 => Tint::Pink,
+        0x26A69A => Tint::Teal,
+        _ => Tint::Purple,
+    }
+}
+
+/// One settings row, as the kit's list item: icon, title, description, and a chevron, a
+/// switch or a short text on the right.
 struct Row {
     id: SharedString,
     title: SharedString,
     desc: Option<SharedString>,
-    leading: Option<AnyElement>,
     icon: Option<&'static str>,
-    /// Shown on the right; clicks on it don't reach the row.
-    controls: Option<AnyElement>,
+    tint: Option<(&'static str, Tint)>,
+    trailing_text: Option<SharedString>,
+    switch: Option<bool>,
     chevron: bool,
-    danger: bool,
+    more: bool,
     selected: bool,
 }
 
@@ -1813,11 +1801,12 @@ impl Row {
             id: id.into(),
             title: title.into(),
             desc: None,
-            leading: None,
             icon: None,
-            controls: None,
+            tint: None,
+            trailing_text: None,
+            switch: None,
             chevron: false,
-            danger: false,
+            more: false,
             selected: false,
         }
     }
@@ -1827,8 +1816,9 @@ impl Row {
         self
     }
 
-    fn leading(mut self, el: AnyElement) -> Self {
-        self.leading = Some(el);
+    /// An icon in a tinted circle (status, account colour, destructive actions).
+    fn tint(mut self, name: &'static str, tint: Tint) -> Self {
+        self.tint = Some((name, tint));
         self
     }
 
@@ -1837,8 +1827,19 @@ impl Row {
         self
     }
 
-    fn controls(mut self, el: AnyElement) -> Self {
-        self.controls = Some(el);
+    fn trailing_text(mut self, t: impl Into<SharedString>) -> Self {
+        self.trailing_text = Some(t.into());
+        self
+    }
+
+    fn switch(mut self, on: bool) -> Self {
+        self.switch = Some(on);
+        self
+    }
+
+    /// A "more" icon on the right (the row opens a menu).
+    fn icon_trailing_more(mut self) -> Self {
+        self.more = true;
         self
     }
 
@@ -1847,9 +1848,11 @@ impl Row {
         self
     }
 
-    /// Error colour (destructive actions).
+    /// A destructive action: its icon in the error tint.
     fn danger(mut self) -> Self {
-        self.danger = true;
+        if let Some(i) = self.icon.take() {
+            self.tint = Some((i, Tint::Danger));
+        }
         self
     }
 
@@ -1858,68 +1861,44 @@ impl Row {
         self
     }
 
-    fn build(self, clickable: bool) -> gpui::Stateful<gpui::Div> {
-        let (bg, hover) = if self.selected {
-            (ColorRole::SECONDARY_CONTAINER, ColorRole::SECONDARY_CONTAINER)
-        } else {
-            (ColorRole::SURFACE_CONTAINER, ColorRole::SURFACE_CONTAINER_HIGH)
-        };
-        let fg = if self.danger { DANGER } else { ON };
-        let id = self.id.clone();
-        let leading = self.leading.or_else(|| {
-            self.icon.map(|name| icon(name, 24., if self.danger { DANGER } else { ON_VAR }).into_any_element())
-        });
-        div()
-            .id(self.id)
-            .accessible(gpui::Role::Button, self.title.clone())
-            .w_full()
-            .min_h(px(56.))
-            .px(px(16.))
-            .py(px(14.))
-            .bg(c(bg))
-            .when(clickable, |d| d.cursor_pointer().hover(move |s| s.bg(c(hover))))
-            .flex()
-            .items_center()
-            .children(
-                leading.map(|l| {
-                    div().size(px(32.)).mr(px(12.)).flex_none().flex().items_center().justify_center().child(l)
-                }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(title_text(self.title).text_color(c(fg)))
-                    .children(
-                        self.desc.map(|d| desc_text(d).when(self.danger, |t| t.text_color(c(DANGER).opacity(0.8)))),
-                    ),
-            )
-            .children(self.controls.map(|el| {
-                div()
-                    .id(SharedString::from(format!("{id}-controls")))
-                    .ml(px(8.))
-                    .flex_none()
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(el)
-            }))
-            .when(self.chevron, |d| d.child(div().ml(px(8.)).child(icon("chevron_right", 24., ON_VAR))))
+    fn item(self) -> ListItem {
+        let mut item =
+            ListItem::new(self.id, tr(&self.title)).container(ColorRole::SURFACE_CONTAINER).selected(self.selected);
+        if let Some(d) = self.desc {
+            item = item.supporting(tr(&d));
+        }
+        if let Some((name, tint)) = self.tint {
+            item = item.leading(ListLeading::Tinted(sym(name), tint, 40.));
+        } else if let Some(name) = self.icon {
+            item = item.leading(ListLeading::Icon(sym(name)));
+        }
+        if let Some(on) = self.switch {
+            item = item.trailing(ListTrailing::Switch(on));
+        } else if self.chevron {
+            item = item.trailing(ListTrailing::Icon(sym("chevron_right")));
+        } else if self.more {
+            item = item.trailing(ListTrailing::Icon(sym("more_vert")));
+        }
+        if let Some(t) = self.trailing_text {
+            item = item.trailing_text(tr(&t));
+        }
+        item
     }
 
     /// A row you can click.
-    fn on_click(self, f: Handler) -> gpui::Stateful<gpui::Div> {
-        self.build(true).on_click(move |_, window, cx| f(window, cx))
+    fn on_click(self, f: Handler) -> Seg {
+        let item = self.item().on_click(move |_, window, cx| f(window, cx));
+        Box::new(move |corners| item.segment(corners).into_any_element())
     }
 
     /// A row that only shows something.
-    fn plain(self) -> gpui::Stateful<gpui::Div> {
-        self.build(false)
+    fn plain(self) -> Seg {
+        let item = self.item();
+        Box::new(move |corners| item.segment(corners).into_any_element())
     }
 }
 
-/// One entry of the settings navigation.
+/// One entry of the settings navigation: the kit's list item, segmented within its group.
 #[allow(clippy::too_many_arguments)]
 fn nav_item(
     id: SharedString,
@@ -1928,53 +1907,16 @@ fn nav_item(
     sub: &str,
     selected: bool,
     danger: bool,
-    (first, last, morph): (bool, bool, f32),
+    corners: OuterCorners,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
-    let (bg, fg) = if selected {
-        (ColorRole::SECONDARY_CONTAINER, ColorRole::ON_SECONDARY_CONTAINER)
-    } else {
-        (ColorRole::SURFACE_CONTAINER, ON_VAR)
-    };
-    let (title_c, sub_c) = if danger { (DANGER, DANGER) } else { (ON, ON_VAR) };
-    let radius = |outer: bool| px(lerp(if outer { OUTER_R } else { INNER_R }, OUTER_R, morph));
-    div()
-        .id(id)
-        .accessible(gpui::Role::Tab, title.to_owned())
-        .w_full()
-        .min_h(px(64.))
-        .px(px(16.))
-        .py(px(12.))
-        .bg(c(bg))
-        .cursor_pointer()
-        .when(!selected, |d| d.hover(|s| s.bg(c(ColorRole::SURFACE_CONTAINER_HIGH))))
-        .flex()
-        .items_center()
-        .gap(px(16.))
+    ListItem::new(id, tr(title))
+        .supporting(tr(sub))
+        .leading(if danger { ListLeading::Tinted(sym(ic), Tint::Danger, 40.) } else { ListLeading::Icon(sym(ic)) })
+        .container(ColorRole::SURFACE_CONTAINER)
+        .selected(selected)
+        .segment(if selected { [true; 4] } else { corners })
         .on_click(on_click)
-        .child(div().size(px(32.)).flex_none().flex().items_center().justify_center().child(icon(
-            ic,
-            24.,
-            if danger { DANGER } else { fg },
-        )))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    typo(div().truncate().text_color(c(title_c)), TypeRole::BodyLarge)
-                        .when(selected, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-                        .child(tr(title)),
-                )
-                .child(typo(div().truncate().text_color(c(sub_c)), TypeRole::BodyMedium).child(tr(sub))),
-        )
-        .rounded_tl(radius(first))
-        .rounded_tr(radius(first))
-        .rounded_bl(radius(last))
-        .rounded_br(radius(last))
         .into_any_element()
 }
 
