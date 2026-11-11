@@ -291,3 +291,8 @@ pub trait Accessible: gpui::StatefulInteractiveElement + Styled + Sized {
 }
 
 impl<E: gpui::StatefulInteractiveElement + Styled> Accessible for E {}
+
+/// Phone-sized windows show one pane at a time.
+pub fn is_compact(window: &gpui::Window) -> bool {
+    window.viewport_size().width < px(640.)
+}

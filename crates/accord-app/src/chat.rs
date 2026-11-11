@@ -150,9 +150,28 @@ pub enum ChatEvent {
     ToggleInfo(RoomKey),
     /// Open this same room as another of your accounts (it is in it too).
     SwitchAccount(RoomKey),
+    /// Phones: leave the conversation for the list.
+    Back,
 }
 
 impl gpui::EventEmitter<ChatEvent> for ChatView {}
+
+impl ChatView {
+    /// Something open inside the conversation that Escape (or Android's back) should close
+    /// first: a reply or edit, a picker, suggestions, search, a viewer or a dialog.
+    pub fn has_transient(&self) -> bool {
+        self.reply_to.is_some()
+            || self.editing.is_some()
+            || self.emoji_open.is_some()
+            || !self.suggestions.is_empty()
+            || self.search.is_some()
+            || self.lightbox.is_some()
+            || self.video.is_some()
+            || self.poll_draft.is_some()
+            || self.location_draft.is_some()
+            || self.confirm_delete.is_some()
+    }
+}
 
 pub struct ChatView {
     avatars: Entity<AvatarStore>,
@@ -1963,15 +1982,23 @@ impl Render for ChatView {
         if let Some(ms) = s.disappearing_ms {
             subtitle.push(format!("Disappearing after {}", crate::info::fmt_duration(ms)));
         }
+        // Phones show one pane at a time: a back arrow returns to the list.
+        let compact = crate::theme::is_compact(window) && self.thread_root.is_none();
         let header = div()
             .h(px(64.))
             .flex_none()
             .flex()
             .items_center()
             .gap(px(12.))
-            .px(px(24.))
+            .px(px(if compact { 8. } else { 24. }))
             .rounded_t(px(28.))
             .bg(c(ColorRole::SURFACE_CONTAINER_LOW))
+            .when(compact, |d| {
+                d.child(
+                    IconButton::new("chat-back", sym("arrow_back"), "Back")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatEvent::Back))),
+                )
+            })
             .child(if let Some(image) = header_image {
                 avatar_or_image(Some(image), "", "", 36.)
             } else if s.is_dm || s.bridge.is_some() || merged {

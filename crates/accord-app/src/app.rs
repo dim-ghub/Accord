@@ -209,6 +209,26 @@ impl AppView {
         })
         .detach();
 
+        // Phones: Escape (Android's back gesture arrives as Escape) steps back a pane, unless the
+        // conversation has something of its own to close first.
+        let weak = cx.entity().downgrade();
+        cx.intercept_keystrokes(move |ev, window, cx| {
+            if ev.keystroke.key != "escape" || !crate::theme::is_compact(window) {
+                return;
+            }
+            let _ = weak.update(cx, |this, cx| {
+                let busy = this.chat.as_ref().is_some_and(|c| c.read(cx).has_transient())
+                    || this.thread.as_ref().is_some_and(|(t, _)| t.read(cx).has_transient())
+                    || this.quick.is_some()
+                    || this.login.is_some()
+                    || this.create.is_some();
+                if !busy && this.go_back(cx) {
+                    cx.stop_propagation();
+                }
+            });
+        })
+        .detach();
+
         // Hidden online status: tell each server once its account is up.
         if !demo && !crate::prefs::Prefs::get(cx).share_presence {
             for a in mgr.accounts() {
@@ -871,6 +891,9 @@ impl AppView {
                 self.thread = None;
                 cx.notify();
             }
+            ChatEvent::Back => {
+                self.go_back(cx);
+            }
             ChatEvent::ToggleInfo(key) => {
                 if self.info.as_ref().is_some_and(|(v, _)| v.read(cx).room() == key) {
                     self.info = None;
@@ -1067,6 +1090,31 @@ impl AppView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// One step back, as a phone's back gesture does: thread, then room info, then the
+    /// conversation, then settings and dialogs.
+    fn go_back(&mut self, cx: &mut Context<Self>) -> bool {
+        let handled = if self.settings.is_some() {
+            self.settings = None;
+            true
+        } else if self.thread.is_some() {
+            self.thread = None;
+            true
+        } else if self.info.is_some() {
+            self.info = None;
+            true
+        } else if self.room.is_some() {
+            self.room = None;
+            self.chat = None;
+            true
+        } else {
+            false
+        };
+        if handled {
+            self.refresh(cx);
+        }
+        handled
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2247,9 +2295,10 @@ impl AppView {
             ("panel-content", self.nav_gen as usize),
             16.,
         );
+        let compact = crate::theme::is_compact(window);
         div()
-            .w(px(300.))
-            .flex_none()
+            .when(!compact, |d| d.w(px(300.)).flex_none())
+            .when(compact, |d| d.flex_1().min_w(px(0.)))
             .flex()
             .flex_col()
             .bg(c(SURFACE))
@@ -2762,8 +2811,10 @@ impl Render for AppView {
         }
         self.sync_panel_list();
         // A newly opened conversation (or the empty state) fades and rises into the card.
+        let phone = crate::theme::is_compact(window);
         let main = match (&self.chat, &self.room) {
             (Some(chat), Some(key)) => card()
+                .when(phone, |d| d.ml(px(8.)))
                 .child(enter(div().size_full().child(chat.clone()), SharedString::from(format!("chat-{key}")), 12.))
                 .into_any_element(),
             _ => card()
@@ -2771,6 +2822,31 @@ impl Render for AppView {
                 .into_any_element(),
         };
 
+        // Phones: one pane at a time (list, conversation, info or thread).
+        let compact = crate::theme::is_compact(window);
+        let info = self.info.as_ref().map(|(v, _)| v.clone());
+        let thread = self.thread.as_ref().map(|(v, _)| v.clone());
+        let side = |v: AnyElement, w: f32, id: &'static str| {
+            div()
+                .when(!compact, |d| d.w(px(w)).flex_none().mr(px(8.)))
+                .when(compact, |d| d.flex_1().min_w(px(0.)).mx(px(8.)))
+                .my(px(8.))
+                .rounded(px(28.))
+                .bg(c(BG))
+                .overflow_hidden()
+                .child(enter(div().size_full().child(v), id, 12.))
+        };
+        let (show_list, show_main, show_info, show_thread) = if !compact {
+            (true, true, info.is_some(), thread.is_some())
+        } else if thread.is_some() {
+            (false, false, false, true)
+        } else if info.is_some() {
+            (false, false, true, false)
+        } else if self.room.is_some() {
+            (false, true, false, false)
+        } else {
+            (true, false, false, false)
+        };
         div()
             .size_full()
             .relative()
@@ -2790,35 +2866,10 @@ impl Render for AppView {
             }))
             .bg(c(RAIL))
             .text_color(c(ON))
-            .child(self.render_rail(window, cx))
-            .child(self.render_panel(window, cx))
-            .child(main)
-            .when_some(self.info.as_ref().map(|(v, _)| v.clone()), |d, v| {
-                d.child(
-                    div()
-                        .w(px(380.))
-                        .flex_none()
-                        .my(px(8.))
-                        .mr(px(8.))
-                        .rounded(px(28.))
-                        .bg(c(BG))
-                        .overflow_hidden()
-                        .child(enter(div().size_full().child(v), "info-panel", 12.)),
-                )
-            })
-            .when_some(self.thread.as_ref().map(|(v, _)| v.clone()), |d, v| {
-                d.child(
-                    div()
-                        .w(px(420.))
-                        .flex_none()
-                        .my(px(8.))
-                        .mr(px(8.))
-                        .rounded(px(28.))
-                        .bg(c(BG))
-                        .overflow_hidden()
-                        .child(enter(div().size_full().child(v), "thread-panel", 12.)),
-                )
-            })
+            .when(show_list, |d| d.child(self.render_rail(window, cx)).child(self.render_panel(window, cx)))
+            .when(show_main, |d| d.child(main))
+            .when_some(info.filter(|_| show_info), |d, v| d.child(side(v.into_any_element(), 380., "info-panel")))
+            .when_some(thread.filter(|_| show_thread), |d, v| d.child(side(v.into_any_element(), 420., "thread-panel")))
             .when_some(self.login.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(v))
             .when_some(self.create.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(v))
             .when_some(self.verify.as_ref(), |d, v| d.child(self.render_verify(v, cx)))
@@ -2840,11 +2891,14 @@ impl Render for AppView {
                         .child(enter_overlay(
                             div()
                                 .id("settings-dialog")
-                                .w(px(1180.))
-                                .h(px(800.))
-                                .max_w(gpui::relative(0.96))
-                                .max_h(gpui::relative(0.94))
-                                .rounded(px(32.))
+                                .when(!compact, |d| {
+                                    d.w(px(1180.))
+                                        .h(px(800.))
+                                        .max_w(gpui::relative(0.96))
+                                        .max_h(gpui::relative(0.94))
+                                        .rounded(px(32.))
+                                })
+                                .when(compact, |d| d.size_full())
                                 .overflow_hidden()
                                 .shadow(gpui_kit_material::tokens::elevation::level3())
                                 // Clicks inside the dialog stay inside it.
