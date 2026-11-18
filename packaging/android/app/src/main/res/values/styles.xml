@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The app draws everything itself; the window only needs a background that matches it. -->
+    <style name="AccordTheme" parent="@android:style/Theme.NoTitleBar">
+        <item name="android:windowBackground">@color/accord_surface</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:windowContentTransitions">false</item>
+        <item name="android:statusBarColor">@color/accord_surface</item>
+        <item name="android:navigationBarColor">@color/accord_surface</item>
+    </style>
+
+    <!-- Shown until the native side has started (GpuiActivity holds it). -->
+    <style name="AccordSplash" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/accord_surface</item>
+        <item name="windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+        <item name="postSplashScreenTheme">@style/AccordTheme</item>
+    </style>
+</resources>

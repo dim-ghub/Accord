@@ -2847,10 +2847,16 @@ impl Render for AppView {
         } else {
             (true, false, false, false)
         };
+        // Clear of the phone's status and navigation bars.
+        let inset = crate::os::safe_area();
         div()
             .size_full()
             .relative()
             .flex()
+            .pt(px(inset.top))
+            .pb(px(inset.bottom))
+            .pl(px(inset.left))
+            .pr(px(inset.right))
             .track_focus(&self.focus)
             // App-wide shortcuts, from wherever focus is.
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {

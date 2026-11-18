@@ -1289,14 +1289,14 @@ impl SettingsView {
                         .chevron()
                         .on_click(Rc::new(move |_, _| {
                             let _ = std::fs::create_dir_all(&logs);
-                            let _ = open::that_detached(&logs);
+                            crate::os::open_path(&logs);
                         })),
                     Row::new("about-data", "Open data folder")
                         .icon("folder_open")
                         .desc("Accounts, preferences and the message cache")
                         .chevron()
                         .on_click(Rc::new(move |_, _| {
-                            let _ = open::that_detached(&data);
+                            crate::os::open_path(&data);
                         })),
                     Row::new("about-cache", "Clear image cache")
                         .icon("cleaning_services")

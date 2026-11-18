@@ -95,6 +95,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "accord-android"
+version = "0.1.0"
+dependencies = [
+ "accord-app",
+ "accord-core",
+ "accord-store",
+ "android-activity",
+ "android_logger",
+ "anyhow",
+ "gpui-kit",
+ "gpui-pre-mobile",
+ "log",
+ "paranoid-android",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "accord-app"
 version = "0.1.0"
 dependencies = [
@@ -111,6 +129,7 @@ dependencies = [
  "gpui-base",
  "gpui-kit",
  "gpui-kit-material",
+ "gpui-pre-mobile",
  "gpui-pre-platform",
  "gstreamer",
  "gstreamer-app",
@@ -336,7 +355,7 @@ dependencies = [
  "log",
  "ndk",
  "ndk-context",
- "ndk-sys",
+ "ndk-sys 0.6.0+11769913",
  "num_enum",
  "thiserror 2.0.21",
 ]
@@ -4001,7 +4020,7 @@ dependencies = [
  "log",
  "ndk",
  "ndk-context",
- "ndk-sys",
+ "ndk-sys 0.6.0+11769913",
  "objc2 0.6.5",
  "parking_lot",
  "pathfinder_geometry",
@@ -6431,7 +6450,7 @@ dependencies = [
  "bitflags 2.13.2",
  "jni-sys 0.3.1",
  "log",
- "ndk-sys",
+ "ndk-sys 0.6.0+11769913",
  "num_enum",
  "raw-window-handle",
  "thiserror 1.0.69",
@@ -6442,6 +6461,15 @@ name = "ndk-context"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
+
+[[package]]
+name = "ndk-sys"
+version = "0.5.0+25.2.9519653"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c196769dd60fd4f363e11d948139556a344e79d451aeb2fa2fd040738ef7691"
+dependencies = [
+ "jni-sys 0.3.1",
+]
 
 [[package]]
 name = "ndk-sys"
@@ -7270,6 +7298,20 @@ checksum = "9aa2b01e1d916879f73a53d01d1d6cee68adbb31d6d9177a8cfce093cced1d50"
 dependencies = [
  "futures-core",
  "pin-project-lite",
+]
+
+[[package]]
+name = "paranoid-android"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "101795d63d371b43e38d6e7254677657be82f17022f7f7893c268f33ac0caadc"
+dependencies = [
+ "lazy_static",
+ "ndk-sys 0.5.0+25.2.9519653",
+ "sharded-slab",
+ "smallvec",
+ "tracing-core",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -11294,7 +11336,7 @@ dependencies = [
  "libloading",
  "log",
  "naga 29.0.4",
- "ndk-sys",
+ "ndk-sys 0.6.0+11769913",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
@@ -11348,7 +11390,7 @@ dependencies = [
  "log",
  "naga 30.0.2",
  "naga-types",
- "ndk-sys",
+ "ndk-sys 0.6.0+11769913",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-core-graphics",

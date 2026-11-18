@@ -1,0 +1,27 @@
+[package]
+name = "accord-android"
+description = "Accord for Android: the native library the Android app loads"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "accord_android"
+crate-type = ["cdylib", "rlib"]
+
+# Everything is Android-only, so building the workspace elsewhere compiles an empty crate.
+[target.'cfg(target_os = "android")'.dependencies]
+accord-app = { path = "../accord-app" }
+accord-core = { path = "../accord-core" }
+accord-store = { path = "../accord-store" }
+gpui-kit = "0.11"
+gpui_mobile = { package = "gpui-pre-mobile", path = "../gpui-mobile", default-features = false, features = ["url_launcher"] }
+android-activity = { version = "0.6", features = ["native-activity"] }
+android_logger = "0.15"
+log = "0.4"
+paranoid-android = "0.2"
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"

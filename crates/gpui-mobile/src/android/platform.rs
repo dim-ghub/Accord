@@ -993,9 +993,15 @@ impl Platform for AndroidPlatform {
     }
 
     fn open_url(&self, url: &str) {
-        // A full implementation would call startActivity with an ACTION_VIEW
-        // Intent via JNI.  For now, log the request.
-        log::info!("AndroidPlatform::open_url({url}) — Intent launch not yet implemented");
+        // An ACTION_VIEW Intent, through the url_launcher package.
+        #[cfg(feature = "url_launcher")]
+        match crate::packages::url_launcher::launch_url(url) {
+            Ok(true) => {}
+            Ok(false) => log::warn!("AndroidPlatform::open_url({url}): no app handles it"),
+            Err(e) => log::warn!("AndroidPlatform::open_url({url}): {e}"),
+        }
+        #[cfg(not(feature = "url_launcher"))]
+        log::info!("AndroidPlatform::open_url({url}): url_launcher feature is off");
     }
 
     fn platform_info(&self) -> gpui::PlatformInfo {

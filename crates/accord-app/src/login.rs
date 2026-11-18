@@ -192,7 +192,7 @@ impl LoginView {
                 let p = guard.as_ref().ok_or_else(|| accord_core::Error::Other("login expired".into()))?;
                 p.oauth_start_with(redirect, register).await?
             };
-            let _ = open::that_detached(url.as_str());
+            crate::os::open_url(url.as_str());
             let _ = tx.unbounded_send(Msg::Step(Step::Browser(url.to_string())));
             let query = waiter
                 .await
@@ -269,7 +269,7 @@ impl LoginView {
                 let p = guard.as_ref().ok_or_else(|| accord_core::Error::Other("login expired".into()))?;
                 p.sso_start(&redirect, None).await?
             };
-            let _ = open::that_detached(&url);
+            crate::os::open_url(&url);
             let _ = tx.unbounded_send(Msg::Step(Step::Browser(url.clone())));
             let query = waiter
                 .await

@@ -921,7 +921,7 @@ impl ChatView {
                     let safe: String = name.chars().map(|c| if c == '/' || c == '\\' { '_' } else { c }).collect();
                     let path = dir.join(if safe.is_empty() { "attachment".into() } else { safe });
                     if std::fs::write(&path, bytes).is_ok() {
-                        let _ = open::that_detached(&path);
+                        crate::os::open_path(&path);
                     }
                 }
                 Err(e) => tracing::warn!("download failed: {e}"),

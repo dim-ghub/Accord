@@ -1,10 +1,13 @@
 [package]
 name = "accord-app"
-description = "Accord desktop app (GPUI)"
+description = "Accord app (GPUI): desktop binary and the library the Android app builds on"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
 
 [[bin]]
 name = "accord"
@@ -14,9 +17,6 @@ path = "src/main.rs"
 rodio = { version = "0.23", default-features = false, features = ["playback", "recording", "flac", "mp3", "mp4", "vorbis", "wav"] }
 opus = "0.4"
 ogg = "0.9"
-gstreamer = "0.25"
-gstreamer-app = "0.25"
-gstreamer-video = "0.25"
 image = { version = "0.25", default-features = false }
 smallvec = "1"
 accord-core = { path = "../accord-core" }
@@ -31,17 +31,26 @@ serde = { version = "1", features = ["derive"] }
 # Material 3 Expressive components over GPUI Kit (https://material.mizore.blog).
 # Default features would switch Kit to the gpui-fast backend; stay on upstream GPUI.
 gpui-kit-material = { version = "0.3", default-features = false, features = ["full", "serde", "embedded-symbols"] }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["wayland", "x11", "font-kit"] }
 tokio.workspace = true
 tracing.workspace = true
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 eyeball = "0.8"
 eyeball-im = "0.9"
 futures = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-open = "5"
 directories = "6"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["wayland", "x11", "font-kit"] }
+# Video playback.
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
+open = "5"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+gpui_mobile = { package = "gpui-pre-mobile", path = "../gpui-mobile", default-features = false, features = ["url_launcher"] }
 
 [target.'cfg(all(target_os = "linux", not(target_os = "android")))'.dependencies]
 # Tray icon (StatusNotifierItem over D-Bus), pure Rust.
