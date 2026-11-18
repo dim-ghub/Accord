@@ -17,9 +17,9 @@ cd "$root"
 cargo ndk -t arm64-v8a -P 31 -o "$jni" build -p accord-android $([[ $profile == release ]] && echo --release)
 # Only Accord's own library: the others cargo-ndk copies are already linked into it.
 find "$jni" -name '*.so' ! -name 'libaccord_android.so' -delete
-# Drop debug info: it is most of the library's size.
+# Drop symbols and debug info (the exported JNI entry points stay).
 strip=$(ls "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-strip | head -1)
-"$strip" --strip-debug "$jni"/*/libaccord_android.so
+"$strip" --strip-all "$jni"/*/libaccord_android.so
 
 cd "$here"
 [[ -f local.properties || -z "${ANDROID_HOME:-}" ]] || echo "sdk.dir=$ANDROID_HOME" > local.properties
