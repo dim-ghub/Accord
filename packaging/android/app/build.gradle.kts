@@ -14,7 +14,8 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         ndk {
-            abiFilters += listOf("arm64-v8a")
+            // `-Pabis=x86_64` (comma-separated) for an emulator build.
+            abiFilters += (project.findProperty("abis") as String? ?: "arm64-v8a").split(",")
         }
     }
 

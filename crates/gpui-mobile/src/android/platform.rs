@@ -989,7 +989,10 @@ impl Platform for AndroidPlatform {
     }
 
     fn window_appearance(&self) -> WindowAppearance {
-        WindowAppearance::Dark
+        match super::jni::system_dark() {
+            Ok(false) => WindowAppearance::Light,
+            _ => WindowAppearance::Dark,
+        }
     }
 
     fn open_url(&self, url: &str) {

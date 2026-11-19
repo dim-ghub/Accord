@@ -1368,3 +1368,110 @@ mod tests {
         assert!(platform().is_none());
     }
 }
+
+/// Space taken at each edge of the activity's window, in physical pixels (left, top, right,
+/// bottom): the status and navigation bars, display cutouts and, at the bottom, the on-screen
+/// keyboard when it is up. From `View.getRootWindowInsets()` (API 30+), which stays right
+/// under the edge-to-edge layout Android 15 enforces (the content rect does not).
+pub fn window_insets() -> Result<(i32, i32, i32, i32), String> {
+    with_env(|env| {
+        let activity = activity(env)?;
+        let window = env
+            .call_method(&activity, jni::jni_str!("getWindow"), jni::jni_sig!("()Landroid/view/Window;"), &[])
+            .and_then(|v| v.l())
+            .e()?;
+        let decor = env
+            .call_method(&window, jni::jni_str!("getDecorView"), jni::jni_sig!("()Landroid/view/View;"), &[])
+            .and_then(|v| v.l())
+            .e()?;
+        let insets = env
+            .call_method(
+                &decor,
+                jni::jni_str!("getRootWindowInsets"),
+                jni::jni_sig!("()Landroid/view/WindowInsets;"),
+                &[],
+            )
+            .and_then(|v| v.l())
+            .e()?;
+        if insets.is_null() {
+            // Not attached yet.
+            return Ok((0, 0, 0, 0));
+        }
+        let types = env.find_class(jni::jni_str!("android/view/WindowInsets$Type")).e()?;
+        let mut mask = |name: &'static jni::strings::JNIStr| -> Result<i32, String> {
+            env.call_static_method(&types, name, jni::jni_sig!("()I"), &[]).and_then(|v| v.i()).e()
+        };
+        let bars = mask(jni::jni_str!("systemBars"))? | mask(jni::jni_str!("displayCutout"))?;
+        let ime = mask(jni::jni_str!("ime"))?;
+        let mut edges = |kind: i32| -> Result<[i32; 4], String> {
+            let i = env
+                .call_method(
+                    &insets,
+                    jni::jni_str!("getInsets"),
+                    jni::jni_sig!("(I)Landroid/graphics/Insets;"),
+                    &[JValue::Int(kind)],
+                )
+                .and_then(|v| v.l())
+                .e()?;
+            let mut out = [0; 4];
+            for (slot, field) in out.iter_mut().zip([
+                jni::jni_str!("left"),
+                jni::jni_str!("top"),
+                jni::jni_str!("right"),
+                jni::jni_str!("bottom"),
+            ]) {
+                *slot = env.get_field(&i, field, jni::jni_sig!("I")).and_then(|v| v.i()).e()?;
+            }
+            Ok(out)
+        };
+        let b = edges(bars)?;
+        let k = edges(ime)?;
+        Ok((b[0], b[1], b[2], b[3].max(k[3])))
+    })
+}
+
+/// Whether the system is in dark mode (`Configuration.uiMode` has `UI_MODE_NIGHT_YES`).
+pub fn system_dark() -> Result<bool, String> {
+    with_env(|env| {
+        let activity = activity(env)?;
+        let res = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getResources"),
+                jni::jni_sig!("()Landroid/content/res/Resources;"),
+                &[],
+            )
+            .and_then(|v| v.l())
+            .e()?;
+        let config = env
+            .call_method(
+                &res,
+                jni::jni_str!("getConfiguration"),
+                jni::jni_sig!("()Landroid/content/res/Configuration;"),
+                &[],
+            )
+            .and_then(|v| v.l())
+            .e()?;
+        let mode = env.get_field(&config, jni::jni_str!("uiMode"), jni::jni_sig!("I")).and_then(|v| v.i()).e()?;
+        // UI_MODE_NIGHT_MASK = 0x30, UI_MODE_NIGHT_YES = 0x20.
+        Ok(mode & 0x30 == 0x20)
+    })
+}
+
+/// The Material You (dynamic colour) accent the system generated from the wallpaper, as
+/// `0xRRGGBB`: `android.R.color.system_accent1_500` (API 31+).
+pub fn system_accent() -> Result<u32, String> {
+    with_env(|env| {
+        let activity = activity(env)?;
+        let colors = env.find_class(jni::jni_str!("android/R$color")).e()?;
+        let id = env
+            .get_static_field(&colors, jni::jni_str!("system_accent1_500"), jni::jni_sig!("I"))
+            .and_then(|v| v.i())
+            .e()?;
+        let argb = env
+            .call_method(&activity, jni::jni_str!("getColor"), jni::jni_sig!("(I)I"), &[JValue::Int(id)])
+            .and_then(|v| v.i())
+            .e()?;
+        Ok(argb as u32 & 0xFF_FFFF)
+    })
+}

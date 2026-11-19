@@ -34,12 +34,30 @@ pub struct Insets {
     pub right: f32,
 }
 
-/// The status and navigation bars on Android; nothing on desktops.
+/// The status and navigation bars (and the keyboard, when it is up) on Android; nothing on
+/// desktops.
 pub fn safe_area() -> Insets {
     #[cfg(target_os = "android")]
-    if let Some(win) = gpui_mobile::android::jni::platform().and_then(|p| p.primary_window()) {
-        let i = win.safe_area_insets_logical();
-        return Insets { top: i.top, bottom: i.bottom, left: i.left, right: i.right };
+    {
+        use gpui_mobile::android::jni;
+        let scale = jni::platform().and_then(|p| p.primary_window()).map(|w| w.scale_factor()).unwrap_or(1.0);
+        match jni::window_insets() {
+            Ok((l, t, r, b)) => {
+                let lg = |v: i32| v as f32 / scale.max(0.5);
+                return Insets { top: lg(t), bottom: lg(b), left: lg(l), right: lg(r) };
+            }
+            Err(e) => tracing::warn!("window insets: {e}"),
+        }
     }
     Insets::default()
+}
+
+/// The system's Material You accent (Android 12+), as `0xRRGGBB`. `None` on desktops.
+pub fn system_accent() -> Option<u32> {
+    #[cfg(target_os = "android")]
+    match gpui_mobile::android::jni::system_accent() {
+        Ok(seed) => return Some(seed),
+        Err(e) => tracing::warn!("system accent: {e}"),
+    }
+    None
 }

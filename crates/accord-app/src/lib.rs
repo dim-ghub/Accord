@@ -88,7 +88,7 @@ impl Boot {
         let mode = if dark { gpui_kit::component::ThemeMode::Dark } else { gpui_kit::component::ThemeMode::Light };
         gpui_kit::component::Theme::change(mode, None, cx);
         gpui_kit_material::theme::init_component_theme(
-            theme::scheme_for(self.prefs.accent, dark),
+            theme::scheme_for(self.prefs.seed(), dark),
             self.prefs.text_scale,
             cx,
         );

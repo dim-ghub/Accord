@@ -1081,15 +1081,26 @@ impl SettingsView {
             ))
             .child(group(
                 Some("Theme"),
-                vec![
-                    choice_card("a-theme-card", "Theme", "Dark, light, or follow the system", theme.into_any_element()),
-                    choice_card(
-                        "a-accent-card",
-                        "Accent colour",
-                        "The colour every other colour is made from",
-                        accents.into_any_element(),
-                    ),
-                ],
+                [choice_card("a-theme-card", "Theme", "Dark, light, or follow the system", theme.into_any_element())]
+                    .into_iter()
+                    .chain(crate::os::system_accent().is_some().then(|| {
+                        switch_row(
+                            "a-system-colors",
+                            "Use system colours",
+                            Some("Material You: colours from your wallpaper"),
+                            p.system_colors,
+                            Rc::new(|window, cx| Prefs::update(window, cx, |p| p.system_colors = !p.system_colors)),
+                        )
+                    }))
+                    .chain((!(p.system_colors && crate::os::system_accent().is_some())).then(|| {
+                        choice_card(
+                            "a-accent-card",
+                            "Accent colour",
+                            "The colour every other colour is made from",
+                            accents.into_any_element(),
+                        )
+                    }))
+                    .collect(),
             ))
             .child(group(
                 Some("Display"),

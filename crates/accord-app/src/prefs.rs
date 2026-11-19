@@ -27,6 +27,8 @@ pub struct Prefs {
     pub theme: ThemeChoice,
     /// Seed colour the Material scheme is generated from.
     pub accent: u32,
+    /// Android: take the accent from the system's Material You colours instead.
+    pub system_colors: bool,
     /// Text size multiplier.
     pub text_scale: f32,
     pub layout: Layout,
@@ -48,8 +50,10 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
-            theme: ThemeChoice::Dark,
+            // Phones follow the system; desktops start dark.
+            theme: if cfg!(target_os = "android") { ThemeChoice::System } else { ThemeChoice::Dark },
             accent: crate::theme::SEED,
+            system_colors: true,
             text_scale: 1.0,
             layout: Layout::Bubbles,
             url_previews: true,
@@ -106,6 +110,17 @@ impl Prefs {
         }
     }
 
+    /// The seed the scheme is made from: the system's Material You accent on Android (unless
+    /// turned off), otherwise the chosen accent.
+    pub fn seed(&self) -> u32 {
+        if self.system_colors {
+            if let Some(seed) = crate::os::system_accent() {
+                return seed;
+            }
+        }
+        self.accent
+    }
+
     pub fn get(cx: &App) -> &Prefs {
         cx.global::<Prefs>()
     }
@@ -119,7 +134,7 @@ impl Prefs {
         let dark = p.dark(cx);
         let mode = if dark { gpui_kit::component::ThemeMode::Dark } else { gpui_kit::component::ThemeMode::Light };
         gpui_kit::component::Theme::change(mode, Some(window), cx);
-        let (target, scale) = (crate::theme::scheme_for(p.accent, dark), p.text_scale);
+        let (target, scale) = (crate::theme::scheme_for(p.seed(), dark), p.text_scale);
         accord_notify::set_sounds(p.notification_sounds);
         cx.set_global(p);
         // The theme change animates (Material's slow effects); step it every frame until done.
