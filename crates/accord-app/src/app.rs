@@ -16,10 +16,10 @@ use tokio::runtime::Handle;
 
 use gpui_kit_material::{
     prelude::{
-        Avatar, ButtonVariant, ConnectedButtonGroup, ExposedDropdown, ExtendedFab, GroupSelection, IconButton,
-        ListDensity, ListItem, ListLeading, LoadingIndicator, MaterialButton, MaterialContextMenu, MaterialDialog,
-        MaterialMenu, MaterialMenuItem, MaterialTooltip, MenuGroup, Snackbar, SnackbarDuration, TextField,
-        TextFieldDensity, TextFieldShape,
+        Avatar, ButtonVariant, ConnectedButtonGroup, ExtendedFab, FabMenu, FabMenuItem, FabSize, GroupSelection,
+        IconButton, ListDensity, ListItem, ListLeading, LoadingIndicator, MaterialButton, MaterialContextMenu,
+        MaterialDialog, MaterialMenu, MaterialMenuItem, MaterialTooltip, MenuGroup, Snackbar, SnackbarDuration,
+        TextField,
     },
     shapes::{MaterialShape, ShapeKind},
     tokens::shape::{list_corners, OuterCorners},
@@ -115,10 +115,8 @@ pub struct AppView {
     /// Room waiting for the leave confirmation.
     confirm_leave: Option<RoomSummary>,
     filter: RoomFilter,
-    /// People or rooms only (combines with `filter`).
-    kind: KindFilter,
-    /// Which filter dropdown is open: 0 = Show, 1 = Filter.
-    filter_open: Option<u8>,
+    /// The room list's filter menu is open.
+    filter_open: bool,
     /// The window's root focus, so app-wide shortcuts (Ctrl+K) reach this view.
     focus: gpui::FocusHandle,
     /// Ctrl+K quick switcher: its search field and highlighted result.
@@ -421,8 +419,7 @@ impl AppView {
             panel_hover: false,
             confirm_leave: None,
             filter: RoomFilter::All,
-            kind: KindFilter::All,
-            filter_open: None,
+            filter_open: false,
             focus,
             quick: None,
             quick_sel: 0,
@@ -2040,7 +2037,7 @@ impl AppView {
     /// A titled M3 Expressive segmented group: rows 2 px apart, outer corners rounded.
     /// The room list's entries for the current view and filter.
     fn build_panel_items(&self) -> Vec<PanelItem> {
-        let (filter, kind) = (self.filter, self.kind);
+        let filter = self.filter;
         let shown: Vec<(usize, &RoomSummary)> = self
             .rooms
             .iter()
@@ -2048,12 +2045,9 @@ impl AppView {
             .filter(|(_, r)| match filter {
                 RoomFilter::All | RoomFilter::Archived => true,
                 RoomFilter::Unread => r.has_unread() || r.membership == accord_core::Membership::Invited,
+                RoomFilter::People => r.is_dm,
+                RoomFilter::Rooms => !r.is_dm,
                 RoomFilter::Favourites => r.is_favourite,
-            })
-            .filter(|(_, r)| match kind {
-                KindFilter::All => true,
-                KindFilter::People => r.is_dm,
-                KindFilter::Rooms => !r.is_dm,
             })
             .collect();
         let mut out = Vec::new();
@@ -2205,61 +2199,39 @@ impl AppView {
             )
             .size_full(),
         );
-        // Two kit dropdowns: what kind of chat, and which of them.
-        let beeper = self.accounts.iter().any(|a| a.meta.kind == AccountKind::Beeper);
-        let kinds = [KindFilter::All, KindFilter::People, KindFilter::Rooms];
-        let mut filters = vec![RoomFilter::All, RoomFilter::Unread, RoomFilter::Favourites];
-        if beeper {
-            filters.push(RoomFilter::Archived);
+        // The filter: a kit FAB menu at the bottom of the list. Its icon is the current
+        // filter's; the current choice wears a check.
+        let mut choices =
+            vec![RoomFilter::All, RoomFilter::Unread, RoomFilter::People, RoomFilter::Rooms, RoomFilter::Favourites];
+        if self.accounts.iter().any(|a| a.meta.kind == AccountKind::Beeper) {
+            choices.push(RoomFilter::Archived);
         }
-        let open = self.filter_open;
-        let show = ExposedDropdown::new("f-kind", tr("Show"))
-            .options([tr("All chats"), tr("People"), tr("Rooms")])
-            .selected(kinds.iter().position(|k| *k == self.kind))
-            .density(TextFieldDensity::Compact)
-            .shape(TextFieldShape::Rounded)
-            .full_width()
-            .open(open == Some(0))
-            .on_open_change(cx.listener(|this, on: &bool, _, cx| {
-                this.filter_open = on.then_some(0);
-                cx.notify();
-            }))
-            .on_select(cx.listener(move |this, ix: &usize, _, cx| {
-                this.kind = kinds[*ix];
-                this.filter_open = None;
-                this.refresh(cx);
-            }));
-        let fs = filters.clone();
-        let which = ExposedDropdown::new("f-filter", tr("Filter"))
-            .options(filters.iter().map(|f| match f {
-                RoomFilter::All => tr("All"),
-                RoomFilter::Unread => tr("Unread"),
-                RoomFilter::Favourites => tr("Favourites"),
-                RoomFilter::Archived => tr("Archived"),
-            }))
-            .selected(filters.iter().position(|f| *f == self.filter))
-            .density(TextFieldDensity::Compact)
-            .shape(TextFieldShape::Rounded)
-            .full_width()
-            .open(open == Some(1))
-            .on_open_change(cx.listener(|this, on: &bool, _, cx| {
-                this.filter_open = on.then_some(1);
-                cx.notify();
-            }))
-            .on_select(cx.listener(move |this, ix: &usize, _, cx| {
-                this.filter = fs[*ix];
-                this.filter_open = None;
-                this.refresh(cx);
-            }));
-        let chips = div()
-            .id("room-filters")
-            .flex_none()
-            .flex()
-            .gap(px(8.))
-            .px(px(12.))
-            .pb(px(8.))
-            .child(div().flex_1().min_w(px(0.)).child(show))
-            .child(div().flex_1().min_w(px(0.)).child(which));
+        let weak = cx.entity().downgrade();
+        let filter_fab = FabMenu::new(
+            "room-filter",
+            sym(if self.filter == RoomFilter::All { "filter_list" } else { self.filter.icon() }),
+            tr("Filter chats"),
+        )
+        .size(FabSize::Small)
+        .open(self.filter_open)
+        .on_toggle(cx.listener(|this, open: &bool, _, cx| {
+            this.filter_open = *open;
+            cx.notify();
+        }))
+        .items(choices.into_iter().map(|f| {
+            let weak = weak.clone();
+            let ic = if self.filter == f { "check" } else { f.icon() };
+            FabMenuItem::new(SharedString::from(format!("room-filter-{}", f.label())), sym(ic), tr(f.label())).on_click(
+                move |_, _, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.filter = f;
+                        this.filter_open = false;
+                        this.refresh(cx);
+                    });
+                },
+            )
+        }));
+        let list = list.relative().child(div().absolute().bottom(px(12.)).right(px(12.)).child(filter_fab));
 
         let reconnect = match &self.server {
             Server::Bridge(p) if self.bridge_states.get(p).is_some_and(|s| !s.ok()) => Some(p.clone()),
@@ -2342,7 +2314,7 @@ impl AppView {
 
         // The content of the selected rail item fades and rises in whenever the selection changes.
         let content = enter(
-            div().flex_1().min_h(px(0.)).flex().flex_col().child(header).child(chips).child(list),
+            div().flex_1().min_h(px(0.)).flex().flex_col().child(header).child(list),
             ("panel-content", self.nav_gen as usize),
             16.,
         );
@@ -2773,15 +2745,34 @@ impl AppView {
 enum RoomFilter {
     All,
     Unread,
+    People,
+    Rooms,
     Favourites,
     Archived,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum KindFilter {
-    All,
-    People,
-    Rooms,
+impl RoomFilter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All chats",
+            Self::Unread => "Unread",
+            Self::People => "People",
+            Self::Rooms => "Rooms",
+            Self::Favourites => "Favourites",
+            Self::Archived => "Archived",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::All => "forum",
+            Self::Unread => "mark_chat_unread",
+            Self::People => "person",
+            Self::Rooms => "tag",
+            Self::Favourites => "star",
+            Self::Archived => "archive",
+        }
+    }
 }
 
 /// A one-shot room action, run on the account that owns the room.
