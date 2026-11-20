@@ -1505,7 +1505,7 @@ impl ChatView {
             })
             .child(bar);
 
-        // Reaction picker: a pill of quick reactions over the top of the bubble.
+        // Reaction picker: a pill of quick reactions above the bubble.
         let picker = picker_open.then(|| {
             let mut pill = div()
                 .flex()
@@ -1545,9 +1545,11 @@ impl ChatView {
                         this.open_emoji(EmojiTarget::Reaction(src, Box::new(evc.clone())), window, cx);
                     })),
             );
+            // Just above the bubble, so it covers neither the message nor its action bar.
             let pill = div()
                 .absolute()
-                .top(px(-28.))
+                .bottom(gpui::relative(1.))
+                .mb(px(6.))
                 .map(|d| if own { d.right(px(0.)) } else { d.left(px(0.)) })
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     this.react_open = None;

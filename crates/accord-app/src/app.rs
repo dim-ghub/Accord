@@ -16,9 +16,10 @@ use tokio::runtime::Handle;
 
 use gpui_kit_material::{
     prelude::{
-        Avatar, ButtonVariant, ConnectedButtonGroup, ExtendedFab, FilterChip, GroupSelection, IconButton, ListDensity,
-        ListItem, ListLeading, LoadingIndicator, MaterialButton, MaterialContextMenu, MaterialDialog, MaterialMenu,
-        MaterialMenuItem, MaterialTooltip, MenuGroup, Snackbar, SnackbarDuration, TextField,
+        Avatar, ButtonVariant, ConnectedButtonGroup, ExposedDropdown, ExtendedFab, GroupSelection, IconButton,
+        ListDensity, ListItem, ListLeading, LoadingIndicator, MaterialButton, MaterialContextMenu, MaterialDialog,
+        MaterialMenu, MaterialMenuItem, MaterialTooltip, MenuGroup, Snackbar, SnackbarDuration, TextField,
+        TextFieldDensity, TextFieldShape,
     },
     shapes::{MaterialShape, ShapeKind},
     tokens::shape::{list_corners, OuterCorners},
@@ -114,6 +115,10 @@ pub struct AppView {
     /// Room waiting for the leave confirmation.
     confirm_leave: Option<RoomSummary>,
     filter: RoomFilter,
+    /// People or rooms only (combines with `filter`).
+    kind: KindFilter,
+    /// Which filter dropdown is open: 0 = Show, 1 = Filter.
+    filter_open: Option<u8>,
     /// The window's root focus, so app-wide shortcuts (Ctrl+K) reach this view.
     focus: gpui::FocusHandle,
     /// Ctrl+K quick switcher: its search field and highlighted result.
@@ -416,6 +421,8 @@ impl AppView {
             panel_hover: false,
             confirm_leave: None,
             filter: RoomFilter::All,
+            kind: KindFilter::All,
+            filter_open: None,
             focus,
             quick: None,
             quick_sel: 0,
@@ -451,6 +458,14 @@ impl AppView {
     }
 
     // ---- data ----------------------------------------------------------------------------
+
+    /// Spaces the rail leaves out: any on a Beeper account (per-bridge-login containers that
+    /// duplicate the pinned bridges; their rooms show under the bridges and Home), and spaces
+    /// carrying bridge info.
+    fn is_bridge_space(&self, s: &SpaceEntry) -> bool {
+        self.accounts.iter().any(|a| a.meta.id == s.key.account && a.meta.kind == AccountKind::Beeper)
+            || self.mgr.inbox().get(&s.key).is_some_and(|r| r.bridge.is_some() || r.is_bridge_management)
+    }
 
     fn filter_accounts(&self) -> Option<Vec<AccountId>> {
         self.rail_filter.map(|a| vec![a])
@@ -1670,7 +1685,11 @@ impl AppView {
         }
 
         // Matrix spaces (narrowed by the switcher).
-        for s in self.spaces.iter().filter(|s| self.rail_filter.is_none_or(|f| f == s.key.account)) {
+        for s in self
+            .spaces
+            .iter()
+            .filter(|s| self.rail_filter.is_none_or(|f| f == s.key.account) && !self.is_bridge_space(s))
+        {
             let selected = self.server == Server::Space(s.key.clone());
             let (bg, fg) = avatar_roles(s.key.room.as_str());
             let image = self.avatars.update(cx, |a, cx| a.get(s.key.account, s.avatar_url.as_deref(), cx));
@@ -2021,18 +2040,20 @@ impl AppView {
     /// A titled M3 Expressive segmented group: rows 2 px apart, outer corners rounded.
     /// The room list's entries for the current view and filter.
     fn build_panel_items(&self) -> Vec<PanelItem> {
-        let filter = self.filter;
+        let (filter, kind) = (self.filter, self.kind);
         let shown: Vec<(usize, &RoomSummary)> = self
             .rooms
             .iter()
             .enumerate()
             .filter(|(_, r)| match filter {
-                RoomFilter::All => true,
+                RoomFilter::All | RoomFilter::Archived => true,
                 RoomFilter::Unread => r.has_unread() || r.membership == accord_core::Membership::Invited,
-                RoomFilter::People => r.is_dm,
-                RoomFilter::Rooms => !r.is_dm,
                 RoomFilter::Favourites => r.is_favourite,
-                RoomFilter::Archived => true,
+            })
+            .filter(|(_, r)| match kind {
+                KindFilter::All => true,
+                KindFilter::People => r.is_dm,
+                KindFilter::Rooms => !r.is_dm,
             })
             .collect();
         let mut out = Vec::new();
@@ -2184,31 +2205,61 @@ impl AppView {
             )
             .size_full(),
         );
-        let filter = self.filter;
-        let chip = |id: &'static str, label: &'static str, f: RoomFilter, this: gpui::WeakEntity<Self>| {
-            FilterChip::new(id, tr(label)).selected(filter == f).on_toggle(move |on, _, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    this.filter = if *on { f } else { RoomFilter::All };
-                    this.refresh(cx);
-                });
-            })
-        };
-        let weak = cx.entity().downgrade();
+        // Two kit dropdowns: what kind of chat, and which of them.
+        let beeper = self.accounts.iter().any(|a| a.meta.kind == AccountKind::Beeper);
+        let kinds = [KindFilter::All, KindFilter::People, KindFilter::Rooms];
+        let mut filters = vec![RoomFilter::All, RoomFilter::Unread, RoomFilter::Favourites];
+        if beeper {
+            filters.push(RoomFilter::Archived);
+        }
+        let open = self.filter_open;
+        let show = ExposedDropdown::new("f-kind", tr("Show"))
+            .options([tr("All chats"), tr("People"), tr("Rooms")])
+            .selected(kinds.iter().position(|k| *k == self.kind))
+            .density(TextFieldDensity::Compact)
+            .shape(TextFieldShape::Rounded)
+            .full_width()
+            .open(open == Some(0))
+            .on_open_change(cx.listener(|this, on: &bool, _, cx| {
+                this.filter_open = on.then_some(0);
+                cx.notify();
+            }))
+            .on_select(cx.listener(move |this, ix: &usize, _, cx| {
+                this.kind = kinds[*ix];
+                this.filter_open = None;
+                this.refresh(cx);
+            }));
+        let fs = filters.clone();
+        let which = ExposedDropdown::new("f-filter", tr("Filter"))
+            .options(filters.iter().map(|f| match f {
+                RoomFilter::All => tr("All"),
+                RoomFilter::Unread => tr("Unread"),
+                RoomFilter::Favourites => tr("Favourites"),
+                RoomFilter::Archived => tr("Archived"),
+            }))
+            .selected(filters.iter().position(|f| *f == self.filter))
+            .density(TextFieldDensity::Compact)
+            .shape(TextFieldShape::Rounded)
+            .full_width()
+            .open(open == Some(1))
+            .on_open_change(cx.listener(|this, on: &bool, _, cx| {
+                this.filter_open = on.then_some(1);
+                cx.notify();
+            }))
+            .on_select(cx.listener(move |this, ix: &usize, _, cx| {
+                this.filter = fs[*ix];
+                this.filter_open = None;
+                this.refresh(cx);
+            }));
         let chips = div()
             .id("room-filters")
             .flex_none()
             .flex()
-            .gap(px(6.))
+            .gap(px(8.))
             .px(px(12.))
-            .pb(px(6.))
-            .flex_wrap()
-            .child(chip("f-unread", "Unread", RoomFilter::Unread, weak.clone()))
-            .child(chip("f-people", "People", RoomFilter::People, weak.clone()))
-            .child(chip("f-rooms", "Rooms", RoomFilter::Rooms, weak.clone()))
-            .child(chip("f-fav", "Favourites", RoomFilter::Favourites, weak.clone()))
-            .when(self.accounts.iter().any(|a| a.meta.kind == AccountKind::Beeper), |d| {
-                d.child(chip("f-archived", "Archived", RoomFilter::Archived, weak))
-            });
+            .pb(px(8.))
+            .child(div().flex_1().min_w(px(0.)).child(show))
+            .child(div().flex_1().min_w(px(0.)).child(which));
 
         let reconnect = match &self.server {
             Server::Bridge(p) if self.bridge_states.get(p).is_some_and(|s| !s.ok()) => Some(p.clone()),
@@ -2722,10 +2773,15 @@ impl AppView {
 enum RoomFilter {
     All,
     Unread,
-    People,
-    Rooms,
     Favourites,
     Archived,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KindFilter {
+    All,
+    People,
+    Rooms,
 }
 
 /// A one-shot room action, run on the account that owns the room.

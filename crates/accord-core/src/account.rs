@@ -102,6 +102,8 @@ pub struct Account {
     previews: Mutex<HashMap<OwnedRoomId, MessagePreview>>,
     bridges: Mutex<BridgeCache>,
     probe_queue: Mutex<Option<tokio::sync::mpsc::UnboundedSender<OwnedRoomId>>>,
+    /// Rooms whose member list to load, so they can be named after people (see `refresh_room`).
+    member_queue: Mutex<Option<tokio::sync::mpsc::UnboundedSender<OwnedRoomId>>>,
     notification_modes: Mutex<HashMap<OwnedRoomId, RoomNotificationMode>>,
     spaces: tokio::sync::OnceCell<SpaceService>,
     profile: Mutex<(Option<String>, Option<String>)>,
@@ -154,6 +156,7 @@ impl Account {
             previews: Default::default(),
             bridges: Mutex::new(bridges),
             probe_queue: Mutex::new(None),
+            member_queue: Mutex::new(None),
             notification_modes: Default::default(),
             spaces: Default::default(),
             profile: Default::default(),
@@ -278,6 +281,7 @@ impl Account {
         self.spawn_session_watcher();
         self.spawn_room_watcher();
         self.spawn_bridge_prober();
+        self.spawn_member_loader();
         self.spawn_profile_fetch();
         self.start_sync().await
     }
@@ -291,6 +295,7 @@ impl Account {
             t.abort();
         }
         *self.probe_queue.lock().unwrap() = None;
+        *self.member_queue.lock().unwrap() = None;
         self.timelines.lock().unwrap().clear();
     }
 
@@ -687,9 +692,11 @@ impl Account {
                 None => self.queue_bridge_probe(&room_id, room),
             }
         }
+        // Beeper's spaces are per-bridge-login containers (often named by a UUID), not
+        // something people organise with; Beeper's own apps ignore them, and so does Accord.
         let parent_spaces = match self.spaces.get() {
-            Some(s) => s.joined_parent_ids_of_child(&room_id).await,
-            None => Vec::new(),
+            Some(s) if !self.is_beeper() => s.joined_parent_ids_of_child(&room_id).await,
+            _ => Vec::new(),
         };
         let extras = SummaryExtras {
             preview: self.previews.lock().unwrap().get(&room_id).cloned(),
@@ -699,7 +706,38 @@ impl Account {
             beeper: self.is_beeper(),
         };
         let summary: RoomSummary = rooms::compute_summary(self.id, room, extras).await;
+        // Named after a bare user ID: sliding sync only loads the members it needs, so this
+        // small room hasn't got its people's names yet. Load its members once, then rename.
+        if summary.name.starts_with('@') && summary.joined_members <= 20 && !room.are_members_synced() {
+            if let Some(tx) = self.member_queue.lock().unwrap().as_ref() {
+                let _ = tx.send(room_id.clone());
+            }
+        }
         self.shared.inbox.upsert(summary);
+    }
+
+    /// Loads queued rooms' member lists one at a time, then refreshes their summaries.
+    fn spawn_member_loader(self: &Arc<Self>) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<OwnedRoomId>();
+        *self.member_queue.lock().unwrap() = Some(tx);
+        let me = Arc::downgrade(self);
+        self.spawn(async move {
+            let mut done = HashSet::new();
+            while let Some(room_id) = rx.recv().await {
+                if !done.insert(room_id.clone()) {
+                    continue;
+                }
+                let Some(me) = me.upgrade() else { return };
+                if let Some(room) = me.client.get_room(&room_id) {
+                    match room.sync_members().await {
+                        Ok(()) => me.refresh_room(&room).await,
+                        Err(e) => debug!(%room_id, "member load failed: {e}"),
+                    }
+                }
+                drop(me);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
     }
 
     async fn refresh_notification_modes(&self) {

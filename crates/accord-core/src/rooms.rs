@@ -241,6 +241,22 @@ async fn has_state(room: &Room, ty: &str) -> bool {
 /// A DM that is not listed in `m.direct`. Beeper (and some other clients) do not always record
 /// their DMs there, so a private two-person room counts too: exactly two active members (joined
 /// or invited), not a space, and no published address.
+/// The other person's avatar in a DM: from the room's heroes, else (small rooms) its members.
+/// Ourselves and bridge bots (service members) don't count.
+async fn dm_avatar(room: &Room) -> Option<String> {
+    let me = room.own_user_id().to_owned();
+    let service: Vec<matrix_sdk::ruma::OwnedUserId> = room.service_members().into_iter().flatten().collect();
+    let other = |u: &matrix_sdk::ruma::UserId| u != me && !service.iter().any(|s| s == u);
+    if let Some(url) = room.heroes().await.into_iter().filter(|h| other(&h.user_id)).find_map(|h| h.avatar_url) {
+        return Some(url.to_string());
+    }
+    if room.joined_members_count() > 3 {
+        return None;
+    }
+    let members = room.members_no_sync(matrix_sdk::RoomMemberships::ACTIVE).await.ok()?;
+    members.iter().filter(|m| other(m.user_id())).find_map(|m| m.avatar_url().map(|u| u.to_string()))
+}
+
 fn looks_like_dm(room: &Room) -> bool {
     !room.is_space() && room.canonical_alias().is_none() && room.active_members_count() == 2
 }
@@ -342,6 +358,7 @@ pub(crate) async fn compute_summary(account: AccountId, room: &Room, extras: Sum
     });
     // Bridged rooms without an explicit name: name them after the remote participants,
     // ignoring bridge bots and ourselves (see `bridge::bridged_room_name`).
+    let mut bridged_one_to_one = false;
     let name = if bridge.is_some() && room.name().is_none() && room.canonical_alias().is_none() {
         let service: Vec<String> = room.service_members().into_iter().flatten().map(|u| u.to_string()).collect();
         let mut participants: Vec<(String, Option<String>)> =
@@ -354,7 +371,14 @@ pub(crate) async fn compute_summary(account: AccountId, room: &Room, extras: Sum
             participants
                 .extend(members.iter().map(|m| (m.user_id().to_string(), m.display_name().map(ToOwned::to_owned))));
         }
-        bridge::bridged_room_name(&participants, room.own_user_id().as_str(), bridge.as_ref(), &service).unwrap_or(name)
+        let own = room.own_user_id().as_str();
+        bridged_one_to_one = bridge::bridged_participants(&participants, own, bridge.as_ref(), &service).len() == 1;
+        let named = bridge::bridged_room_name(&participants, own, bridge.as_ref(), &service).unwrap_or(name);
+        // Still a bare user ID (no member names loaded): the last sender's name is better.
+        match preview.as_ref().and_then(|p| p.sender_name.clone()) {
+            Some(sender) if bridged_one_to_one && named.starts_with('@') && !sender.starts_with('@') => sender,
+            _ => named,
+        }
     } else {
         name
     };
@@ -370,6 +394,13 @@ pub(crate) async fn compute_summary(account: AccountId, room: &Room, extras: Sum
         .unwrap_or(0);
 
     let note_to_self = extras.beeper && is_note_to_self(room).await;
+    let is_dm = note_to_self || bridged_one_to_one || room.is_direct().await.unwrap_or(false) || looks_like_dm(room);
+    // DMs without a picture of their own show the other person's.
+    let avatar_url = match room.avatar_url() {
+        Some(u) => Some(u.to_string()),
+        None if is_dm && !note_to_self => dm_avatar(room).await,
+        None => None,
+    };
     let name = if note_to_self { "Note to self".to_owned() } else { name };
     // Archived until something newer than the archive mark arrives.
     let archived = extras.beeper && archived_at(room).await.is_some_and(|at| at >= last_activity_ms);
@@ -377,10 +408,10 @@ pub(crate) async fn compute_summary(account: AccountId, room: &Room, extras: Sum
         key: RoomKey::new(account, room.room_id().to_owned()),
         name,
         topic: room.topic(),
-        avatar_url: room.avatar_url().map(|u| u.to_string()),
+        avatar_url,
         canonical_alias: room.canonical_alias().map(|a| a.to_string()),
         membership: room.state().into(),
-        is_dm: note_to_self || room.is_direct().await.unwrap_or(false) || looks_like_dm(room),
+        is_dm,
         is_space: room.is_space(),
         is_encrypted: room.encryption_state().is_encrypted(),
         is_favourite: room.is_favourite(),

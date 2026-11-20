@@ -51,7 +51,11 @@ pub fn parse_bridge_content(content: &serde_json::Value) -> Option<BridgeInfo> {
     let protocol = c.protocol?;
     let id = protocol.id.or_else(|| protocol.displayname.clone())?.to_lowercase();
     Some(BridgeInfo {
-        network_name: protocol.displayname.unwrap_or_else(|| network_display_name(&id).to_owned()),
+        // Known networks get one name, so variants ("Google Messages (SMS)") share a pin.
+        network_name: match network_display_name(&id) {
+            known if known != normalise_protocol(&id) => known.to_owned(),
+            _ => protocol.displayname.unwrap_or_else(|| network_display_name(&id).to_owned()),
+        },
         network_avatar: protocol.avatar_url,
         channel_id: c.channel.as_ref().and_then(|c| c.id.clone()),
         message_request: c.channel.as_ref().is_some_and(|c| c.message_request),
@@ -73,7 +77,9 @@ pub fn normalise_protocol(id: &str) -> &str {
         "instagram" | "instagramgo" => "instagram",
         "discord" | "discordgo" => "discord",
         "slack" | "slackgo" => "slack",
-        "gmessages" | "googlemessages" | "rcs" => "gmessages",
+        // Google Messages bridges SMS and RCS under separate ids (`gmessages`, `gmessages-sms`…);
+        // they're one network to the user.
+        g if g.starts_with("gmessages") || g.starts_with("googlemessages") || g == "rcs" || g == "sms" => "gmessages",
         "googlechat" | "gchat" => "googlechat",
         "twitter" | "x" => "twitter",
         "linkedin" => "linkedin",
@@ -149,18 +155,41 @@ pub fn bridged_room_name(
     bridge: Option<&BridgeInfo>,
     service_members: &[String],
 ) -> Option<String> {
-    let mut seen = std::collections::HashSet::new();
-    let names: Vec<String> = participants
-        .iter()
-        .filter(|(id, _)| id != own_user && !is_bot(id, bridge, service_members))
-        .filter(|(id, _)| seen.insert(id.clone()))
-        .map(|(id, name)| name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| id.clone()))
+    let names: Vec<String> = bridged_participants(participants, own_user, bridge, service_members)
+        .into_iter()
+        .map(|(id, name)| name.unwrap_or(id))
         .collect();
     match names.len() {
         0 => None,
         1..=3 => Some(names.join(", ")),
         n => Some(format!("{}, {} and {} others", names[0], names[1], n - 2)),
     }
+}
+
+/// The real people in a bridged room: no bots, not us, each once, with the first non-empty
+/// display name any entry gives them (heroes often come without one; member events have it).
+pub fn bridged_participants(
+    participants: &[(String, Option<String>)],
+    own_user: &str,
+    bridge: Option<&BridgeInfo>,
+    service_members: &[String],
+) -> Vec<(String, Option<String>)> {
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    for (id, name) in participants {
+        if id == own_user || is_bot(id, bridge, service_members) {
+            continue;
+        }
+        let name = name.clone().filter(|n| !n.trim().is_empty());
+        match out.iter_mut().find(|(i, _)| i == id) {
+            Some((_, n)) => {
+                if n.is_none() {
+                    *n = name;
+                }
+            }
+            None => out.push((id.clone(), name)),
+        }
+    }
+    out
 }
 
 /// True for rooms that only exist to talk to a bridge bot (login / management rooms).
