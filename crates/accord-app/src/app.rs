@@ -131,6 +131,9 @@ pub struct AppView {
     thread: Option<(Entity<ChatView>, Subscription)>,
     /// The room whose info panel is open.
     info: Option<(Entity<RoomInfoView>, Subscription)>,
+    /// The side panels as last shown, kept while they slide out after closing.
+    info_last: Option<Entity<RoomInfoView>>,
+    thread_last: Option<Entity<ChatView>>,
     settings: Option<(Entity<SettingsView>, Subscription)>,
     /// Beeper bridge states by protocol.
     bridge_states: std::collections::HashMap<String, accord_core::BridgeStatus>,
@@ -441,6 +444,8 @@ impl AppView {
             create: None,
             verify: None,
             verify_open: false,
+            info_last: None,
+            thread_last: None,
             closing: Vec::new(),
             verify_tx,
             seen_flows: HashSet::new(),
@@ -2080,6 +2085,11 @@ impl AppView {
                 out.push(PanelItem::Room(*ix, r.key.clone(), list_corners(i, n), r.preview.is_some()));
             }
         }
+        // Note to self is yours alone, not a DM: it leads the list, on its own.
+        let (notes, joined): (Vec<_>, Vec<_>) = joined.into_iter().partition(|(_, r)| r.is_note_to_self);
+        for (ix, r) in &notes {
+            out.push(PanelItem::Room(*ix, r.key.clone(), list_corners(0, 1), r.preview.is_some()));
+        }
         let favourites: Vec<_> = joined.iter().copied().filter(|(_, r)| r.is_favourite).collect();
         let low: Vec<_> = joined.iter().copied().filter(|(_, r)| !r.is_favourite && r.is_low_priority).collect();
         let rest: Vec<_> = joined.iter().copied().filter(|(_, r)| !r.is_favourite && !r.is_low_priority).collect();
@@ -2873,6 +2883,35 @@ impl Render for AppView {
         let compact = crate::theme::is_compact(window);
         let info = self.info.as_ref().map(|(v, _)| v.clone());
         let thread = self.thread.as_ref().map(|(v, _)| v.clone());
+        // Desktop side panels slide in from the right edge and back out (spatial token); the
+        // last view stays drawn until it has gone.
+        if let Some(v) = &info {
+            self.info_last = Some(v.clone());
+        }
+        if let Some(v) = &thread {
+            self.thread_last = Some(v.clone());
+        }
+        let info_t = tween("info-slide", f32::from(u8::from(info.is_some())), MotionToken::DefaultSpatial, window, cx);
+        let thread_t =
+            tween("thread-slide", f32::from(u8::from(thread.is_some())), MotionToken::DefaultSpatial, window, cx);
+        if info_t <= 0.01 && info.is_none() {
+            self.info_last = None;
+        }
+        if thread_t <= 0.01 && thread.is_none() {
+            self.thread_last = None;
+        }
+        let slide = |v: AnyElement, w: f32, t: f32| {
+            let t = t.clamp(0., 1.);
+            div().flex_none().h_full().w(px((w + 8.) * t)).overflow_hidden().child(
+                div()
+                    .relative()
+                    .left(px((w + 8.) * (1. - t)))
+                    .w(px(w))
+                    .h_full()
+                    .py(px(8.))
+                    .child(div().size_full().rounded(px(28.)).bg(c(BG)).overflow_hidden().child(v)),
+            )
+        };
         let side = |v: AnyElement, w: f32, id: &'static str| {
             div()
                 .when(!compact, |d| d.w(px(w)).flex_none().mr(px(8.)))
@@ -2921,8 +2960,18 @@ impl Render for AppView {
             .text_color(c(ON))
             .when(show_list, |d| d.child(self.render_rail(window, cx)).child(self.render_panel(window, cx)))
             .when(show_main, |d| d.child(main))
-            .when_some(info.filter(|_| show_info), |d, v| d.child(side(v.into_any_element(), 380., "info-panel")))
-            .when_some(thread.filter(|_| show_thread), |d, v| d.child(side(v.into_any_element(), 420., "thread-panel")))
+            .when(compact, |d| {
+                d.when_some(info.clone().filter(|_| show_info), |d, v| {
+                    d.child(side(v.into_any_element(), 380., "info-panel"))
+                })
+                .when_some(thread.clone().filter(|_| show_thread), |d, v| {
+                    d.child(side(v.into_any_element(), 420., "thread-panel"))
+                })
+            })
+            .when(!compact, |d| {
+                d.when_some(self.info_last.clone(), |d, v| d.child(slide(v.into_any_element(), 380., info_t)))
+                    .when_some(self.thread_last.clone(), |d, v| d.child(slide(v.into_any_element(), 420., thread_t)))
+            })
             .when_some(self.login.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(v))
             .when_some(self.create.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(v))
             .when_some(self.verify.as_ref(), |d, v| d.child(self.render_verify(v, cx)))

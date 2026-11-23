@@ -110,15 +110,15 @@ impl Prefs {
         }
     }
 
-    /// The seed the scheme is made from: the system's Material You accent on Android (unless
-    /// turned off), otherwise the chosen accent.
-    pub fn seed(&self) -> u32 {
+    /// The Material scheme for these settings: the system's Material You colours on Android
+    /// (unless turned off), otherwise the chosen accent.
+    pub fn scheme(&self, dark: bool) -> gpui_kit_material::color::Scheme {
         if self.system_colors {
-            if let Some(seed) = crate::os::system_accent() {
-                return seed;
+            if let Some((seed, variant)) = crate::os::system_palette() {
+                return crate::theme::scheme_with(seed, variant, dark);
             }
         }
-        self.accent
+        crate::theme::scheme_for(self.accent, dark)
     }
 
     pub fn get(cx: &App) -> &Prefs {
@@ -134,7 +134,7 @@ impl Prefs {
         let dark = p.dark(cx);
         let mode = if dark { gpui_kit::component::ThemeMode::Dark } else { gpui_kit::component::ThemeMode::Light };
         gpui_kit::component::Theme::change(mode, Some(window), cx);
-        let (target, scale) = (crate::theme::scheme_for(p.seed(), dark), p.text_scale);
+        let (target, scale) = (p.scheme(dark), p.text_scale);
         accord_notify::set_sounds(p.notification_sounds);
         cx.set_global(p);
         // The theme change animates (Material's slow effects); step it every frame until done.

@@ -87,11 +87,7 @@ impl Boot {
         let dark = self.prefs.dark(cx);
         let mode = if dark { gpui_kit::component::ThemeMode::Dark } else { gpui_kit::component::ThemeMode::Light };
         gpui_kit::component::Theme::change(mode, None, cx);
-        gpui_kit_material::theme::init_component_theme(
-            theme::scheme_for(self.prefs.seed(), dark),
-            self.prefs.text_scale,
-            cx,
-        );
+        gpui_kit_material::theme::init_component_theme(self.prefs.scheme(dark), self.prefs.text_scale, cx);
         cx.set_global(self.prefs.clone());
         cx.set_global(audio::AudioOut::default());
         if let Some(r) = self.reminders.take() {

@@ -1083,7 +1083,7 @@ impl SettingsView {
                 Some("Theme"),
                 [choice_card("a-theme-card", "Theme", "Dark, light, or follow the system", theme.into_any_element())]
                     .into_iter()
-                    .chain(crate::os::system_accent().is_some().then(|| {
+                    .chain(crate::os::system_palette().is_some().then(|| {
                         switch_row(
                             "a-system-colors",
                             "Use system colours",
@@ -1092,7 +1092,7 @@ impl SettingsView {
                             Rc::new(|window, cx| Prefs::update(window, cx, |p| p.system_colors = !p.system_colors)),
                         )
                     }))
-                    .chain((!(p.system_colors && crate::os::system_accent().is_some())).then(|| {
+                    .chain((!(p.system_colors && crate::os::system_palette().is_some())).then(|| {
                         choice_card(
                             "a-accent-card",
                             "Accent colour",

@@ -34,6 +34,7 @@ mod session;
 mod settings;
 mod spaces;
 mod timeline;
+mod tls;
 
 pub use account::{Account, AccountState, AccountSummary, MessageSendStatus, SyncMode};
 pub use auth::{loopback_redirect, IdentityProvider, LoginMethods, PendingLogin, QrLoginStep};

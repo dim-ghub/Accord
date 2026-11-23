@@ -22,7 +22,12 @@ pub const SEED: u32 = 0x7B61FF;
 
 /// The Material scheme for an accent seed. TonalSpot keeps the seed's hue (Expressive rotates it).
 pub fn scheme_for(seed: u32, dark: bool) -> gpui_kit_material::color::Scheme {
-    SeedScheme::new(seed).variant(Variant::TonalSpot).dark(dark).scheme()
+    scheme_with(seed, Variant::TonalSpot, dark)
+}
+
+/// A scheme from `seed` in a given Material style (Android's Material You styles map onto these).
+pub fn scheme_with(seed: u32, variant: Variant, dark: bool) -> gpui_kit_material::color::Scheme {
+    SeedScheme::new(seed).variant(variant).dark(dark).scheme()
 }
 
 // ---- motion ------------------------------------------------------------------------------------

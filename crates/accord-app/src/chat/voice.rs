@@ -109,13 +109,11 @@ impl ChatView {
             div().flex().items_center().gap(px(12.)).child(button).child(wave).child(
                 typo(div().w(px(40.)).flex_none().text_color(c(ON_VAR)), TypeRole::LabelMedium).child(shown_time),
             );
-        div()
-            .mt(px(4.))
+        super::shaped(div(), self.body_shape.0)
             .w(px(320.))
             .px(px(12.))
             .py(px(10.))
-            .rounded(px(20.))
-            .bg(c(SURFACE_HI))
+            .bg(c(if self.body_shape.1 { PRIMARY_CONT } else { SURFACE_HI }))
             .flex()
             .flex_col()
             .gap(px(6.))
@@ -339,11 +337,10 @@ impl ChatView {
         div()
             .id(SharedString::from(format!("video-{key}")))
             .accessible(gpui::Role::Button, format!("Play video {name}"))
-            .mt(px(4.))
             .relative()
             .w(px(dw))
             .h(px(dh))
-            .rounded(px(18.))
+            .map(|d| super::shaped(d, self.body_shape.0))
             .overflow_hidden()
             .bg(gpui::rgb(0x111111))
             .cursor_pointer()

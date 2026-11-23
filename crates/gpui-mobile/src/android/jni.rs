@@ -1475,3 +1475,37 @@ pub fn system_accent() -> Result<u32, String> {
         Ok(argb as u32 & 0xFF_FFFF)
     })
 }
+
+/// The system's theme customisation (`Settings.Secure` `theme_customization_overlay_packages`):
+/// JSON naming the Material You seed (`android.theme.customization.system_palette`) and style
+/// (`android.theme.customization.theme_style`: TONAL_SPOT, MONOCHROMATIC, VIBRANT…). `None`
+/// when the system hasn't set one (it then uses wallpaper colours with the default style).
+pub fn system_theme_overlay() -> Result<Option<String>, String> {
+    with_env(|env| {
+        let activity = activity(env)?;
+        let resolver = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getContentResolver"),
+                jni::jni_sig!("()Landroid/content/ContentResolver;"),
+                &[],
+            )
+            .and_then(|v| v.l())
+            .e()?;
+        let secure = env.find_class(jni::jni_str!("android/provider/Settings$Secure")).e()?;
+        let key = env.new_string("theme_customization_overlay_packages").e()?;
+        let value = env
+            .call_static_method(
+                &secure,
+                jni::jni_str!("getString"),
+                jni::jni_sig!("(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;"),
+                &[JValue::Object(&resolver), JValue::Object(&key)],
+            )
+            .and_then(|v| v.l())
+            .e()?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(get_string(env, &value)))
+    })
+}

@@ -257,6 +257,23 @@ async fn dm_avatar(room: &Room) -> Option<String> {
     members.iter().filter(|m| other(m.user_id())).find_map(|m| m.avatar_url().map(|u| u.to_string()))
 }
 
+/// A small room where everyone else is a bridge bot (a bridge's login / management room),
+/// judged from the members we have locally. Portal rooms (with a channel) never are.
+async fn only_bots(room: &Room, bridge: Option<&BridgeInfo>) -> bool {
+    if bridge.is_some_and(|b| b.channel_id.is_some()) {
+        return false;
+    }
+    let me = room.own_user_id();
+    let Ok(members) = room.members_no_sync(matrix_sdk::RoomMemberships::ACTIVE).await else { return false };
+    let others: Vec<_> = members.iter().filter(|m| m.user_id() != me).collect();
+    !others.is_empty()
+        && others.iter().all(|m| {
+            let id = m.user_id().as_str();
+            bridge::guess_from_user_id(id).is_some_and(|b| b.bot.is_some())
+                || bridge.and_then(|b| b.bot.as_deref()) == Some(id)
+        })
+}
+
 fn looks_like_dm(room: &Room) -> bool {
     !room.is_space() && room.canonical_alias().is_none() && room.active_members_count() == 2
 }
@@ -383,7 +400,8 @@ pub(crate) async fn compute_summary(account: AccountId, room: &Room, extras: Sum
         name
     };
     let joined_members = room.joined_members_count();
-    let is_bridge_management = bridge::is_management_room(bridge.as_ref(), joined_members, &heroes);
+    let is_bridge_management = bridge::is_management_room(bridge.as_ref(), joined_members, &heroes)
+        || (extras.beeper && joined_members <= 3 && only_bots(room, bridge.as_ref()).await);
 
     let last_activity_ms = preview
         .as_ref()

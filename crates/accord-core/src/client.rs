@@ -48,6 +48,10 @@ pub(crate) async fn build_client(
         .handle_refresh_tokens()
         .with_encryption_settings(encryption_settings())
         .with_enable_share_history_on_invite(true);
+    let builder = match crate::tls::roots() {
+        Some(certs) => builder.add_root_certificates(certs).disable_built_in_root_certificates(),
+        None => builder,
+    };
 
     let builder = match server {
         Server::Discover(input) => builder.server_name_or_homeserver_url(input.trim()),

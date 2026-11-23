@@ -52,12 +52,38 @@ pub fn safe_area() -> Insets {
     Insets::default()
 }
 
-/// The system's Material You accent (Android 12+), as `0xRRGGBB`. `None` on desktops.
-pub fn system_accent() -> Option<u32> {
+/// The system's Material You colours (Android 12+): the seed, as `0xRRGGBB`, and the style
+/// the system builds its palette with. `None` on desktops.
+pub fn system_palette() -> Option<(u32, gpui_kit_material::color::dynamic::Variant)> {
     #[cfg(target_os = "android")]
-    match gpui_mobile::android::jni::system_accent() {
-        Ok(seed) => return Some(seed),
-        Err(e) => tracing::warn!("system accent: {e}"),
+    {
+        use gpui_kit_material::color::dynamic::Variant;
+        use gpui_mobile::android::jni;
+        let overlay = jni::system_theme_overlay()
+            .inspect_err(|e| tracing::warn!("system theme: {e}"))
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        let field = |k: &str| overlay.as_ref().and_then(|o| o.get(k)).and_then(|v| v.as_str()).map(str::to_owned);
+        let variant = match field("android.theme.customization.theme_style").as_deref() {
+            Some("MONOCHROMATIC") => Variant::Monochrome,
+            Some("NEUTRAL") => Variant::Neutral,
+            Some("VIBRANT") => Variant::Vibrant,
+            Some("EXPRESSIVE") => Variant::Expressive,
+            Some("RAINBOW") => Variant::Rainbow,
+            Some("FRUIT_SALAD") => Variant::FruitSalad,
+            Some("CONTENT") => Variant::Content,
+            Some("FIDELITY") => Variant::Fidelity,
+            _ => Variant::TonalSpot,
+        };
+        // The chosen seed ("FF1B6EF3" or "#1B6EF3"), else the accent Android generated.
+        let seed = field("android.theme.customization.system_palette")
+            .and_then(|h| u32::from_str_radix(h.trim_start_matches('#'), 16).ok())
+            .map(|v| v & 0xFF_FFFF)
+            .or_else(|| jni::system_accent().inspect_err(|e| tracing::warn!("system accent: {e}")).ok());
+        if let Some(seed) = seed {
+            return Some((seed, variant));
+        }
     }
     None
 }

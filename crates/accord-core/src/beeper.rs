@@ -65,7 +65,7 @@ struct TokenResponse {
 
 impl BeeperApi {
     pub(crate) fn new(base: impl Into<String>, app_type: impl Into<String>) -> Self {
-        let http = reqwest::Client::builder()
+        let http = crate::tls::http_builder()
             .user_agent(concat!("Accord/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_default();
@@ -251,7 +251,9 @@ impl crate::account::Account {
     /// Connection state of each network bridge on this Beeper account.
     pub async fn bridge_states(&self) -> Result<Vec<BridgeStatus>> {
         let token = self.client.access_token().ok_or_else(|| Error::Other("not signed in".into()))?;
-        let res = reqwest::Client::new()
+        let res = crate::tls::http_builder()
+            .build()
+            .map_err(|e| Error::Other(e.to_string()))?
             .get(format!("{BEEPER_API}/whoami"))
             .bearer_auth(token)
             .send()

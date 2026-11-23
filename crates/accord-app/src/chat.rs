@@ -174,6 +174,9 @@ impl ChatView {
 }
 
 pub struct ChatView {
+    /// The bubble corners (top-left, top-right, bottom-right, bottom-left) of the message being
+    /// rendered, and whether it is yours: media takes the same shape as text bubbles.
+    body_shape: ([f32; 4], bool),
     avatars: Entity<AvatarStore>,
     mgr: Arc<AccountManager>,
     rt: Handle,
@@ -590,6 +593,7 @@ impl ChatView {
             previews: HashMap::new(),
             load_requested: Default::default(),
             flash: None,
+            body_shape: ([20.; 4], false),
             typing: Vec::new(),
             identity_warnings: Vec::new(),
             presence: None,
@@ -1148,9 +1152,12 @@ impl ChatView {
                     .accessible(gpui::Role::Image, "Image, open full size")
                     .w(px(dw))
                     .h(px(dh))
-                    .rounded(px(18.))
                     .overflow_hidden()
                     .bg(c(SURFACE_HI));
+                let (corners, own) = self.body_shape;
+                // With a caption below, the image's bottom corners join it.
+                let corners = if caption.is_some() { [corners[0], corners[1], 6., 6.] } else { corners };
+                let frame = shaped(frame, corners);
                 let frame = match self.images.get(&key) {
                     Some(ImageSlot::Ready(image)) => {
                         // Click opens the full-size viewer.
@@ -1173,14 +1180,18 @@ impl ChatView {
                         .child(tr("Image unavailable")),
                     _ => frame,
                 };
-                div()
-                    .mt(px(4.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(frame)
-                    .when_some(caption, |d, cap| d.child(div().text_size(px(15.)).text_color(c(ON)).child(cap)))
-                    .into_any_element()
+                // The caption is a text bubble under the image, joined to it.
+                let bottom = self.body_shape.0;
+                let caption = caption.map(|cap| {
+                    shaped(div(), [6., 6., bottom[2], bottom[3]])
+                        .px(px(14.))
+                        .py(px(8.))
+                        .bg(c(if own { PRIMARY_CONT } else { SURFACE_HI }))
+                        .text_size(px(15.))
+                        .text_color(c(ON))
+                        .child(cap)
+                });
+                div().flex().flex_col().gap(px(2.)).child(frame).children(caption).into_any_element()
             }
             Body::File { name, detail, source, icon: ic } => {
                 let room = room.clone();
@@ -1188,15 +1199,14 @@ impl ChatView {
                 div()
                     .id(SharedString::from(format!("file-{name}-{detail}")))
                     .accessible(gpui::Role::Button, format!("Download {name}"))
-                    .mt(px(4.))
                     .flex()
                     .items_center()
                     .gap(px(12.))
                     .w(px(320.))
                     .px(px(14.))
                     .py(px(12.))
-                    .rounded(px(20.))
-                    .bg(c(SURFACE_HI))
+                    .map(|d| shaped(d, self.body_shape.0))
+                    .bg(c(if self.body_shape.1 { PRIMARY_CONT } else { SURFACE_HI }))
                     .cursor_pointer()
                     .hover(|s| s.bg(c(SURFACE_HIER)))
                     .on_click(
@@ -1315,6 +1325,14 @@ impl ChatView {
         let mentions = matches!(&body, Body::Text { blocks, .. }
             if !ev.is_own() && crate::richtext::mentions_me(blocks, &self.sources[src].own_user, ev.content().as_message().map(|m| m.body()).unwrap_or_default()));
         let item_key_str = item_key(ev);
+        // The bubble's shape: large corners, except small ones on the sender's side where it
+        // joins the previous or next bubble in its group.
+        const BIG: f32 = 20.;
+        const SMALL: f32 = 6.;
+        let (top_join, bottom_join) = (if grouped { SMALL } else { BIG }, if grouped_next { SMALL } else { BIG });
+        let (tl, top_r, bl, br) =
+            if own { (BIG, top_join, BIG, bottom_join) } else { (top_join, BIG, bottom_join, BIG) };
+        self.body_shape = ([tl, top_r, br, bl], own);
         let body = self.render_body(body, &room, ev.is_local_echo(), &item_key_str, window, cx);
         let reactions = self.render_reactions(src, ix, ev, cx);
 
@@ -1562,11 +1580,6 @@ impl ChatView {
         // The bubble: own messages on the right in the primary container, others on the left on a
         // raised surface. Large corners, except small ones on the sender's side where the bubble
         // joins the previous or next one in its group.
-        const BIG: f32 = 20.;
-        const SMALL: f32 = 6.;
-        let (top_join, bottom_join) = (if grouped { SMALL } else { BIG }, if grouped_next { SMALL } else { BIG });
-        let (tl, top_r, bl, br) =
-            if own { (BIG, top_join, BIG, bottom_join) } else { (top_join, BIG, bottom_join, BIG) };
         let bubble = div()
             .min_w(px(0.))
             .flex()
@@ -2066,28 +2079,32 @@ impl Render for ChatView {
                     ),
                 )
             })
-            .when(self.thread_root.is_none(), |d| {
-                // Calls run in Element Call (in the browser): join one that's going, or start one.
-                let open = cx.listener(|this, _, _, cx| {
-                    if let Ok(a) = this.mgr.account(&this.summary.key.account) {
-                        cx.open_url(&a.call_link(&this.summary.key.room));
+            // Beeper has no calling (its bridges don't carry calls), so no call button there.
+            .when(
+                self.thread_root.is_none() && !self.mgr.account(&self.summary.key.account).is_ok_and(|a| a.is_beeper()),
+                |d| {
+                    // Calls run in Element Call (in the browser): join one that's going, or start one.
+                    let open = cx.listener(|this, _, _, cx| {
+                        if let Ok(a) = this.mgr.account(&this.summary.key.account) {
+                            cx.open_url(&a.call_link(&this.summary.key.room));
+                        }
+                    });
+                    if self.call_people > 0 {
+                        d.child(
+                            MaterialButton::new("join-call")
+                                .variant(ButtonVariant::Tonal)
+                                .icon(sym("call"))
+                                .child(format!("Join call · {}", self.call_people))
+                                .on_click(open),
+                        )
+                    } else {
+                        d.child(
+                            MaterialTooltip::plain("call-tip", tr("Start a call (Element Call)"))
+                                .trigger(IconButton::new("start-call", sym("call"), "Start a call").on_click(open)),
+                        )
                     }
-                });
-                if self.call_people > 0 {
-                    d.child(
-                        MaterialButton::new("join-call")
-                            .variant(ButtonVariant::Tonal)
-                            .icon(sym("call"))
-                            .child(format!("Join call · {}", self.call_people))
-                            .on_click(open),
-                    )
-                } else {
-                    d.child(
-                        MaterialTooltip::plain("call-tip", tr("Start a call (Element Call)"))
-                            .trigger(IconButton::new("start-call", sym("call"), "Start a call").on_click(open)),
-                    )
-                }
-            })
+                },
+            )
             .child({
                 // More: shared files and exporting the conversation.
                 let this = cx.entity().downgrade();
@@ -2515,4 +2532,9 @@ impl Render for ChatView {
             .children(self.render_lightbox(cx))
             .children(self.render_video_viewer(window, cx))
     }
+}
+
+/// Round each corner of `e`: top-left, top-right, bottom-right, bottom-left.
+pub(crate) fn shaped<E: Styled>(e: E, c: [f32; 4]) -> E {
+    e.rounded_tl(px(c[0])).rounded_tr(px(c[1])).rounded_br(px(c[2])).rounded_bl(px(c[3]))
 }
