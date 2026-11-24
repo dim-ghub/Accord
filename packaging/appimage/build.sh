@@ -15,7 +15,7 @@ rm -rf target/AppDir
 "$linuxdeploy" --appdir target/AppDir \
   --executable target/release/accord \
   --desktop-file packaging/linux/dev.accord.Accord.desktop \
-  --icon-file crates/accord-app/assets/logo/png/accord-icon-256.png \
+  --icon-file crates/accord-app/assets/logo/png/accord-app-icon-256.png \
   --icon-filename dev.accord.Accord \
   --exclude-library 'libgst*' \
   --exclude-library 'libasound*' \

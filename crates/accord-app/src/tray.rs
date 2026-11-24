@@ -18,13 +18,13 @@ pub struct AccordTray {
     tx: UnboundedSender<TrayCmd>,
 }
 
-/// A 32×32 ARGB icon drawn from the Accord logo (assets/logo/accord-icon.svg): a circle and a
-/// nine-scallop cookie woven together, white on a violet disc, plus a red dot while something is
-/// unread.
+/// A 32×32 ARGB icon drawn from the Accord mark (assets/logo/accord-app-icon.svg): a circle and
+/// a nine-scallop cookie woven together in two violets, with no background, plus a red dot while
+/// something is unread.
 fn pixmap(unread: bool) -> ksni::Icon {
     const N: i32 = 32;
-    // The logo's 100-unit mark sits in the 512 px icon at scale 3.7 around (51, 50).
-    let unit = N as f32 / 512. * 3.7;
+    // The mark is 92 units wide around (51, 50); it fills 30 of the 32 pixels.
+    let unit = 30. / 92.;
     // Distance from a point to each ring's centre line, in logo units.
     let ring_a = |u: f32, v: f32| (((u - 37.).powi(2) + (v - 50.).powi(2)).sqrt() - 23.).abs();
     let ring_b = |u: f32, v: f32| {
@@ -38,7 +38,6 @@ fn pixmap(unread: bool) -> ksni::Icon {
         for x in 0..N {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
             let (u, v) = ((fx - 16.) / unit + 51., (fy - 16.) / unit + 50.);
-            let in_disc = (fx - 16.).powi(2) + (fy - 16.).powi(2) <= 16f32.powi(2);
             // Each ring is 10 units wide; where they cross, the one underneath stops 4 units short.
             let (da, db) = (ring_a(u, v), ring_b(u, v));
             let a = da <= 5. && !(v < 50. && db <= 9.);
@@ -46,12 +45,12 @@ fn pixmap(unread: bool) -> ksni::Icon {
             let in_dot = unread && (fx - 26.).powi(2) + (fy - 6.).powi(2) <= 5.5f32.powi(2);
             let (alpha, r, g, bl) = if in_dot {
                 (255, 0xE5, 0x39, 0x35)
-            } else if !in_disc {
-                (0, 0, 0, 0)
-            } else if a || b {
-                (255, 0xFF, 0xFF, 0xFF)
-            } else {
+            } else if a {
                 (255, 0x7B, 0x61, 0xFF)
+            } else if b {
+                (255, 0xA3, 0x90, 0xFF)
+            } else {
+                (0, 0, 0, 0)
             };
             data.extend_from_slice(&[alpha, r, g, bl]);
         }

@@ -2,4 +2,5 @@
 <resources>
     <!-- Behind the app until its first frame: the dark theme's surface. -->
     <color name="accord_surface">#FF141218</color>
+    <color name="ic_launcher_background">#FF7B61FF</color>
 </resources>

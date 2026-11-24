@@ -33,7 +33,7 @@ modules:
       - install -Dm755 target/release/accord /app/bin/accord
       - install -Dm644 packaging/linux/dev.accord.Accord.desktop /app/share/applications/dev.accord.Accord.desktop
       - install -Dm644 packaging/linux/dev.accord.Accord.metainfo.xml /app/share/metainfo/dev.accord.Accord.metainfo.xml
-      - install -Dm644 crates/accord-app/assets/logo/accord-icon.svg /app/share/icons/hicolor/scalable/apps/dev.accord.Accord.svg
+      - install -Dm644 crates/accord-app/assets/logo/accord-app-icon.svg /app/share/icons/hicolor/scalable/apps/dev.accord.Accord.svg
     sources:
       - type: dir
         path: ../..
