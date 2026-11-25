@@ -18,6 +18,7 @@ use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState
 
 mod compose;
 mod reading;
+mod usercard;
 mod voice;
 use compose::{EmojiTarget, Suggestion};
 use tokio::runtime::Handle;
@@ -152,6 +153,8 @@ pub enum ChatEvent {
     SwitchAccount(RoomKey),
     /// Phones: leave the conversation for the list.
     Back,
+    /// Open (or start) a DM with this person, from this account.
+    MessageUser(accord_core::AccountId, String),
 }
 
 impl gpui::EventEmitter<ChatEvent> for ChatView {}
@@ -161,6 +164,7 @@ impl ChatView {
     /// first: a reply or edit, a picker, suggestions, search, a viewer or a dialog.
     pub fn has_transient(&self) -> bool {
         self.reply_to.is_some()
+            || self.user_card.is_some()
             || self.editing.is_some()
             || self.emoji_open.is_some()
             || !self.suggestions.is_empty()
@@ -263,6 +267,8 @@ pub struct ChatView {
     bar_hover: Option<String>,
     /// The message under the pointer (its hover bar animates in).
     hovered: Option<String>,
+    /// The user card open over the conversation.
+    user_card: Option<usercard::UserCard>,
     /// Reply quotes already requested from the server.
     fetched_replies: std::collections::HashSet<String>,
     error: Option<String>,
@@ -618,6 +624,7 @@ impl ChatView {
             confirm_delete: None,
             bar_hover: None,
             hovered: None,
+            user_card: None,
             fetched_replies: Default::default(),
             error: None,
             avatars,
@@ -1304,6 +1311,10 @@ impl ChatView {
             TimelineDetails::Ready(p) => p.display_name.clone().unwrap_or_else(|| sender.clone()),
             _ => sender.clone(),
         };
+        let sender_avatar = match ev.sender_profile() {
+            TimelineDetails::Ready(p) => p.avatar_url.as_ref().map(|u| u.to_string()),
+            _ => None,
+        };
         let ts = u64::from(ev.timestamp().0);
         let time = chrono::DateTime::from_timestamp_millis(ts as i64)
             .map(|d| d.with_timezone(&chrono::Local).format("%H:%M").to_string())
@@ -1779,11 +1790,20 @@ impl ChatView {
                         .px(px(4.))
                         .when(!own, |d| {
                             d.child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(name_color)
-                                    .child(name.clone()),
+                                self.user_trigger(
+                                    SharedString::from(format!("name-{key}")),
+                                    src,
+                                    &sender,
+                                    &name,
+                                    sender_avatar.clone(),
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(name_color)
+                                        .hover(|s| s.underline())
+                                        .child(name.clone()),
+                                    cx,
+                                ),
                             )
                         })
                         .when_some(network, |d, n| {
@@ -1834,13 +1854,18 @@ impl ChatView {
             row.child(div().w(px(32.)).flex_none()).child(column)
         } else {
             let account = self.sources[src].key.account;
-            let url = match ev.sender_profile() {
-                TimelineDetails::Ready(p) => p.avatar_url.as_ref().map(|u| u.to_string()),
-                _ => None,
-            };
-            let image = self.avatars.update(cx, |a, cx| a.get(account, url.as_deref(), cx));
-            // Level with the bottom of the bubble, above the time line.
-            row.child(div().flex_none().mb(px(18.)).child(avatar_or_image(image, &sender, &name, 32.))).child(column)
+            let image = self.avatars.update(cx, |a, cx| a.get(account, sender_avatar.as_deref(), cx));
+            // Level with the bottom of the bubble, above the time line; click for their card.
+            let avatar = self.user_trigger(
+                SharedString::from(format!("avatar-{key}")),
+                src,
+                &sender,
+                &name,
+                sender_avatar.clone(),
+                avatar_or_image(image, &sender, &name, 32.),
+                cx,
+            );
+            row.child(div().flex_none().mb(px(18.)).child(avatar)).child(column)
         };
         // Full-width row inside an 8 px gutter, so the toolbar always sits at the right edge,
         // however short the message is.
@@ -2531,6 +2556,7 @@ impl Render for ChatView {
             .children(self.render_search(cx))
             .children(self.render_lightbox(cx))
             .children(self.render_video_viewer(window, cx))
+            .children(self.render_user_card(cx))
     }
 }
 

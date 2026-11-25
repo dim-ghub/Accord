@@ -104,6 +104,23 @@ impl Account {
         Ok(out)
     }
 
+    /// One member of `room` (asking the server if this device doesn't know them yet).
+    pub async fn member(&self, room: &RoomId, user: &str) -> Result<Option<MemberInfo>> {
+        let r = self.room(room)?;
+        let uid = UserId::parse(user).map_err(|e| Error::Invalid(e.to_string()))?;
+        Ok(r.get_member(&uid).await?.map(|m| MemberInfo {
+            user_id: m.user_id().to_string(),
+            display_name: m.display_name().map(ToOwned::to_owned),
+            avatar_url: m.avatar_url().map(|u| u.to_string()),
+            power_level: match m.power_level() {
+                UserPowerLevel::Int(i) => Some(i64::from(i)),
+                _ => None,
+            },
+            membership: m.membership().to_string(),
+            is_ignored: m.is_ignored(),
+        }))
+    }
+
     /// Banned users of a room.
     pub async fn banned(&self, room: &RoomId) -> Result<Vec<MemberInfo>> {
         let r = self.room(room)?;

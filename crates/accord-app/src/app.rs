@@ -908,6 +908,19 @@ impl AppView {
                 self.thread = None;
                 cx.notify();
             }
+            ChatEvent::MessageUser(account, user) => {
+                let (mgr, account, user) = (self.mgr.clone(), *account, user.clone());
+                let task = on_backend(&self.rt, async move {
+                    let id = mgr.account(&account)?.open_dm(&user).await?;
+                    Ok::<_, accord_core::Error>(RoomKey::new(account, id))
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Some(Ok(k)) = task.await {
+                        let _ = this.update(cx, |t, cx| t.wait_and_open(k, cx));
+                    }
+                })
+                .detach();
+            }
             ChatEvent::Back => {
                 self.go_back(cx);
             }
