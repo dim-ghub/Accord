@@ -939,6 +939,11 @@ impl AppView {
                             this.start_verification(key.account, Some((user.clone(), String::new())));
                             cx.notify();
                         }
+                        InfoEvent::UserCard(key, member, pos) => {
+                            if let Some(chat) = &this.chat {
+                                chat.update(cx, |c, cx| c.show_member_card(key, member.clone(), *pos, cx));
+                            }
+                        }
                         InfoEvent::Message(key, user) => {
                             let (mgr, key, user) = (this.mgr.clone(), key.clone(), user.clone());
                             let task = on_backend(&this.rt, async move {

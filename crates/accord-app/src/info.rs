@@ -37,6 +37,8 @@ pub enum InfoEvent {
     Message(RoomKey, String),
     /// Verify this person (emoji comparison).
     Verify(RoomKey, String),
+    /// Show this member's user card where they were clicked (desktop layout).
+    UserCard(RoomKey, MemberInfo, gpui::Point<gpui::Pixels>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -215,8 +217,14 @@ impl RoomInfoView {
             .rounded_bl(r(corners[3]))
             .cursor_pointer()
             .hover(|d| d.bg(c(SURFACE_HIER)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.selected = Some(pick.clone());
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                // Desktop: the same user card as in the conversation, beside the click. Phones
+                // (full-screen panel): the person page here.
+                if crate::theme::is_compact(window) {
+                    this.selected = Some(pick.clone());
+                } else {
+                    cx.emit(InfoEvent::UserCard(this.summary.key.clone(), pick.clone(), ev.position()));
+                }
                 cx.notify();
             }))
             .child(avatar_or_image(image, &m.user_id, m.name(), 36.))

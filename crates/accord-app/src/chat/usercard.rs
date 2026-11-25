@@ -71,6 +71,24 @@ impl ChatView {
         cx.notify();
     }
 
+    /// Open the card for a member of `key` (this conversation, or one of its merged chats),
+    /// from elsewhere in the window such as the room info panel.
+    pub fn show_member_card(
+        &mut self,
+        key: &accord_core::RoomKey,
+        member: MemberInfo,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let src = self.sources.iter().position(|s| &s.key == key).unwrap_or(0);
+        let name = member.name().to_owned();
+        let (user, url) = (member.user_id.clone(), member.avatar_url.clone());
+        self.open_user_card(src, user, name, url, pos, cx);
+        if let Some(c) = self.user_card.as_mut() {
+            c.member.get_or_insert(member);
+        }
+    }
+
     /// A clickable wrapper that opens `user_id`'s card where it was clicked.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn user_trigger(
