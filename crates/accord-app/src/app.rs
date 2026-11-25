@@ -377,6 +377,18 @@ impl AppView {
         })
         .detach();
 
+        // Closing the window: to the tray (minimised) or quit, as Settings › Application says.
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        window.on_window_should_close(cx, |window, cx| {
+            if cx.global::<crate::prefs::Prefs>().close_to_tray {
+                window.minimize_window();
+                false
+            } else {
+                cx.quit();
+                true
+            }
+        });
+
         // Tray icon: unread count, show, do not disturb, quit.
         #[cfg(all(target_os = "linux", not(target_os = "android")))]
         let tray = {
@@ -1159,8 +1171,8 @@ impl AppView {
             return;
         }
         let account = self.panel_account().map(|a| a.meta.id);
-        let (mgr, rt) = (self.mgr.clone(), self.rt.clone());
-        let view = cx.new(|cx| SettingsView::new(mgr, rt, account, window, cx));
+        let (mgr, rt, avatars) = (self.mgr.clone(), self.rt.clone(), self.avatars.clone());
+        let view = cx.new(|cx| SettingsView::new(mgr, rt, avatars, account, window, cx));
         let sub = cx.subscribe_in(&view, window, |this, _, ev: &SettingsEvent, window, cx| match ev {
             SettingsEvent::Close => {
                 this.settings = None;
@@ -2443,7 +2455,14 @@ impl AppView {
                 div()
                     .relative()
                     .flex_none()
-                    .child(Avatar::new("user-avatar", name.clone()).monogram(initials(&name)).size(32.))
+                    .child({
+                        let image = self.avatars.update(cx, |a, cx| a.get(acc.meta.id, acc.avatar_url.as_deref(), cx));
+                        let avatar = Avatar::new("user-avatar", name.clone()).size(32.);
+                        match image {
+                            Some(i) => avatar.image(i),
+                            None => avatar.monogram(initials(&name)),
+                        }
+                    })
                     .child(
                         div()
                             .absolute()

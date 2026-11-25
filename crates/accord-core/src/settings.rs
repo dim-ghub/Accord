@@ -208,6 +208,9 @@ impl Account {
     /// doesn't share presence (Beeper and matrix.org don't), or nothing is known.
     pub async fn dm_presence(&self, room: &matrix_sdk::ruma::RoomId) -> Option<PresenceInfo> {
         use matrix_sdk::ruma::{api::client::presence::get_presence, presence::PresenceState};
+        if self.is_beeper() {
+            return None; // Beeper answers 501: it has no presence.
+        }
         let r = self.client.get_room(room)?;
         let targets = r.direct_targets();
         let user = targets.iter().find_map(|t| t.as_user_id())?.to_owned();
@@ -232,6 +235,9 @@ impl Account {
         use matrix_sdk::ruma::{api::client::presence::set_presence, presence::PresenceState};
         let user = self.client.user_id().ok_or_else(|| Error::Other("not signed in".into()))?.to_owned();
         let state = if share { PresenceState::Online } else { PresenceState::Offline };
+        if self.is_beeper() {
+            return Ok(()); // Beeper has no presence.
+        }
         self.client.send(set_presence::v3::Request::new(user, state)).await?;
         Ok(())
     }

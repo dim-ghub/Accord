@@ -70,9 +70,11 @@ impl Account {
     /// Packs usable in `room`: yours, the room's own, then rooms you've added packs from.
     pub async fn emote_packs(&self, room: &RoomId) -> Vec<EmotePack> {
         let mut out = Vec::new();
+        // From what sync delivered, not the server: most people have no packs, and asking for
+        // missing account data only earns a 404.
         let account = self.client.account();
         let global = |t: &str| GlobalAccountDataEventType::from(t);
-        if let Ok(Some(raw)) = account.fetch_account_data(global("im.ponies.user_emotes")).await {
+        if let Ok(Some(raw)) = account.account_data_raw(global("im.ponies.user_emotes")).await {
             if let Ok(v) = serde_json::from_str::<Value>(raw.json().get()) {
                 out.extend(parse_pack(&v, "Your emoji"));
             }
@@ -102,7 +104,7 @@ impl Account {
         if let Some(r) = self.client.get_room(room) {
             out.extend(room_packs(r, None).await);
         }
-        if let Ok(Some(raw)) = account.fetch_account_data(global("im.ponies.emote_rooms")).await {
+        if let Ok(Some(raw)) = account.account_data_raw(global("im.ponies.emote_rooms")).await {
             if let Ok(v) = serde_json::from_str::<Value>(raw.json().get()) {
                 if let Some(rooms) = v.get("rooms").and_then(Value::as_object) {
                     for (id, keys) in rooms {

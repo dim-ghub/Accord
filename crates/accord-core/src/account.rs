@@ -303,7 +303,13 @@ impl Account {
         let mode = match self.shared.config.sync {
             SyncPreference::ForceClassic => SyncMode::Classic,
             SyncPreference::Auto => {
-                let versions = self.client.available_sliding_sync_versions().await;
+                let mut versions = self.client.available_sliding_sync_versions().await;
+                if versions.is_empty() {
+                    // The cached `/versions` may predate the server's sliding sync support (or
+                    // come from before login): ask again before settling for classic sync.
+                    let _ = self.client.reset_supported_versions().await;
+                    versions = self.client.available_sliding_sync_versions().await;
+                }
                 match versions.into_iter().next() {
                     Some(v) => {
                         self.client.set_sliding_sync_version(v);
@@ -385,12 +391,16 @@ impl Account {
             // Default token mode reuses the token persisted in the state store.
             let mut settings = SyncSettings::default().timeout(Duration::from_secs(30));
             let mut backoff = Duration::from_secs(1);
+            // Replies we couldn't read, in a row. The same `since` token gets the same reply, so
+            // after a few, sync once from scratch to get past it.
+            let mut unreadable = 0u32;
             loop {
                 match client.sync_once(settings.clone()).await {
                     Ok(resp) => {
                         settings = settings.token(resp.next_batch);
                         first.store(true, Ordering::SeqCst);
                         backoff = Duration::from_secs(1);
+                        unreadable = 0;
                         if let Some(me) = me.upgrade() {
                             me.set_state(AccountState::Syncing);
                         } else {
@@ -409,7 +419,21 @@ impl Account {
                             // The session watcher flips state; stop polling.
                             return;
                         }
-                        let network = matches!(e, matrix_sdk::Error::Http(ref h) if h.as_client_api_error().is_none());
+                        let deserialization = matches!(
+                            e,
+                            matrix_sdk::Error::Http(ref h)
+                                if matches!(**h, matrix_sdk::HttpError::Api(ref a)
+                                    if matches!(**a, matrix_sdk::ruma::api::error::FromHttpResponseError::Deserialization(_)))
+                        );
+                        if deserialization {
+                            unreadable += 1;
+                            if unreadable == 3 {
+                                tracing::warn!(account = %me.id, "sync replies keep failing to parse; syncing afresh");
+                                settings = settings.token(matrix_sdk::config::SyncToken::NoToken);
+                            }
+                        }
+                        let network = !deserialization
+                            && matches!(e, matrix_sdk::Error::Http(ref h) if h.as_client_api_error().is_none());
                         me.set_state(if network { AccountState::Offline } else { AccountState::Error(e.to_string()) });
                         drop(me);
                         tokio::time::sleep(backoff).await;

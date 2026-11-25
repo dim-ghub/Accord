@@ -43,6 +43,8 @@ pub struct Prefs {
     pub share_presence: bool,
     pub autoload_images: bool,
     pub notification_sounds: bool,
+    /// Desktop: closing the window minimises to the tray instead of quitting.
+    pub close_to_tray: bool,
     #[serde(skip)]
     pub file: Option<PathBuf>,
 }
@@ -64,6 +66,7 @@ impl Default for Prefs {
             share_presence: true,
             autoload_images: true,
             notification_sounds: true,
+            close_to_tray: true,
             file: None,
         }
     }

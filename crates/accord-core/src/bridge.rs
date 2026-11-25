@@ -192,6 +192,14 @@ pub fn bridged_participants(
     out
 }
 
+/// A bridge "network" whose id is a login's UUID (some bridges put that in a management room's
+/// bridge info): not a network anyone chats on.
+pub fn is_login_id(protocol: &str) -> bool {
+    let parts: Vec<&str> = protocol.split('-').collect();
+    parts.len() == 5
+        && [8, 4, 4, 4, 12].iter().zip(&parts).all(|(n, p)| p.len() == *n && p.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// True for rooms that only exist to talk to a bridge bot (login / management rooms).
 pub fn is_management_room(bridge: Option<&BridgeInfo>, joined_members: u64, heroes: &[String]) -> bool {
     joined_members <= 2
@@ -203,6 +211,13 @@ pub fn is_management_room(bridge: Option<&BridgeInfo>, joined_members: u64, hero
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_ids_are_not_networks() {
+        assert!(is_login_id("897e5d92-9ac0-4b1d-99a3-b827adcaf917"));
+        assert!(!is_login_id("gmessages"));
+        assert!(!is_login_id("whatsapp"));
+    }
 
     #[test]
     fn parses_message_request() {

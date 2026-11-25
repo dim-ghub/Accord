@@ -401,6 +401,7 @@ pub(crate) async fn compute_summary(account: AccountId, room: &Room, extras: Sum
     };
     let joined_members = room.joined_members_count();
     let is_bridge_management = bridge::is_management_room(bridge.as_ref(), joined_members, &heroes)
+        || bridge.as_ref().is_some_and(|b| bridge::is_login_id(&b.protocol) || bridge::is_login_id(&b.network_name))
         || (extras.beeper && joined_members <= 3 && only_bots(room, bridge.as_ref()).await);
 
     let last_activity_ms = preview

@@ -239,7 +239,7 @@ async fn main() {
         // device is verified, first-sync races). Use RUST_LOG=info,matrix_sdk=debug to see it.
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "error,accord_core=info,accord_notify=info,matrix_sdk::latest_events=off".into()),
+                .unwrap_or_else(|_| "error,accord_core=info,accord_notify=info,matrix_sdk::latest_events=off,matrix_sdk_crypto::machine=error,matrix_sdk::event_cache::redecryptor=error".into()),
         )
         .with_writer(std::io::stderr)
         .init();

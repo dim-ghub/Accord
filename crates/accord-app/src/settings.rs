@@ -39,6 +39,7 @@ enum Section {
     Appearance,
     Chat,
     Shortcuts,
+    Application,
     About,
 }
 
@@ -61,6 +62,7 @@ struct AccountData {
 
 pub struct SettingsView {
     mgr: Arc<AccountManager>,
+    avatars: Entity<crate::avatars::AvatarStore>,
     rt: Handle,
     section: Section,
     accounts: Vec<AccountSummary>,
@@ -96,6 +98,7 @@ impl SettingsView {
     pub fn new(
         mgr: Arc<AccountManager>,
         rt: Handle,
+        avatars: Entity<crate::avatars::AvatarStore>,
         account: Option<AccountId>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -104,6 +107,7 @@ impl SettingsView {
         let account = account.or_else(|| accounts.first().map(|a| a.meta.id));
         let input = |cx: &mut Context<Self>, window: &mut Window| cx.new(|cx| InputState::new(window, cx));
         let mut this = Self {
+            avatars,
             rt,
             section: Section::Accounts,
             accounts,
@@ -247,9 +251,15 @@ impl SettingsView {
                 AccountState::Disabled => "Paused",
                 AccountState::Error(_) => "Error",
             };
+            // Your picture on that account, when it has one.
+            let picture = self
+                .avatars
+                .update(cx, |s, cx| s.get(id, a.avatar_url.as_deref(), cx))
+                .map(|i| gpui::img(i).size(px(40.)).rounded_full().into_any_element());
             rows.push(
                 Row::new(format!("acct-{id}"), a.meta.label.clone())
                     .tint("person", tint_for(a.meta.color))
+                    .picture(picture)
                     .desc(format!("{} · {status}", a.meta.user_id))
                     .selected(Some(id) == self.account)
                     .on_click(handler(cx, move |this, window, cx| {
@@ -1122,6 +1132,22 @@ impl SettingsView {
             .into_any_element()
     }
 
+    fn application_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let on = Prefs::get(cx).close_to_tray;
+        page()
+            .child(group(
+                Some("Window"),
+                vec![switch_row(
+                    "app-close-to-tray",
+                    "Close to tray",
+                    Some("Closing the window keeps Accord running in the tray; quit from the tray icon"),
+                    on,
+                    Rc::new(move |window, cx| Prefs::update(window, cx, |p| p.close_to_tray = !on)),
+                )],
+            ))
+            .into_any_element()
+    }
+
     fn chat_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = Prefs::get(cx).clone();
         let toggle = |id: &'static str, title: &'static str, sub: &'static str, on: bool, f: fn(&mut Prefs)| {
@@ -1516,7 +1542,11 @@ impl SettingsView {
         let mut list = div().id("settings-nav").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col();
         let mut any = false;
         for (title, entries) in NAV {
-            let shown: Vec<&NavEntry> = entries.iter().filter(|e| matches(e)).collect();
+            // The tray is a desktop thing.
+            let shown: Vec<&NavEntry> = entries
+                .iter()
+                .filter(|e| matches(e) && !(cfg!(target_os = "android") && e.0 == Section::Application))
+                .collect();
             if shown.is_empty() {
                 continue;
             }
@@ -1553,7 +1583,7 @@ impl SettingsView {
         if q.is_empty() {
             let label = self.summary().map(|a| a.meta.label.clone()).unwrap_or_default();
             if let Some(id) = self.account {
-                list = list.child(div().h(px(12.))).child(nav_item(
+                list = list.child(div().h(px(24.)).flex_none()).child(nav_item(
                     "nav-signout".into(),
                     "logout",
                     "Sign out",
@@ -1671,6 +1701,13 @@ const NAV: [(&str, &[NavEntry]); 3] = [
                 "link images typing ignored online presence",
             ),
             (Section::Shortcuts, "keyboard", "Keyboard shortcuts", "Every key Accord knows", "keys hotkeys"),
+            (
+                Section::Application,
+                "desktop_windows",
+                "Application",
+                "Closing the window and the tray",
+                "tray close minimise minimize background",
+            ),
         ],
     ),
     (
@@ -1799,6 +1836,8 @@ struct Row {
     desc: Option<SharedString>,
     icon: Option<&'static str>,
     tint: Option<(&'static str, Tint)>,
+    /// A picture (an account's avatar) instead of an icon.
+    picture: Option<AnyElement>,
     trailing_text: Option<SharedString>,
     switch: Option<bool>,
     chevron: bool,
@@ -1814,6 +1853,7 @@ impl Row {
             desc: None,
             icon: None,
             tint: None,
+            picture: None,
             trailing_text: None,
             switch: None,
             chevron: false,
@@ -1872,13 +1912,20 @@ impl Row {
         self
     }
 
+    fn picture(mut self, picture: Option<AnyElement>) -> Self {
+        self.picture = picture;
+        self
+    }
+
     fn item(self) -> ListItem {
         let mut item =
             ListItem::new(self.id, tr(&self.title)).container(ColorRole::SURFACE_CONTAINER).selected(self.selected);
         if let Some(d) = self.desc {
             item = item.supporting(tr(&d));
         }
-        if let Some((name, tint)) = self.tint {
+        if let Some(p) = self.picture {
+            item = item.leading(ListLeading::Image(Some(p)));
+        } else if let Some((name, tint)) = self.tint {
             item = item.leading(ListLeading::Tinted(sym(name), tint, 40.));
         } else if let Some(name) = self.icon {
             item = item.leading(ListLeading::Icon(sym(name)));
@@ -1943,6 +1990,7 @@ impl Render for SettingsView {
             Section::Appearance => self.appearance_section(cx),
             Section::Chat => self.chat_section(cx),
             Section::Shortcuts => self.shortcuts_section(),
+            Section::Application => self.application_section(cx),
             Section::About => self.about_section(cx),
         };
         let key_dialog = self.show_key.clone().map(|key| {
@@ -2029,13 +2077,19 @@ impl Render for SettingsView {
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Close))),
                             ),
                     )
-                    .child(div().flex_1().min_h(px(0.)).rounded(px(28.)).bg(c(SURFACE)).overflow_hidden().child(
-                        div().id("settings-scroll").size_full().overflow_y_scroll().children(notice).child(enter(
-                            div().w_full().child(body),
-                            ("settings-page", self.section as usize),
-                            12.,
-                        )),
-                    )),
+                    .child(
+                        div().flex_1().min_h(px(0.)).rounded(px(28.)).bg(c(SURFACE)).overflow_hidden().child(
+                            div()
+                                .id("settings-scroll")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .children(notice)
+                                .child(enter(div().w_full().child(body), ("settings-page", self.section as usize), 12.))
+                                // Padding on a scrolling column isn't scrollable: a spacer lets the
+                                // last row scroll fully into view.
+                                .child(div().h(px(24.)).flex_none()),
+                        ),
+                    ),
             )
             .children(key_dialog)
             .children(confirm)

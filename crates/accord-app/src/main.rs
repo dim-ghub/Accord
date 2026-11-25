@@ -41,7 +41,7 @@ mod desktop {
         tracing_subscriber::fmt()
             .with_env_filter(
                 tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| "warn,accord_core=info,matrix_sdk::latest_events=off".into()),
+                    .unwrap_or_else(|_| "warn,accord_core=info,matrix_sdk::latest_events=off,matrix_sdk_crypto::machine=error,matrix_sdk::event_cache::redecryptor=error".into()),
             )
             .init();
 

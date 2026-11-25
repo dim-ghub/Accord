@@ -18,7 +18,7 @@ mod android {
             android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("accord"),
         );
         let filter =
-            tracing_subscriber::EnvFilter::new("warn,accord_core=info,accord_app=info,matrix_sdk::latest_events=off");
+            tracing_subscriber::EnvFilter::new("warn,accord_core=info,accord_app=info,matrix_sdk::latest_events=off,matrix_sdk_crypto::machine=error,matrix_sdk::event_cache::redecryptor=error");
         let _ = tracing_subscriber::registry().with(paranoid_android::layer("accord")).with(filter).try_init();
     }
 
