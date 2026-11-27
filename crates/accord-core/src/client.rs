@@ -48,8 +48,10 @@ pub(crate) async fn build_client(
         .handle_refresh_tokens()
         .with_encryption_settings(encryption_settings())
         .with_enable_share_history_on_invite(true);
-    let builder = match crate::tls::roots() {
-        Some(certs) => builder.add_root_certificates(certs).disable_built_in_root_certificates(),
+    // Android: our own HTTP client, with Mozilla's roots (see `tls`) and connections that don't
+    // outlive the phone dropping them while the app is in the background.
+    let builder = match crate::tls::mobile_http_client() {
+        Some(http) => builder.http_client(http),
         None => builder,
     };
 

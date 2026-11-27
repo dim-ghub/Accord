@@ -324,7 +324,7 @@ impl Account {
                 .map_err(Error::other)?
                 .ok_or_else(|| Error::Other("cross-signing is not set up for this account".into()))?,
         };
-        identity.request_verification().await.map_err(Error::other)
+        retry_transport(|| identity.request_verification()).await
     }
 
     /// Ask another person to verify each other (emoji comparison, in your DM with them).
@@ -339,7 +339,7 @@ impl Account {
                 .map_err(Error::other)?
                 .ok_or_else(|| Error::Other("they haven't set up encryption keys yet".into()))?,
         };
-        identity.request_verification().await.map_err(Error::other)
+        retry_transport(|| identity.request_verification()).await
     }
 
     /// Resolve a `BackendEvent::VerificationRequested`.
@@ -412,5 +412,32 @@ impl Account {
             identity.pin().await.map_err(Error::other)?;
         }
         Ok(())
+    }
+}
+
+/// Run a request, trying twice more when it fails in transport (no reply at all): on phones the
+/// first request after the app was in the background often goes out on a connection the
+/// system already dropped. Errors carry their causes.
+async fn retry_transport<T, F, Fut>(mut f: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<
+        Output = std::result::Result<T, matrix_sdk::encryption::identities::RequestVerificationError>,
+    >,
+{
+    use matrix_sdk::encryption::identities::RequestVerificationError as E;
+    let mut attempt = 0;
+    loop {
+        match f().await {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                let transport = matches!(&e, E::Sdk(matrix_sdk::Error::Http(h)) if h.as_client_api_error().is_none());
+                attempt += 1;
+                if !transport || attempt >= 3 {
+                    return Err(Error::chained(&e));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500 * attempt)).await;
+            }
+        }
     }
 }

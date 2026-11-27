@@ -26,3 +26,19 @@ pub(crate) fn http_builder() -> reqwest::ClientBuilder {
         None => b,
     }
 }
+
+/// The Matrix client's HTTP client on Android: trusted roots from [`roots`], idle connections
+/// closed after 30 s and TCP keep-alive, so the first request after the app wakes doesn't go out
+/// on a socket the system already closed. `None` elsewhere (the SDK's own client).
+pub(crate) fn mobile_http_client() -> Option<reqwest::Client> {
+    if !cfg!(target_os = "android") {
+        return None;
+    }
+    http_builder()
+        .user_agent(concat!("Accord/", env!("CARGO_PKG_VERSION")))
+        .pool_idle_timeout(std::time::Duration::from_secs(30))
+        .tcp_keepalive(std::time::Duration::from_secs(15))
+        .build()
+        .inspect_err(|e| tracing::warn!("HTTP client: {e}"))
+        .ok()
+}

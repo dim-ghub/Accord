@@ -44,6 +44,22 @@ impl Error {
     pub(crate) fn other(e: impl std::fmt::Display) -> Self {
         Self::Other(e.to_string())
     }
+
+    /// An error with its causes ("error sending request: …: connection reset"): transport
+    /// errors say what actually went wrong only further down the chain.
+    pub(crate) fn chained(e: &(dyn std::error::Error + 'static)) -> Self {
+        let mut text = e.to_string();
+        let mut cause = e.source();
+        while let Some(c) = cause {
+            let more = c.to_string();
+            if !text.contains(&more) {
+                text.push_str(": ");
+                text.push_str(&more);
+            }
+            cause = c.source();
+        }
+        Self::Other(text)
+    }
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
