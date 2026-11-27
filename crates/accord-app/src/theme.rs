@@ -336,6 +336,13 @@ pub fn edge_fades(bg: ColorRole, (above, below): (f32, f32)) -> [gpui::Div; 2] {
     [fade(above, 180.).top_0(), fade(below, 0.).bottom_0()]
 }
 
+/// [`edge_fades`] for a container with rounded corners: clipping is rectangular, so the fades
+/// take the container's `radius` themselves rather than spilling past its corners.
+pub fn edge_fades_rounded(bg: ColorRole, overflow: (f32, f32), radius: f32) -> [gpui::Div; 2] {
+    let [top, bottom] = edge_fades(bg, overflow);
+    [top.rounded_t(px(radius)), bottom.rounded_b(px(radius))]
+}
+
 /// The monospace family the UI kit found installed (code blocks, recovery keys).
 pub fn mono_font(cx: &App) -> SharedString {
     gpui_kit::component::Theme::global(cx).mono_font_family.clone()

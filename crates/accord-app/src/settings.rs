@@ -2061,7 +2061,7 @@ impl Render for SettingsView {
                                     // last row scroll fully into view.
                                     .child(div().h(px(24.)).flex_none()),
                             )
-                            .children(edge_fades(SURFACE, scroll_overflow(&self.page_scroll))),
+                            .children(edge_fades_rounded(SURFACE, scroll_overflow(&self.page_scroll), 28.)),
                     ),
             )
             .children(key_dialog)
