@@ -87,3 +87,14 @@ pub fn system_palette() -> Option<(u32, gpui_kit_material::color::dynamic::Varia
     }
     None
 }
+
+/// Android: keep the app running in the background (a foreground service with a quiet
+/// notification) while something can't wait, such as verifying this device from another app.
+/// Nothing on desktops.
+pub fn keep_alive(on: bool) {
+    #[cfg(target_os = "android")]
+    if let Err(e) = gpui_mobile::android::jni::call_app_lifecycle("dev.accord.KeepAliveService", on) {
+        tracing::warn!("keep alive: {e}");
+    }
+    let _ = on;
+}

@@ -131,6 +131,13 @@ impl AccountManager {
     }
 
     /// Accounts in rail order.
+    /// Every account: retry sync now (the app came back to the foreground).
+    pub async fn wake_sync(&self) {
+        for a in self.accounts() {
+            a.wake_sync().await;
+        }
+    }
+
     pub fn accounts(&self) -> Vec<Arc<Account>> {
         let mut v: Vec<_> = self.accounts.read().unwrap().values().cloned().collect();
         v.sort_by_key(|a| a.meta().order);

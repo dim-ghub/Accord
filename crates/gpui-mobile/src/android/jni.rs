@@ -1509,3 +1509,25 @@ pub fn system_theme_overlay() -> Result<Option<String>, String> {
         Ok(Some(get_string(env, &value)))
     })
 }
+
+/// Call `class.start(Context)` or `class.stop(Context)` on an app class (dot notation), with
+/// the activity as the context. For app helpers such as a foreground service.
+pub fn call_app_lifecycle(class_name: &str, start: bool) -> Result<(), String> {
+    with_env(|env| {
+        let act = activity(env)?;
+        let class = find_app_class(env, class_name)?;
+        let name = if start { jni::jni_str!("start") } else { jni::jni_str!("stop") };
+        let res = env.call_static_method(
+            &class,
+            name,
+            jni::jni_sig!("(Landroid/content/Context;)V"),
+            &[JValue::Object(&act)],
+        );
+        if let Err(e) = res {
+            env.exception_describe();
+            env.exception_clear();
+            return Err(format!("{class_name}: {e}"));
+        }
+        Ok(())
+    })
+}

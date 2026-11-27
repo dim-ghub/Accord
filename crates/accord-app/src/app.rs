@@ -325,6 +325,16 @@ impl AppView {
         })
         .detach();
 
+        // Back in front (phones unfreeze us; desktops after sleep): sync right away rather than
+        // after a retry's wait.
+        cx.observe_window_activation(window, |this, window, _| {
+            if window.is_window_active() {
+                let mgr = this.mgr.clone();
+                this.rt.spawn(async move { mgr.wake_sync().await });
+            }
+        })
+        .detach();
+
         // Verification prompts from backend tasks.
         let (verify_tx, mut verify_rx) = mpsc::unbounded::<VerifyMsg>();
         cx.spawn(async move |this, cx| {
@@ -333,6 +343,8 @@ impl AppView {
                     .update(cx, |t, cx| {
                         match m {
                             VerifyMsg::Stage(label, stage) => {
+                                // Phones: stay alive while switching to the other app to verify.
+                                crate::os::keep_alive(!matches!(stage, VerifyStage::Finished(_)));
                                 t.verify = Some(VerifyPrompt { label, stage, answer: None, want_sas: None });
                                 t.verify_open = true;
                             }

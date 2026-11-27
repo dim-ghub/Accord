@@ -106,6 +106,8 @@ pub struct Account {
     member_queue: Mutex<Option<tokio::sync::mpsc::UnboundedSender<OwnedRoomId>>>,
     /// The server answered a link preview with "unrecognized": it has none, so stop asking.
     pub(crate) no_url_previews: std::sync::atomic::AtomicBool,
+    /// Cuts a sync retry's wait short (the app came back to the foreground).
+    wake: Arc<tokio::sync::Notify>,
     notification_modes: Mutex<HashMap<OwnedRoomId, RoomNotificationMode>>,
     spaces: tokio::sync::OnceCell<SpaceService>,
     profile: Mutex<(Option<String>, Option<String>)>,
@@ -160,6 +162,7 @@ impl Account {
             probe_queue: Mutex::new(None),
             member_queue: Mutex::new(None),
             no_url_previews: std::sync::atomic::AtomicBool::new(false),
+            wake: Arc::new(tokio::sync::Notify::new()),
             notification_modes: Default::default(),
             spaces: Default::default(),
             profile: Default::default(),
@@ -250,6 +253,18 @@ impl Account {
             order: m.order,
             override_: m.notifications,
             enabled: m.enabled,
+        }
+    }
+
+    /// The app is in front again: retry a failed or offline sync now instead of after its wait,
+    /// and restart a sliding sync the system stopped while the app was frozen.
+    pub async fn wake_sync(&self) {
+        self.wake.notify_waiters();
+        if let Some(s) = self.sync_service.lock().await.clone() {
+            use matrix_sdk_ui::sync_service::State;
+            if !matches!(s.state().get(), State::Running) {
+                s.start().await;
+            }
         }
     }
 
@@ -374,7 +389,11 @@ impl Account {
                         if let SyncState::Error(e) = &state {
                             me.set_state(AccountState::Error(e.to_string()));
                         }
-                        tokio::time::sleep(backoff).await;
+                        let wake = me.wake.clone();
+                        tokio::select! {
+                            _ = tokio::time::sleep(backoff) => {}
+                            _ = wake.notified() => {}
+                        }
                         backoff = (backoff * 2).min(Duration::from_secs(120));
                         if let Some(s) = me.sync_service.lock().await.clone() {
                             s.start().await;
@@ -438,8 +457,12 @@ impl Account {
                         let network = !deserialization
                             && matches!(e, matrix_sdk::Error::Http(ref h) if h.as_client_api_error().is_none());
                         me.set_state(if network { AccountState::Offline } else { AccountState::Error(e.to_string()) });
+                        let wake = me.wake.clone();
                         drop(me);
-                        tokio::time::sleep(backoff).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(backoff) => {}
+                            _ = wake.notified() => {}
+                        }
                         backoff = (backoff * 2).min(Duration::from_secs(60));
                     }
                 }
