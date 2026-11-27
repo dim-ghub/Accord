@@ -679,7 +679,7 @@ impl ChatView {
                         .p(px(12.))
                         .rounded(px(12.))
                         .bg(c(SURFACE_HIER))
-                        .font_family("monospace")
+                        .font_family(crate::theme::mono_font(cx))
                         .text_size(px(12.))
                         .child(json),
                 )

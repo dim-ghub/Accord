@@ -104,6 +104,8 @@ pub struct Account {
     probe_queue: Mutex<Option<tokio::sync::mpsc::UnboundedSender<OwnedRoomId>>>,
     /// Rooms whose member list to load, so they can be named after people (see `refresh_room`).
     member_queue: Mutex<Option<tokio::sync::mpsc::UnboundedSender<OwnedRoomId>>>,
+    /// The server answered a link preview with "unrecognized": it has none, so stop asking.
+    pub(crate) no_url_previews: std::sync::atomic::AtomicBool,
     notification_modes: Mutex<HashMap<OwnedRoomId, RoomNotificationMode>>,
     spaces: tokio::sync::OnceCell<SpaceService>,
     profile: Mutex<(Option<String>, Option<String>)>,
@@ -157,6 +159,7 @@ impl Account {
             bridges: Mutex::new(bridges),
             probe_queue: Mutex::new(None),
             member_queue: Mutex::new(None),
+            no_url_previews: std::sync::atomic::AtomicBool::new(false),
             notification_modes: Default::default(),
             spaces: Default::default(),
             profile: Default::default(),

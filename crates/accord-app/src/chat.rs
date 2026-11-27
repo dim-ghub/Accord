@@ -181,6 +181,9 @@ pub struct ChatView {
     /// The bubble corners (top-left, top-right, bottom-right, bottom-left) of the message being
     /// rendered, and whether it is yours: media takes the same shape as text bubbles.
     body_shape: ([f32; 4], bool),
+    /// Videos without a thumbnail of their own: their first frame, once grabbed (`None` while
+    /// grabbing or when it can't be).
+    video_frames: HashMap<String, Option<Arc<gpui::RenderImage>>>,
     avatars: Entity<AvatarStore>,
     mgr: Arc<AccountManager>,
     rt: Handle,
@@ -600,6 +603,7 @@ impl ChatView {
             load_requested: Default::default(),
             flash: None,
             body_shape: ([20.; 4], false),
+            video_frames: HashMap::new(),
             typing: Vec::new(),
             identity_warnings: Vec::new(),
             presence: None,
@@ -1176,7 +1180,8 @@ impl ChatView {
                                 this.lightbox = Some((image2.clone(), name.clone(), full.clone(), room2.clone()));
                                 cx.notify();
                             }))
-                            .child(img(image.clone()).w(px(dw)).h(px(dh)))
+                            // Images aren't clipped by their parent's corners: round them too.
+                            .child(shaped(img(image.clone()).w(px(dw)).h(px(dh)), corners))
                     }
                     Some(ImageSlot::Failed) => frame
                         .flex()
@@ -2200,9 +2205,18 @@ impl Render for ChatView {
                 .child(e.clone())
                 .into_any_element()
         } else {
-            list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_item(ix, window, cx)))
+            div()
                 .flex_1()
-                .pb(px(8.))
+                .min_h(px(0.))
+                .relative()
+                .flex()
+                .flex_col()
+                .child(
+                    list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_item(ix, window, cx)))
+                        .flex_1()
+                        .pb(px(8.)),
+                )
+                .children(edge_fades(BG, list_overflow(&self.list)))
                 .into_any_element()
         };
 

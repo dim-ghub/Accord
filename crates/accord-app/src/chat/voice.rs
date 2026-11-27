@@ -333,6 +333,14 @@ impl ChatView {
             Some(super::ImageSlot::Ready(i)) => Some(i.clone()),
             _ => None,
         };
+        // No thumbnail from the sender (common for bridged videos), or it wouldn't load: use
+        // the video's first frame.
+        let no_thumb = thumb.is_none() || matches!(self.images.get(&thumb_key), Some(super::ImageSlot::Failed));
+        if no_thumb && crate::video::available() && !self.video_frames.contains_key(&key) {
+            self.grab_first_frame(key.clone(), source.clone(), room.clone(), cx);
+        }
+        let first_frame = self.video_frames.get(&key).cloned().flatten();
+        let corners = self.body_shape.0;
         let (n, s, r) = (name.clone(), source.clone(), room.clone());
         div()
             .id(SharedString::from(format!("video-{key}")))
@@ -345,7 +353,14 @@ impl ChatView {
             .bg(gpui::rgb(0x111111))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.open_video(n.clone(), s.clone(), r.clone(), cx)))
-            .children(image.map(|i| gpui::img(i).w(px(dw)).h(px(dh))))
+            // Images aren't clipped by their parent's corners: round them too.
+            .map(|d| match (image, first_frame) {
+                (Some(i), _) => d.child(super::shaped(gpui::img(i).w(px(dw)).h(px(dh)), corners)),
+                (None, Some(f)) => {
+                    d.child(super::shaped(gpui::img(gpui::ImageSource::Render(f)).w(px(dw)).h(px(dh)), corners))
+                }
+                _ => d,
+            })
             .child(
                 div().absolute().inset_0().flex().items_center().justify_center().child(
                     div()
@@ -372,6 +387,33 @@ impl ChatView {
                     .child(fmt_time(d))
             }))
             .into_any_element()
+    }
+
+    /// Download a video (once; kept in the temp folder) and decode its first frame for the tile.
+    fn grab_first_frame(&mut self, key: String, source: MediaSource, room: RoomKey, cx: &mut Context<Self>) {
+        self.video_frames.insert(key.clone(), None);
+        let (tx, rx) = oneshot::channel::<Result<crate::video::Frame, String>>();
+        let mgr = self.mgr.clone();
+        self.rt.spawn(async move {
+            let res = async {
+                let path = download_video(&mgr, &room, source).await?;
+                tokio::task::spawn_blocking(move || crate::video::first_frame(&path))
+                    .await
+                    .map_err(|e| e.to_string())?
+            }
+            .await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(f)) = rx.await else { return };
+            let Some(buf) = image::RgbaImage::from_raw(f.width, f.height, f.bgra) else { return };
+            let render = std::sync::Arc::new(gpui::RenderImage::new(smallvec::smallvec![image::Frame::new(buf)]));
+            let _ = this.update(cx, |this, cx| {
+                this.video_frames.insert(key, Some(render));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn open_video(&mut self, name: String, source: MediaSource, room: RoomKey, cx: &mut Context<Self>) {
@@ -411,17 +453,7 @@ impl ChatView {
         let (tx, rx) = oneshot::channel::<Result<std::path::PathBuf, String>>();
         let mgr = self.mgr.clone();
         self.rt.spawn(async move {
-            let res = async {
-                let a = mgr.account(&room.account).map_err(|e| e.to_string())?;
-                let bytes = a.media_source(source, None).await.map_err(|e| e.to_string())?;
-                // GStreamer reads from a file; keep one per video, replaced next time.
-                let dir = std::env::temp_dir().join("accord-video");
-                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                let path = dir.join(format!("{:x}", seahash(&bytes)));
-                std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-                Ok(path)
-            }
-            .await;
+            let res = download_video(&mgr, &room, source).await;
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
@@ -580,4 +612,21 @@ fn seahash(bytes: &[u8]) -> u64 {
     bytes.len().hash(&mut h);
     bytes[..bytes.len().min(65_536)].hash(&mut h);
     h.finish()
+}
+
+/// A video's bytes in a file of the temp folder (GStreamer reads files), named by content.
+async fn download_video(
+    mgr: &std::sync::Arc<accord_core::AccountManager>,
+    room: &RoomKey,
+    source: MediaSource,
+) -> Result<std::path::PathBuf, String> {
+    let a = mgr.account(&room.account).map_err(|e| e.to_string())?;
+    let bytes = a.media_source(source, None).await.map_err(|e| e.to_string())?;
+    let dir = std::env::temp_dir().join("accord-video");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{:x}", seahash(&bytes)));
+    if !path.exists() {
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(path)
 }

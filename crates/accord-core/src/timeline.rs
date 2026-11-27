@@ -423,7 +423,22 @@ impl Account {
     /// The homeserver's preview of a web link.
     pub async fn url_preview(&self, url: &str) -> Result<UrlPreview> {
         use matrix_sdk::ruma::api::client::authenticated_media::get_media_preview::v1::Request;
-        let res = self.client.send(Request::new(url.to_owned())).await?;
+        use std::sync::atomic::Ordering;
+        if self.no_url_previews.load(Ordering::Relaxed) {
+            return Ok(UrlPreview::default());
+        }
+        let res = match self.client.send(Request::new(url.to_owned())).await {
+            Ok(r) => r,
+            Err(e) => {
+                let unsupported = e.as_client_api_error().is_some_and(|c| {
+                    matches!(c.error_kind(), Some(matrix_sdk::ruma::api::error::ErrorKind::Unrecognized))
+                });
+                if unsupported {
+                    self.no_url_previews.store(true, Ordering::Relaxed);
+                }
+                return Err(e.into());
+            }
+        };
         let Some(data) = res.data else { return Ok(UrlPreview::default()) };
         let v: serde_json::Value = serde_json::from_str(data.get()).unwrap_or_default();
         let s = |k: &str| v[k].as_str().map(ToOwned::to_owned).filter(|s| !s.is_empty());

@@ -1171,8 +1171,8 @@ impl AppView {
             return;
         }
         let account = self.panel_account().map(|a| a.meta.id);
-        let (mgr, rt, avatars) = (self.mgr.clone(), self.rt.clone(), self.avatars.clone());
-        let view = cx.new(|cx| SettingsView::new(mgr, rt, avatars, account, window, cx));
+        let (mgr, rt) = (self.mgr.clone(), self.rt.clone());
+        let view = cx.new(|cx| SettingsView::new(mgr, rt, account, window, cx));
         let sub = cx.subscribe_in(&view, window, |this, _, ev: &SettingsEvent, window, cx| match ev {
             SettingsEvent::Close => {
                 this.settings = None;
@@ -1726,7 +1726,8 @@ impl AppView {
             let (bg, fg) = avatar_roles(s.key.room.as_str());
             let image = self.avatars.update(cx, |a, cx| a.get(s.key.account, s.avatar_url.as_deref(), cx));
             let key = s.key.clone();
-            rail = rail.child(self.rail_button(
+            let menu = self.space_menu(s, cx);
+            let button = self.rail_button(
                 format!("rail-space-{}", s.key).into(),
                 s.name.clone().into(),
                 ((c(bg), c(fg)), (c(ColorRole::SECONDARY_CONTAINER), c(ColorRole::ON_SECONDARY_CONTAINER))),
@@ -1739,7 +1740,14 @@ impl AppView {
                 move |this, _, cx| this.select_server(Server::Space(key.clone()), cx),
                 window,
                 cx,
-            ));
+            );
+            // Right-click: the space's own actions.
+            rail = rail.child(
+                div()
+                    .relative()
+                    .child(MaterialContextMenu::new(SharedString::from(format!("space-menu-{}", s.key)), menu))
+                    .child(button),
+            );
         }
 
         rail.child(div().flex_1()).child(self.rail_button(
@@ -2069,6 +2077,56 @@ impl AppView {
         }
     }
 
+    /// A rail space's right-click menu: read everything in it, its details, its link, leave it.
+    fn space_menu(
+        &self,
+        s: &SpaceEntry,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&mut Window, &mut gpui::App) -> MaterialMenu + 'static {
+        let (mgr, rt, key) = (self.mgr.clone(), self.rt.clone(), s.key.clone());
+        let link =
+            format!("https://matrix.to/#/{}", s.canonical_alias.clone().unwrap_or_else(|| s.key.room.to_string()));
+        let this = cx.entity().downgrade();
+        move |_, _| {
+            let (mgr2, rt2, k1, k2, k3) = (mgr.clone(), rt.clone(), key.clone(), key.clone(), key.clone());
+            let (t1, t2, link) = (this.clone(), this.clone(), link.clone());
+            let mgr3 = mgr.clone();
+            MaterialMenu::new(SharedString::from(format!("space-menu-items-{key}")))
+                .width(220.)
+                .item(MaterialMenuItem::new(tr("Mark all as read")).leading(icon("done_all", 20., ON_VAR)).on_click(
+                    move |_, _, _| {
+                        let rooms =
+                            mgr2.inbox().snapshot(&InboxFilter { space: Some(k1.clone()), ..Default::default() });
+                        for r in rooms.into_iter().filter(|r| r.has_unread()) {
+                            run_room_action(&mgr2, &rt2, r.key, RoomAction::MarkRead);
+                        }
+                    },
+                ))
+                .item(MaterialMenuItem::new(tr("Space details")).leading(icon("info", 20., ON_VAR)).on_click(
+                    move |_, window, cx| {
+                        let _ = t1.update(cx, |this, cx| {
+                            this.select_server(Server::Space(k2.clone()), cx);
+                            this.on_chat_event(&ChatEvent::ToggleInfo(k2.clone()), window, cx);
+                        });
+                    },
+                ))
+                .item(
+                    MaterialMenuItem::new(tr("Copy link"))
+                        .leading(icon("link", 20., ON_VAR))
+                        .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()))),
+                )
+                .item(MaterialMenuItem::new(tr("Leave space")).leading(icon("logout", 20., ON_VAR)).on_click(
+                    move |_, _, cx| {
+                        let Some(summary) = mgr3.inbox().get(&k3) else { return };
+                        let _ = t2.update(cx, |this, cx| {
+                            this.confirm_leave = Some(summary);
+                            cx.notify();
+                        });
+                    },
+                ))
+        }
+    }
+
     /// A titled M3 Expressive segmented group: rows 2 px apart, outer corners rounded.
     /// The room list's entries for the current view and filter.
     fn build_panel_items(&self) -> Vec<PanelItem> {
@@ -2271,7 +2329,10 @@ impl AppView {
                 },
             )
         }));
-        let list = list.relative().child(div().absolute().bottom(px(12.)).right(px(12.)).child(filter_fab));
+        let list = list
+            .relative()
+            .children(edge_fades(SURFACE, list_overflow(&self.panel_list)))
+            .child(div().absolute().bottom(px(12.)).right(px(12.)).child(filter_fab));
 
         let reconnect = match &self.server {
             Server::Bridge(p) if self.bridge_states.get(p).is_some_and(|s| !s.ok()) => Some(p.clone()),
@@ -3013,39 +3074,46 @@ impl Render for AppView {
             .when_some(self.create.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(v))
             .when_some(self.verify.as_ref(), |d, v| d.child(self.render_verify(v, cx)))
             // Settings: a window-sized dialog over a scrim; click outside (or ×) to close.
+            // Deferred above everything else in the window (tooltips, cards and popups the
+            // conversation draws above itself), so nothing paints through the dialog.
             .when_some(self.settings.as_ref().map(|(v, _)| v.clone()), |d, v| {
                 d.child(
-                    div()
-                        .id("settings-scrim")
-                        .absolute()
-                        .inset_0()
-                        .bg(gpui::rgba(0x00000052))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings = None;
-                            this.refresh(cx);
-                        }))
-                        .child(enter_overlay(
-                            div()
-                                .id("settings-dialog")
-                                .when(!compact, |d| {
-                                    d.w(px(1180.))
-                                        .h(px(800.))
-                                        .max_w(gpui::relative(0.96))
-                                        .max_h(gpui::relative(0.94))
-                                        .rounded(px(32.))
-                                })
-                                .when(compact, |d| d.size_full())
-                                .overflow_hidden()
-                                .shadow(gpui_kit_material::tokens::elevation::level3())
-                                // Clicks inside the dialog stay inside it.
-                                .on_click(|_, _, cx| cx.stop_propagation())
-                                .child(v),
-                            "settings-dialog",
-                            16.,
-                        )),
+                    gpui::deferred(
+                        div()
+                            .id("settings-scrim")
+                            .absolute()
+                            .inset_0()
+                            // Nothing under the scrim reacts to the pointer (no stray tooltips).
+                            .occlude()
+                            .bg(gpui::rgba(0x00000052))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings = None;
+                                this.refresh(cx);
+                            }))
+                            .child(enter_overlay(
+                                div()
+                                    .id("settings-dialog")
+                                    .when(!compact, |d| {
+                                        d.w(px(1180.))
+                                            .h(px(800.))
+                                            .max_w(gpui::relative(0.96))
+                                            .max_h(gpui::relative(0.94))
+                                            .rounded(px(32.))
+                                    })
+                                    .when(compact, |d| d.size_full())
+                                    .overflow_hidden()
+                                    .shadow(gpui_kit_material::tokens::elevation::level3())
+                                    // Clicks inside the dialog stay inside it.
+                                    .on_click(|_, _, cx| cx.stop_propagation())
+                                    .child(v),
+                                "settings-dialog",
+                                16.,
+                            )),
+                    )
+                    .with_priority(10),
                 )
             })
             .children(self.closing.iter().cloned())

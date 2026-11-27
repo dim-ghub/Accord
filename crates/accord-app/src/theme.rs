@@ -301,3 +301,42 @@ impl<E: gpui::StatefulInteractiveElement + Styled> Accessible for E {}
 pub fn is_compact(window: &gpui::Window) -> bool {
     window.viewport_size().width < px(640.)
 }
+
+/// How far past each edge a scrolling list's content goes: (above the top, below the bottom).
+pub fn list_overflow(list: &gpui::ListState) -> (f32, f32) {
+    let above = f32::from(-list.scroll_px_offset_for_scrollbar().y).max(0.);
+    let max = f32::from(list.max_offset_for_scrollbar().y);
+    (above, (max - above).max(0.))
+}
+
+/// The same for a scrolling div's handle.
+pub fn scroll_overflow(handle: &gpui::ScrollHandle) -> (f32, f32) {
+    let above = f32::from(-handle.offset().y).max(0.);
+    let max = f32::from(handle.max_offset().y);
+    (above, (max - above).max(0.))
+}
+
+/// Content fading into the background at a scrolling list's top and bottom edges: two gradient
+/// overlays in `bg` for a `relative()` container. Each edge's fade grows with how much is hidden
+/// past it, so a list at rest at the top has no fade there. They don't take the pointer.
+pub fn edge_fades(bg: ColorRole, (above, below): (f32, f32)) -> [gpui::Div; 2] {
+    const SIZE: f32 = 28.;
+    let fade = |hidden: f32, angle: f32| {
+        let solid = c(bg);
+        let strength = (hidden / SIZE).clamp(0., 1.);
+        let from = Rgba { a: solid.a * strength, ..solid };
+        let clear = Rgba { a: 0., ..solid };
+        div().absolute().left_0().right_0().h(px(SIZE)).bg(gpui::linear_gradient(
+            angle,
+            gpui::linear_color_stop(from, 0.),
+            gpui::linear_color_stop(clear, 1.),
+        ))
+    };
+    // A gradient's angle points from its first stop to its second: 180° runs top to bottom.
+    [fade(above, 180.).top_0(), fade(below, 0.).bottom_0()]
+}
+
+/// The monospace family the UI kit found installed (code blocks, recovery keys).
+pub fn mono_font(cx: &App) -> SharedString {
+    gpui_kit::component::Theme::global(cx).mono_font_family.clone()
+}

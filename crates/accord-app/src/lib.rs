@@ -83,6 +83,9 @@ impl Boot {
         }
         gpui_kit::init(cx);
         gpui_kit_material::init(cx);
+        // Text without a type role uses the bundled Roboto too (not ".SystemUIFont", which
+        // Linux has no font for).
+        gpui_kit::component::Theme::global_mut(cx).font_family = "Roboto".into();
         // Material 3 Expressive, generated from the chosen accent; dark, light or the system's.
         let dark = self.prefs.dark(cx);
         let mode = if dark { gpui_kit::component::ThemeMode::Dark } else { gpui_kit::component::ThemeMode::Light };

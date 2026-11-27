@@ -15,6 +15,10 @@ pub fn available() -> bool {
     false
 }
 
+pub fn first_frame(_path: &Path) -> Result<Frame, String> {
+    Err("video isn't available on this platform".into())
+}
+
 impl VideoPlayer {
     pub fn open(_path: &Path) -> Result<Self, String> {
         Err("video playback isn't available on this platform".into())

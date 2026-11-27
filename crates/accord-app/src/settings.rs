@@ -62,7 +62,9 @@ struct AccountData {
 
 pub struct SettingsView {
     mgr: Arc<AccountManager>,
-    avatars: Entity<crate::avatars::AvatarStore>,
+    /// The section list's and the page's scroll positions (for their edge fades).
+    nav_scroll: gpui::ScrollHandle,
+    page_scroll: gpui::ScrollHandle,
     rt: Handle,
     section: Section,
     accounts: Vec<AccountSummary>,
@@ -98,7 +100,6 @@ impl SettingsView {
     pub fn new(
         mgr: Arc<AccountManager>,
         rt: Handle,
-        avatars: Entity<crate::avatars::AvatarStore>,
         account: Option<AccountId>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -107,7 +108,8 @@ impl SettingsView {
         let account = account.or_else(|| accounts.first().map(|a| a.meta.id));
         let input = |cx: &mut Context<Self>, window: &mut Window| cx.new(|cx| InputState::new(window, cx));
         let mut this = Self {
-            avatars,
+            nav_scroll: gpui::ScrollHandle::new(),
+            page_scroll: gpui::ScrollHandle::new(),
             rt,
             section: Section::Accounts,
             accounts,
@@ -251,15 +253,9 @@ impl SettingsView {
                 AccountState::Disabled => "Paused",
                 AccountState::Error(_) => "Error",
             };
-            // Your picture on that account, when it has one.
-            let picture = self
-                .avatars
-                .update(cx, |s, cx| s.get(id, a.avatar_url.as_deref(), cx))
-                .map(|i| gpui::img(i).size(px(40.)).rounded_full().into_any_element());
             rows.push(
                 Row::new(format!("acct-{id}"), a.meta.label.clone())
                     .tint("person", tint_for(a.meta.color))
-                    .picture(picture)
                     .desc(format!("{} · {status}", a.meta.user_id))
                     .selected(Some(id) == self.account)
                     .on_click(handler(cx, move |this, window, cx| {
@@ -1539,7 +1535,8 @@ impl SettingsView {
     fn render_nav(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let q = self.search.read(cx).value().trim().to_lowercase();
         let matches = |e: &NavEntry| q.is_empty() || [e.2, e.3, e.4].iter().any(|t| t.to_lowercase().contains(&q));
-        let mut list = div().id("settings-nav").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col();
+        let mut list =
+            div().id("settings-nav").size_full().overflow_y_scroll().track_scroll(&self.nav_scroll).flex().flex_col();
         let mut any = false;
         for (title, entries) in NAV {
             // The tray is a desktop thing.
@@ -1579,40 +1576,6 @@ impl SettingsView {
         if !any {
             list = list.child(desc_text("No settings match.").pl(px(16.)).pt(px(16.)));
         }
-        // Signing out sits apart, in the error colour.
-        if q.is_empty() {
-            let label = self.summary().map(|a| a.meta.label.clone()).unwrap_or_default();
-            if let Some(id) = self.account {
-                list = list.child(div().h(px(24.)).flex_none()).child(nav_item(
-                    "nav-signout".into(),
-                    "logout",
-                    "Sign out",
-                    &if label.is_empty() {
-                        "Sign this account out and remove it".to_owned()
-                    } else {
-                        format!("Sign {label} out and remove it")
-                    },
-                    false,
-                    true,
-                    [true; 4],
-                    cx.listener(move |this, _, _, cx| {
-                        this.confirm = Some((
-                            "Sign this account out and remove it from Accord? Its local data is deleted. \
-                             Without a recovery key, encrypted history may be unreadable after you sign in again."
-                                .into(),
-                            Box::new(move |this, window, cx| {
-                                let mgr = this.mgr.clone();
-                                this.account = None;
-                                this.spawn_mgr("Signed out", window, cx, move || {
-                                    Box::pin(async move { mgr.remove(&id, true).await })
-                                });
-                            }),
-                        ));
-                        cx.notify();
-                    }),
-                ));
-            }
-        }
         // A trailing spacer: padding on a scrolling column isn't scrollable.
         let list = list.child(div().h(px(16.)).flex_none());
         div()
@@ -1632,7 +1595,14 @@ impl SettingsView {
                 )))
             }))
             .child(div().h(px(8.)))
-            .child(list)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .relative()
+                    .child(list)
+                    .children(edge_fades(BG, scroll_overflow(&self.nav_scroll))),
+            )
             .into_any_element()
     }
 }
@@ -1836,8 +1806,6 @@ struct Row {
     desc: Option<SharedString>,
     icon: Option<&'static str>,
     tint: Option<(&'static str, Tint)>,
-    /// A picture (an account's avatar) instead of an icon.
-    picture: Option<AnyElement>,
     trailing_text: Option<SharedString>,
     switch: Option<bool>,
     chevron: bool,
@@ -1853,7 +1821,6 @@ impl Row {
             desc: None,
             icon: None,
             tint: None,
-            picture: None,
             trailing_text: None,
             switch: None,
             chevron: false,
@@ -1912,20 +1879,13 @@ impl Row {
         self
     }
 
-    fn picture(mut self, picture: Option<AnyElement>) -> Self {
-        self.picture = picture;
-        self
-    }
-
     fn item(self) -> ListItem {
         let mut item =
             ListItem::new(self.id, tr(&self.title)).container(ColorRole::SURFACE_CONTAINER).selected(self.selected);
         if let Some(d) = self.desc {
             item = item.supporting(tr(&d));
         }
-        if let Some(p) = self.picture {
-            item = item.leading(ListLeading::Image(Some(p)));
-        } else if let Some((name, tint)) = self.tint {
+        if let Some((name, tint)) = self.tint {
             item = item.leading(ListLeading::Tinted(sym(name), tint, 40.));
         } else if let Some(name) = self.icon {
             item = item.leading(ListLeading::Icon(sym(name)));
@@ -2001,7 +1961,7 @@ impl Render for SettingsView {
                 .headline(tr("Your recovery key"))
                 .supporting_text(tr("Keep it somewhere safe, like a password manager. It unlocks your encrypted history on new devices."))
                 .content(
-                    div().mx(px(24.)).p(px(12.)).rounded(px(12.)).bg(c(SURFACE_HIER)).font_family("monospace").text_size(px(15.)).child(key),
+                    div().mx(px(24.)).p(px(12.)).rounded(px(12.)).bg(c(SURFACE_HIER)).font_family(crate::theme::mono_font(cx)).text_size(px(15.)).child(key),
                 )
                 .action(MaterialButton::new("key-copy").variant(ButtonVariant::Text).child(tr("Copy")).on_click(move |_, _, cx| {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()))
@@ -2078,17 +2038,30 @@ impl Render for SettingsView {
                             ),
                     )
                     .child(
-                        div().flex_1().min_h(px(0.)).rounded(px(28.)).bg(c(SURFACE)).overflow_hidden().child(
-                            div()
-                                .id("settings-scroll")
-                                .size_full()
-                                .overflow_y_scroll()
-                                .children(notice)
-                                .child(enter(div().w_full().child(body), ("settings-page", self.section as usize), 12.))
-                                // Padding on a scrolling column isn't scrollable: a spacer lets the
-                                // last row scroll fully into view.
-                                .child(div().h(px(24.)).flex_none()),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .rounded(px(28.))
+                            .bg(c(SURFACE))
+                            .overflow_hidden()
+                            .relative()
+                            .child(
+                                div()
+                                    .id("settings-scroll")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.page_scroll)
+                                    .children(notice)
+                                    .child(enter(
+                                        div().w_full().child(body),
+                                        ("settings-page", self.section as usize),
+                                        12.,
+                                    ))
+                                    // Padding on a scrolling column isn't scrollable: a spacer lets the
+                                    // last row scroll fully into view.
+                                    .child(div().h(px(24.)).flex_none()),
+                            )
+                            .children(edge_fades(SURFACE, scroll_overflow(&self.page_scroll))),
                     ),
             )
             .children(key_dialog)
