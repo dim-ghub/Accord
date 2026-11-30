@@ -1,3 +1,4 @@
 /target
 *.swp
 /Accord-arm64.apk
+packaging/android/app/src/main/assets/fonts/NotoColorEmoji.ttf

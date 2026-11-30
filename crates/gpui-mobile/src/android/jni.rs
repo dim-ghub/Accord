@@ -1531,3 +1531,154 @@ pub fn call_app_lifecycle(class_name: &str, start: bool) -> Result<(), String> {
         Ok(())
     })
 }
+
+// ── Predictive back gestures (Android 13+/14+) ───────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackGesturePhase {
+    Started,
+    Progressed,
+    Cancelled,
+    Invoked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PredictiveBackEvent {
+    pub phase: BackGesturePhase,
+    pub progress: f32,
+    pub edge: i32,
+}
+
+static BACK_CALLBACK: parking_lot::Mutex<Option<Box<dyn Fn(PredictiveBackEvent) + Send>>> =
+    parking_lot::Mutex::new(None);
+static BACK_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Register a callback for Android predictive back gesture events.
+pub fn set_back_gesture_callback(cb: impl Fn(PredictiveBackEvent) + Send + 'static) {
+    *BACK_CALLBACK.lock() = Some(Box::new(cb));
+}
+
+fn dispatch_back(ev: PredictiveBackEvent) {
+    if let Some(cb) = BACK_CALLBACK.lock().as_ref() {
+        cb(ev);
+    }
+    if let Some(win) = platform().and_then(|p| p.primary_window()) {
+        win.request_frame();
+    }
+}
+
+/// Enable or disable the Android `OnBackInvokedCallback` on `GpuiActivity`.
+/// Deduplicated so JNI is only crossed when the state actually changes.
+pub fn set_back_callback_enabled(enabled: bool) {
+    use std::sync::atomic::Ordering;
+    let prev = BACK_ENABLED.swap(enabled, Ordering::Relaxed);
+    if prev == enabled {
+        return;
+    }
+    if let Err(e) = with_env(|env| {
+        let act = activity(env)?;
+        let res = env.call_method(
+            &act,
+            jni::jni_str!("setBackCallbackEnabled"),
+            jni::jni_sig!("(Z)V"),
+            &[JValue::Bool(enabled)],
+        );
+        if let Err(e) = res {
+            env.exception_describe();
+            env.exception_clear();
+            return Err(format!("setBackCallbackEnabled: {e}"));
+        }
+        Ok(())
+    }) {
+        log::warn!("set_back_callback_enabled({enabled}) failed: {e}");
+        BACK_ENABLED.store(prev, Ordering::Relaxed);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiActivity_nativeOnBackStarted(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    swipe_edge: jni::sys::jint,
+) {
+    dispatch_back(PredictiveBackEvent {
+        phase: BackGesturePhase::Started,
+        progress: 0.0,
+        edge: swipe_edge,
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiActivity_nativeOnBackProgressed(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    progress: jni::sys::jfloat,
+    swipe_edge: jni::sys::jint,
+) {
+    dispatch_back(PredictiveBackEvent {
+        phase: BackGesturePhase::Progressed,
+        progress: progress.clamp(0.0, 1.0),
+        edge: swipe_edge,
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiActivity_nativeOnBackCancelled(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) {
+    dispatch_back(PredictiveBackEvent {
+        phase: BackGesturePhase::Cancelled,
+        progress: 0.0,
+        edge: 0,
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiActivity_nativeOnBackInvoked(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) {
+    dispatch_back(PredictiveBackEvent {
+        phase: BackGesturePhase::Invoked,
+        progress: 1.0,
+        edge: 0,
+    });
+}
+
+// ── Horizontal panel swipe gestures ──────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwipePhase {
+    Moved,
+    Ended,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HorizontalSwipeEvent {
+    pub phase: SwipePhase,
+    /// Horizontal drag distance in logical dp (>0 = right, <0 = left).
+    pub dx: f32,
+    /// Horizontal velocity in logical dp/sec.
+    pub velocity_x: f32,
+    /// Logical window width in dp.
+    pub width: f32,
+}
+
+static SWIPE_CALLBACK: parking_lot::Mutex<Option<Box<dyn Fn(HorizontalSwipeEvent) + Send>>> =
+    parking_lot::Mutex::new(None);
+
+/// Register a callback for horizontal panel swipe gestures recognized from touch input.
+pub fn set_horizontal_swipe_callback(cb: impl Fn(HorizontalSwipeEvent) + Send + 'static) {
+    *SWIPE_CALLBACK.lock() = Some(Box::new(cb));
+}
+
+pub(crate) fn dispatch_horizontal_swipe(ev: HorizontalSwipeEvent) {
+    if let Some(cb) = SWIPE_CALLBACK.lock().as_ref() {
+        cb(ev);
+    }
+    if let Some(win) = platform().and_then(|p| p.primary_window()) {
+        win.request_frame();
+    }
+}

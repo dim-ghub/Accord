@@ -7,7 +7,7 @@ use matrix_sdk::{
         recovery::RecoveryState,
         verification::{SasState, SasVerification, Verification, VerificationRequest, VerificationRequestState},
     },
-    ruma::UserId,
+    ruma::{events::key::verification::VerificationMethod, UserId},
 };
 use serde::{Deserialize, Serialize};
 
@@ -71,7 +71,21 @@ pub enum VerificationOutcome {
     },
 }
 
+/// Methods Accord actually supports: emoji comparison (SAS) and showing a QR code for another
+/// device to scan. Accord does not ship a camera QR scanner, so it omits `QrCodeScanV1` — that
+/// way two Accord devices immediately agree on SAS instead of waiting for each other to scan.
+fn supported_verification_methods() -> Vec<VerificationMethod> {
+    vec![VerificationMethod::SasV1, VerificationMethod::QrCodeShowV1, VerificationMethod::ReciprocateV1]
+}
+
 impl Account {
+    /// Accept an incoming verification request advertising only the methods Accord supports.
+    pub async fn accept_verification(&self, request: &VerificationRequest) -> Result<()> {
+        if !request.we_started() && !request.is_ready() && !request.is_done() && !request.is_cancelled() {
+            request.accept_with_methods(supported_verification_methods()).await.map_err(Error::other)?;
+        }
+        Ok(())
+    }
     /// Drive a verification request (ours or another device's) through emoji (SAS)
     /// verification. `confirm` is called once with the seven emojis and returns whether they
     /// match what the other device shows. UI-agnostic: the CLI prompts on stdin, the app shows
@@ -119,17 +133,21 @@ impl Account {
         }
     }
 
-    /// Like [`Self::run_verification`], also offering QR codes: `show_qr` gets a code for the
-    /// other device to scan; `want_sas` resolves when the person picks emoji comparison instead
-    /// (for requests we started); `confirm_scanned` asks whether the other device says the scan
-    /// worked.
-    pub async fn run_verification_with_qr<F, Fut, Q, W, C, CF>(
+    /// Like [`Self::run_verification`], also offering QR codes when the other device can scan
+    /// them: `show_qr` gets a code for the other device to scan; `want_sas` resolves when the
+    /// person picks emoji comparison instead; `confirm_scanned` asks whether the other device says
+    /// the scan worked; `cancel` cancels the flow when resolved.
+    ///
+    /// When the other device cannot scan QR codes (e.g. Accord ↔ Accord) or QR generation fails,
+    /// this automatically falls back to emoji (SAS) verification instead of stalling.
+    pub async fn run_verification_with_qr<F, Fut, Q, W, C, CF, X>(
         &self,
         request: VerificationRequest,
         mut confirm: F,
         mut show_qr: Q,
         want_sas: W,
         mut confirm_scanned: C,
+        cancel: X,
     ) -> Result<VerificationOutcome>
     where
         F: FnMut(Vec<SasEmoji>) -> Fut,
@@ -138,23 +156,42 @@ impl Account {
         W: std::future::Future<Output = ()>,
         C: FnMut() -> CF,
         CF: std::future::Future<Output = bool>,
+        X: std::future::Future<Output = ()>,
     {
         use matrix_sdk::encryption::verification::QrVerificationState;
-        if !request.we_started() && !request.is_ready() && !request.is_done() && !request.is_cancelled() {
-            request.accept().await.map_err(Error::other)?;
-        }
+        self.accept_verification(&request).await?;
         let mut changes = request.changes();
         let mut state = request.state();
-        let mut qr_shown = false;
+        let mut ready_handled = false;
+        let mut fallback_sas: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
         let want_sas = want_sas.fuse();
-        futures_util::pin_mut!(want_sas);
+        let cancel = cancel.fuse();
+        futures_util::pin_mut!(want_sas, cancel);
         loop {
             match state {
-                VerificationRequestState::Ready { .. } if !qr_shown => {
-                    qr_shown = true;
-                    if let Ok(Some(qr)) = request.generate_qr_code().await {
-                        if let Ok(bytes) = qr.to_bytes() {
-                            show_qr(bytes);
+                VerificationRequestState::Ready { .. } if !ready_handled => {
+                    ready_handled = true;
+                    let they_can_scan = request
+                        .their_supported_methods()
+                        .is_some_and(|m| m.contains(&VerificationMethod::QrCodeScanV1));
+                    let mut showed_qr = false;
+                    if they_can_scan {
+                        if let Ok(Some(qr)) = request.generate_qr_code().await {
+                            if let Ok(bytes) = qr.to_bytes() {
+                                show_qr(bytes);
+                                showed_qr = true;
+                            }
+                        }
+                    }
+                    if !showed_qr {
+                        if request.we_started() {
+                            if let Some(sas) = request.start_sas().await.map_err(Error::other)? {
+                                return self.run_sas(sas, &mut confirm).await;
+                            }
+                        } else {
+                            // Give the requester a brief window to start SAS first; if it doesn't
+                            // (e.g. an older client), start SAS from our side.
+                            fallback_sas = Some(Box::pin(tokio::time::sleep(std::time::Duration::from_millis(600))));
                         }
                     }
                 }
@@ -201,11 +238,29 @@ impl Account {
                 }
                 _ => {}
             }
-            // Wait for the next state, or for the person to choose emoji instead of the QR code.
+            // Wait for the next state, user choosing emoji, fallback timer, or cancellation.
             let next = futures_util::select_biased! {
                 s = changes.next().fuse() => s,
+                _ = cancel => {
+                    let _ = request.cancel().await;
+                    return Ok(VerificationOutcome::Cancelled { reason: "Cancelled.".into() });
+                }
                 _ = want_sas => {
                     if request.we_started() || request.is_ready() {
+                        if let Some(sas) = request.start_sas().await.map_err(Error::other)? {
+                            return self.run_sas(sas, &mut confirm).await;
+                        }
+                    }
+                    continue;
+                }
+                _ = async {
+                    match &mut fallback_sas {
+                        Some(t) => t.as_mut().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                }.fuse() => {
+                    fallback_sas = None;
+                    if request.is_ready() {
                         if let Some(sas) = request.start_sas().await.map_err(Error::other)? {
                             return self.run_sas(sas, &mut confirm).await;
                         }
@@ -324,7 +379,7 @@ impl Account {
                 .map_err(Error::other)?
                 .ok_or_else(|| Error::Other("cross-signing is not set up for this account".into()))?,
         };
-        retry_transport(|| identity.request_verification()).await
+        retry_transport(|| identity.request_verification_with_methods(supported_verification_methods())).await
     }
 
     /// Ask another person to verify each other (emoji comparison, in your DM with them).
@@ -339,7 +394,7 @@ impl Account {
                 .map_err(Error::other)?
                 .ok_or_else(|| Error::Other("they haven't set up encryption keys yet".into()))?,
         };
-        retry_transport(|| identity.request_verification()).await
+        retry_transport(|| identity.request_verification_with_methods(supported_verification_methods())).await
     }
 
     /// Resolve a `BackendEvent::VerificationRequested`.

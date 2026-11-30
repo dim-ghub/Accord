@@ -67,8 +67,86 @@ struct Ringing {
     since: std::time::Instant,
 }
 
+/// Which panel is active in Lampcord-style 3-panel mobile navigation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MobilePanel {
+    /// Server / channel list (left panel).
+    Start,
+    /// Active conversation (center panel).
+    Center,
+    /// Room info or thread (right panel).
+    End,
+}
+
+/// 2nd-order damped harmonic oscillator spring matching Compose's `spring(dampingRatio, stiffness)`.
+#[derive(Clone, Copy, Debug)]
+struct SpringAnim {
+    value: f32,
+    velocity: f32,
+    target: f32,
+    damping: f32,
+    stiffness: f32,
+    last_tick: Option<std::time::Instant>,
+}
+
+impl SpringAnim {
+    fn new(initial: f32, damping: f32, stiffness: f32) -> Self {
+        Self { value: initial, velocity: 0.0, target: initial, damping, stiffness, last_tick: None }
+    }
+
+    fn snap(&mut self, v: f32) {
+        self.value = v;
+        self.target = v;
+        self.velocity = 0.0;
+        self.last_tick = None;
+    }
+
+    fn set_target(&mut self, target: f32) {
+        if (self.target - target).abs() > 0.0001 || (self.value - target).abs() > 0.0001 {
+            self.target = target;
+            if self.last_tick.is_none() {
+                self.last_tick = Some(std::time::Instant::now());
+            }
+        }
+    }
+
+    /// Advance the spring to `now`. Returns `true` while still moving (caller should request next frame).
+    fn step(&mut self, eps_val: f32, eps_vel: f32) -> bool {
+        let Some(prev) = self.last_tick else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        let total_dt = now.duration_since(prev).as_secs_f32().min(0.05);
+        self.last_tick = Some(now);
+        if total_dt <= 0.0 {
+            return true;
+        }
+        let c = 2.0 * self.damping * self.stiffness.sqrt();
+        let steps = ((total_dt * 240.0).ceil() as u32).clamp(1, 16);
+        let dt = total_dt / steps as f32;
+        for _ in 0..steps {
+            let a = -self.stiffness * (self.value - self.target) - c * self.velocity;
+            self.velocity += a * dt;
+            self.value += self.velocity * dt;
+        }
+        if (self.value - self.target).abs() < eps_val && self.velocity.abs() < eps_vel {
+            self.value = self.target;
+            self.velocity = 0.0;
+            self.last_tick = None;
+            false
+        } else {
+            true
+        }
+    }
+}
+
 enum VerifyStage {
+    /// Another device (or user) asked to verify with this device.
+    Incoming { other_user: Option<String> },
+    /// Waiting for the other device or user to accept our request.
     Waiting,
+    /// Accepted; starting the verification check.
+    Starting,
     /// Waiting, with a QR code the other device can scan.
     Qr(Vec<u8>),
     /// The other device scanned our code; does it say so?
@@ -83,13 +161,17 @@ struct VerifyPrompt {
     answer: Option<oneshot::Sender<bool>>,
     /// Switches from the QR code to comparing emojis.
     want_sas: Option<oneshot::Sender<()>>,
+    /// Cancels the in-flight verification request.
+    cancel: Option<oneshot::Sender<()>>,
 }
 
 enum VerifyMsg {
-    Stage(String, VerifyStage),
+    Incoming { label: String, other_user: Option<String>, accept: oneshot::Sender<bool> },
+    Stage(String, VerifyStage, Option<oneshot::Sender<()>>),
     Ask(Vec<SasEmoji>, oneshot::Sender<bool>),
     Qr(Vec<u8>, oneshot::Sender<()>),
     Scanned(oneshot::Sender<bool>),
+    Dismiss,
 }
 
 pub struct AppView {
@@ -137,9 +219,6 @@ pub struct AppView {
     settings: Option<(Entity<SettingsView>, Subscription)>,
     /// Beeper bridge states by protocol.
     bridge_states: std::collections::HashMap<String, accord_core::BridgeStatus>,
-    /// The tray icon, when the desktop has a tray.
-    #[cfg(all(target_os = "linux", not(target_os = "android")))]
-    tray: Option<ksni::Handle<crate::tray::AccordTray>>,
     space_children: std::collections::HashMap<RoomKey, Vec<SpaceEntry>>,
     /// Bumped on every rail selection, so the panel's content plays its entrance.
     nav_gen: u64,
@@ -161,6 +240,22 @@ pub struct AppView {
     /// Asking for who to chat with (or search for) on a network: protocol, search?, field.
     bridge_prompt: Option<(String, bool, Entity<gpui_kit::component::input::InputState>)>,
     pending_open: Option<RoomKey>,
+    /// Active panel in mobile 3-panel layout (Start = list, Center = chat, End = room info/thread).
+    mobile_panel: MobilePanel,
+    /// Expressive spring driving the horizontal panel offset (Lampcord: damping=0.85, stiffness=1200).
+    panel_spring: SpringAnim,
+    /// Whether the user is actively dragging the 3-panel container, and the offset when drag started.
+    panel_dragging: bool,
+    panel_drag_base: f32,
+    /// Vertical spring for fullscreen mobile Settings (Lampcord Phoenix: damping=0.78, stiffness=300).
+    /// `0.0` = fully open, `1.0` = offscreen bottom.
+    settings_spring: SpringAnim,
+    settings_closing: bool,
+    /// Live Android predictive back gesture progress (0.0..=1.0) and edge (0=left, 1=right).
+    back_progress: f32,
+    back_edge: i32,
+    /// Live horizontal drag offset while swiping Settings (dp).
+    swipe_dx: f32,
     demo: bool,
 }
 
@@ -215,23 +310,88 @@ impl AppView {
         })
         .detach();
 
-        // Phones: Escape (Android's back gesture arrives as Escape) steps back a pane, unless the
-        // conversation has something of its own to close first.
+        // Phones: Escape (older Android back button / hardware Escape) steps back a pane, unless
+        // the conversation has something of its own to close first.
         let weak = cx.entity().downgrade();
         cx.intercept_keystrokes(move |ev, window, cx| {
             if ev.keystroke.key != "escape" || !crate::theme::is_compact(window) {
                 return;
             }
+            let compact = crate::theme::is_compact(window);
             let _ = weak.update(cx, |this, cx| {
+                // Settings sits above everything else: always let Escape/Back step back inside it.
+                if this.settings.is_some() {
+                    if this.go_back(compact, window, cx) {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 let busy = this.chat.as_ref().is_some_and(|c| c.read(cx).has_transient())
                     || this.thread.as_ref().is_some_and(|(t, _)| t.read(cx).has_transient())
                     || this.quick.is_some()
                     || this.login.is_some()
                     || this.create.is_some();
-                if !busy && this.go_back(cx) {
+                if !busy && this.go_back(compact, window, cx) {
                     cx.stop_propagation();
                 }
             });
+        })
+        .detach();
+
+        // Android 13+/14+ predictive back gesture stream (coalesced to 1 UI update per frame).
+        let mut back_rx = crate::os::subscribe_back();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(mut ev) = back_rx.next().await {
+                while let Ok(next) = back_rx.try_recv() {
+                    let terminal = matches!(next.phase, crate::os::BackPhase::Invoked | crate::os::BackPhase::Cancelled);
+                    ev = next;
+                    if terminal {
+                        break;
+                    }
+                }
+                let alive = this.update_in(cx, |t, window, cx| {
+                    let compact = crate::theme::is_compact(window);
+                    match ev.phase {
+                        crate::os::BackPhase::Started | crate::os::BackPhase::Progressed => {
+                            t.back_progress = ev.progress;
+                            t.back_edge = ev.edge;
+                            cx.notify();
+                        }
+                        crate::os::BackPhase::Cancelled => {
+                            t.back_progress = 0.0;
+                            cx.notify();
+                        }
+                        crate::os::BackPhase::Invoked => {
+                            t.back_progress = 0.0;
+                            t.go_back(compact, window, cx);
+                        }
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Android horizontal swipe gestures (coalesced so high-rate touch never queues frames).
+        let mut swipe_rx = crate::os::subscribe_swipe();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(mut ev) = swipe_rx.next().await {
+                while let Ok(next) = swipe_rx.try_recv() {
+                    let terminal = matches!(next.phase, crate::os::SwipePhase::Ended | crate::os::SwipePhase::Cancelled);
+                    ev = next;
+                    if terminal {
+                        break;
+                    }
+                }
+                let alive = this.update_in(cx, |t, window, cx| {
+                    t.handle_horizontal_swipe(ev, window, cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
         })
         .detach();
 
@@ -342,10 +502,21 @@ impl AppView {
                 if this
                     .update(cx, |t, cx| {
                         match m {
-                            VerifyMsg::Stage(label, stage) => {
+                            VerifyMsg::Incoming { label, other_user, accept } => {
+                                crate::os::keep_alive(true);
+                                t.verify = Some(VerifyPrompt {
+                                    label,
+                                    stage: VerifyStage::Incoming { other_user },
+                                    answer: Some(accept),
+                                    want_sas: None,
+                                    cancel: None,
+                                });
+                                t.verify_open = true;
+                            }
+                            VerifyMsg::Stage(label, stage, cancel) => {
                                 // Phones: stay alive while switching to the other app to verify.
                                 crate::os::keep_alive(!matches!(stage, VerifyStage::Finished(_)));
-                                t.verify = Some(VerifyPrompt { label, stage, answer: None, want_sas: None });
+                                t.verify = Some(VerifyPrompt { label, stage, answer: None, want_sas: None, cancel });
                                 t.verify_open = true;
                             }
                             VerifyMsg::Ask(emojis, tx) => {
@@ -355,16 +526,21 @@ impl AppView {
                                     stage: VerifyStage::Compare(emojis),
                                     answer: Some(tx),
                                     want_sas: None,
+                                    cancel: None,
                                 });
                                 t.verify_open = true;
                             }
                             VerifyMsg::Qr(bytes, sas) => {
-                                let label = t.verify.as_ref().map(|v| v.label.clone()).unwrap_or_default();
+                                let (label, cancel) = match t.verify.as_mut() {
+                                    Some(v) => (v.label.clone(), v.cancel.take()),
+                                    None => (String::new(), None),
+                                };
                                 t.verify = Some(VerifyPrompt {
                                     label,
                                     stage: VerifyStage::Qr(bytes),
                                     answer: None,
                                     want_sas: Some(sas),
+                                    cancel,
                                 });
                                 t.verify_open = true;
                             }
@@ -375,8 +551,13 @@ impl AppView {
                                     stage: VerifyStage::Scanned,
                                     answer: Some(tx),
                                     want_sas: None,
+                                    cancel: None,
                                 });
                                 t.verify_open = true;
+                            }
+                            VerifyMsg::Dismiss => {
+                                crate::os::keep_alive(false);
+                                t.close_verify(cx);
                             }
                         }
                         cx.notify();
@@ -389,42 +570,18 @@ impl AppView {
         })
         .detach();
 
-        // Closing the window: to the tray (minimised) or quit, as Settings › Application says.
+        // Closing the window: hide to the tray (app keeps running under QuitMode::Explicit)
+        // or quit, as Settings › Application says.
         #[cfg(all(target_os = "linux", not(target_os = "android")))]
-        window.on_window_should_close(cx, |window, cx| {
-            if cx.global::<crate::prefs::Prefs>().close_to_tray {
-                window.minimize_window();
-                false
-            } else {
+        window.on_window_should_close(cx, |_window, cx| {
+            let close_to_tray = cx.global::<crate::prefs::Prefs>().close_to_tray
+                && cx.try_global::<crate::TrayActive>().is_some_and(|t| t.0);
+            if !close_to_tray {
                 cx.quit();
-                true
             }
+            true
         });
 
-        // Tray icon: unread count, show, do not disturb, quit.
-        #[cfg(all(target_os = "linux", not(target_os = "android")))]
-        let tray = {
-            let (ttx, mut trx) = mpsc::unbounded::<crate::tray::TrayCmd>();
-            let handle = crate::tray::spawn(&rt, ttx, mgr.notifications().do_not_disturb());
-            cx.spawn_in(window, async move |this, cx| {
-                while let Some(cmd) = trx.next().await {
-                    let alive = this.update_in(cx, |t, window, cx| match cmd {
-                        crate::tray::TrayCmd::Show => window.activate_window(),
-                        crate::tray::TrayCmd::ToggleDnd => {
-                            let n = t.mgr.notifications();
-                            n.set_do_not_disturb(!n.do_not_disturb());
-                            cx.notify();
-                        }
-                        crate::tray::TrayCmd::Quit => cx.quit(),
-                    });
-                    if alive.is_err() {
-                        break;
-                    }
-                }
-            })
-            .detach();
-            handle
-        };
         let avatars = cx.new(|_| AvatarStore::new(mgr.clone(), rt.clone()));
         cx.observe(&avatars, |_, _, cx| cx.notify()).detach();
         let mut this = Self {
@@ -457,8 +614,6 @@ impl AppView {
             info: None,
             settings: None,
             bridge_states: Default::default(),
-            #[cfg(all(target_os = "linux", not(target_os = "android")))]
-            tray,
             space_children: Default::default(),
             nav_gen: 0,
             panel_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(400.)),
@@ -477,6 +632,15 @@ impl AppView {
             ringing: None,
             bridge_prompt: None,
             pending_open: None,
+            mobile_panel: MobilePanel::Start,
+            panel_spring: SpringAnim::new(0.0, 0.85, 1200.0),
+            panel_dragging: false,
+            panel_drag_base: 0.0,
+            settings_spring: SpringAnim::new(1.0, 0.78, 300.0),
+            settings_closing: false,
+            back_progress: 0.0,
+            back_edge: 0,
+            swipe_dx: 0.0,
             demo,
         };
         this.refresh(cx);
@@ -518,13 +682,6 @@ impl AppView {
         };
         self.rooms = inbox.snapshot(&filter);
         self.totals = inbox.totals();
-        #[cfg(all(target_os = "linux", not(target_os = "android")))]
-        if let Some(h) = self.tray.clone() {
-            let n = self.totals.rooms;
-            self.rt.spawn(async move {
-                h.update(|t| t.unread = n).await;
-            });
-        }
         if let (Some(chat), Some(key)) = (&self.chat, &self.room) {
             if let Some(s) = inbox.get(key) {
                 chat.update(cx, |c, cx| {
@@ -683,11 +840,36 @@ impl AppView {
         }
     }
 
+    fn mobile_panel_width(window: &Window) -> f32 {
+        (f32::from(window.viewport_size().width) - 72.0).max(200.0)
+    }
+
+    fn panel_target_offset(panel: MobilePanel, panel_w: f32) -> f32 {
+        match panel {
+            MobilePanel::Start => panel_w,
+            MobilePanel::Center => 0.0,
+            MobilePanel::End => -panel_w,
+        }
+    }
+
+    fn set_mobile_panel(&mut self, panel: MobilePanel, window: &Window, cx: &mut Context<Self>) {
+        let panel_w = Self::mobile_panel_width(window);
+        self.mobile_panel = panel;
+        self.panel_dragging = false;
+        self.panel_spring.set_target(Self::panel_target_offset(panel, panel_w));
+        cx.notify();
+    }
+
     fn open_room(&mut self, key: RoomKey, window: &mut Window, cx: &mut Context<Self>) {
+        let compact = crate::theme::is_compact(window);
         if self.room.as_ref() == Some(&key) {
+            if compact && self.mobile_panel != MobilePanel::Center {
+                self.set_mobile_panel(MobilePanel::Center, window, cx);
+            }
             return;
         }
         let Some(summary) = self.mgr.inbox().get(&key) else { return };
+        let had_room = self.room.is_some();
         self.mgr.notifications().set_focused_room(Some(key.clone()));
         let (mgr, rt) = (self.mgr.clone(), self.rt.clone());
         let avatars = self.avatars.clone();
@@ -696,9 +878,19 @@ impl AppView {
             cx.subscribe_in(&chat, window, |this, _, ev: &ChatEvent, window, cx| this.on_chat_event(ev, window, cx)),
         );
         self.thread = None;
+        self.info = None;
         self.chat = Some(chat);
         self.room = Some(key);
-        cx.notify();
+        if compact {
+            let panel_w = Self::mobile_panel_width(window);
+            if !had_room {
+                // First room opened: start from Start (+panel_w) and spring smoothly into Center (0).
+                self.panel_spring.snap(panel_w);
+            }
+            self.set_mobile_panel(MobilePanel::Center, window, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn open_login(&mut self, reauth: Option<AccountId>, window: &mut Window, cx: &mut Context<Self>) {
@@ -922,7 +1114,11 @@ impl AppView {
                     this.on_chat_event(ev, window, cx)
                 });
                 self.thread = Some((view, sub));
-                cx.notify();
+                if crate::theme::is_compact(window) {
+                    self.set_mobile_panel(MobilePanel::End, window, cx);
+                } else {
+                    cx.notify();
+                }
             }
             ChatEvent::SwitchAccount(key) => {
                 self.room = None;
@@ -946,45 +1142,24 @@ impl AppView {
                 .detach();
             }
             ChatEvent::Back => {
-                self.go_back(cx);
+                let compact = crate::theme::is_compact(window);
+                self.go_back(compact, window, cx);
             }
             ChatEvent::ToggleInfo(key) => {
-                if self.info.as_ref().is_some_and(|(v, _)| v.read(cx).room() == key) {
+                let compact = crate::theme::is_compact(window);
+                if compact && self.mobile_panel == MobilePanel::End {
+                    self.set_mobile_panel(MobilePanel::Center, window, cx);
+                } else if !compact && self.info.as_ref().is_some_and(|(v, _)| v.read(cx).room() == key) {
                     self.info = None;
-                } else if let Some(summary) = self.mgr.inbox().get(key) {
-                    let (mgr, rt, avatars) = (self.mgr.clone(), self.rt.clone(), self.avatars.clone());
-                    let view = cx.new(|cx| RoomInfoView::new(mgr, rt, avatars, summary, window, cx));
-                    let sub = cx.subscribe(&view, |this, _, ev: &InfoEvent, cx| match ev {
-                        InfoEvent::Close => {
-                            this.info = None;
-                            cx.notify();
-                        }
-                        InfoEvent::Verify(key, user) => {
-                            this.start_verification(key.account, Some((user.clone(), String::new())));
-                            cx.notify();
-                        }
-                        InfoEvent::UserCard(key, member, pos) => {
-                            if let Some(chat) = &this.chat {
-                                chat.update(cx, |c, cx| c.show_member_card(key, member.clone(), *pos, cx));
-                            }
-                        }
-                        InfoEvent::Message(key, user) => {
-                            let (mgr, key, user) = (this.mgr.clone(), key.clone(), user.clone());
-                            let task = on_backend(&this.rt, async move {
-                                let id = mgr.account(&key.account)?.open_dm(&user).await?;
-                                Ok::<_, accord_core::Error>(RoomKey::new(key.account, id))
-                            });
-                            cx.spawn(async move |this, cx| {
-                                if let Some(Ok(k)) = task.await {
-                                    let _ = this.update(cx, |t, cx| t.wait_and_open(k, cx));
-                                }
-                            })
-                            .detach();
-                        }
-                    });
-                    self.info = Some((view, sub));
+                    cx.notify();
+                } else {
+                    self.open_info(key, window, cx);
+                    if compact {
+                        self.set_mobile_panel(MobilePanel::End, window, cx);
+                    } else {
+                        cx.notify();
+                    }
                 }
-                cx.notify();
             }
         }
     }
@@ -1151,21 +1326,97 @@ impl AppView {
         cx.notify();
     }
 
-    /// One step back, as a phone's back gesture does: thread, then room info, then the
-    /// conversation, then settings and dialogs.
-    fn go_back(&mut self, cx: &mut Context<Self>) -> bool {
-        let handled = if self.settings.is_some() {
+    fn open_info(&mut self, key: &RoomKey, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(summary) = self.mgr.inbox().get(key) else { return };
+        let (mgr, rt, avatars) = (self.mgr.clone(), self.rt.clone(), self.avatars.clone());
+        let view = cx.new(|cx| RoomInfoView::new(mgr, rt, avatars, summary, window, cx));
+        let sub = cx.subscribe(&view, |this, _, ev: &InfoEvent, cx| match ev {
+            InfoEvent::Close => {
+                this.info = None;
+                cx.notify();
+            }
+            InfoEvent::Verify(key, user) => {
+                this.start_verification(key.account, Some((user.clone(), String::new())));
+                cx.notify();
+            }
+            InfoEvent::UserCard(key, member, pos) => {
+                if let Some(chat) = &this.chat {
+                    chat.update(cx, |c, cx| c.show_member_card(key, member.clone(), *pos, cx));
+                }
+            }
+            InfoEvent::Message(key, user) => {
+                let (mgr, key, user) = (this.mgr.clone(), key.clone(), user.clone());
+                let task = on_backend(&this.rt, async move {
+                    let id = mgr.account(&key.account)?.open_dm(&user).await?;
+                    Ok::<_, accord_core::Error>(RoomKey::new(key.account, id))
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Some(Ok(k)) = task.await {
+                        let _ = this.update(cx, |t, cx| t.wait_and_open(k, cx));
+                    }
+                })
+                .detach();
+            }
+        });
+        self.info = Some((view, sub));
+        self.thread = None;
+    }
+
+    /// Whether there is an in-app screen/overlay to step back from. When `false` on Android,
+    /// Android handles the back gesture directly with its predictive back-to-home animation.
+    fn can_go_back(&self, _cx: &Context<Self>) -> bool {
+        (self.settings.is_some() && !self.settings_closing)
+            || self.login.is_some()
+            || self.create.is_some()
+            || self.quick.is_some()
+            || self.bridge_prompt.is_some()
+            || self.confirm_leave.is_some()
+            || self.verify_open
+            || self.mobile_panel != MobilePanel::Start
+    }
+
+    fn close_settings(&mut self, compact: bool, cx: &mut Context<Self>) {
+        if compact && self.settings.is_some() {
+            self.settings_closing = true;
+            self.settings_spring.set_target(1.0);
+        } else {
             self.settings = None;
+            self.settings_closing = false;
+        }
+        self.refresh(cx);
+    }
+
+    /// One step back, as a phone's back gesture does: dialogs, settings (detail → list → close),
+    /// right panel (End → Center), then chat (Center → Start).
+    fn go_back(&mut self, compact: bool, window: &Window, cx: &mut Context<Self>) -> bool {
+        let handled = if let Some(s) = self.settings.as_ref().map(|(s, _)| s.clone()).filter(|_| !self.settings_closing) {
+            if s.update(cx, |s, cx| s.go_back(compact, cx)) {
+                true
+            } else {
+                self.close_settings(compact, cx);
+                true
+            }
+        } else if self.confirm_leave.take().is_some()
+            || self.bridge_prompt.take().is_some()
+            || self.quick.take().is_some()
+            || self.login.take().is_some()
+            || self.create.take().is_some()
+        {
             true
-        } else if self.thread.is_some() {
+        } else if self.verify_open {
+            self.cancel_verify(cx);
+            true
+        } else if compact && self.mobile_panel == MobilePanel::End {
+            self.set_mobile_panel(MobilePanel::Center, window, cx);
+            true
+        } else if compact && self.mobile_panel == MobilePanel::Center && self.room.is_some() {
+            self.set_mobile_panel(MobilePanel::Start, window, cx);
+            true
+        } else if !compact && self.thread.is_some() {
             self.thread = None;
             true
-        } else if self.info.is_some() {
+        } else if !compact && self.info.is_some() {
             self.info = None;
-            true
-        } else if self.room.is_some() {
-            self.room = None;
-            self.chat = None;
             true
         } else {
             false
@@ -1176,10 +1427,119 @@ impl AppView {
         handled
     }
 
+    /// Handle horizontal touch swipes on compact screens using Lampcord's 3-panel spring physics
+    /// (`DiscordPanels.kt`: `damping=0.85, stiffness=1200`, fling `>400 dp/s`, threshold `45%`).
+    fn handle_horizontal_swipe(&mut self, ev: crate::os::HorizontalSwipe, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::theme::is_compact(window)
+            || self.login.is_some()
+            || self.create.is_some()
+            || self.verify_open
+            || self.quick.is_some()
+            || self.confirm_leave.is_some()
+            || self.bridge_prompt.is_some()
+        {
+            self.swipe_dx = 0.0;
+            self.panel_dragging = false;
+            return;
+        }
+        let w = ev.width.max(1.0);
+
+        // Settings open: swipe right steps back (detail → list → close).
+        if self.settings.is_some() && !self.settings_closing {
+            match ev.phase {
+                crate::os::SwipePhase::Moved => {
+                    self.swipe_dx = ev.dx.max(0.0).min(w);
+                    cx.notify();
+                }
+                crate::os::SwipePhase::Cancelled => {
+                    self.swipe_dx = 0.0;
+                    cx.notify();
+                }
+                crate::os::SwipePhase::Ended => {
+                    let dx = ev.dx;
+                    let vx = ev.velocity_x;
+                    self.swipe_dx = 0.0;
+                    if dx > w * 0.30 || vx > 400.0 {
+                        self.go_back(true, window, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
+
+        // No room selected yet: nothing to swipe to.
+        let Some(room_key) = self.room.clone() else {
+            self.panel_dragging = false;
+            return;
+        };
+
+        let panel_w = Self::mobile_panel_width(window);
+        match ev.phase {
+            crate::os::SwipePhase::Moved => {
+                if !self.panel_dragging {
+                    self.panel_dragging = true;
+                    self.panel_drag_base = self.panel_spring.value;
+                    self.panel_spring.last_tick = None;
+                }
+                let next = (self.panel_drag_base + ev.dx).clamp(-panel_w, panel_w);
+                // Lazily mount RoomInfoView as soon as the user drags past Center toward End.
+                if next < -1.0 && self.info.is_none() && self.thread.is_none() {
+                    self.open_info(&room_key, window, cx);
+                }
+                self.panel_spring.value = next;
+                self.panel_spring.target = next;
+                self.panel_spring.velocity = ev.velocity_x;
+                cx.notify();
+            }
+            crate::os::SwipePhase::Cancelled => {
+                self.panel_dragging = false;
+                self.set_mobile_panel(self.mobile_panel, window, cx);
+            }
+            crate::os::SwipePhase::Ended => {
+                self.panel_dragging = false;
+                let offset = self.panel_spring.value;
+                let vx = ev.velocity_x;
+                let is_fling = vx.abs() > 400.0;
+                let next_panel = if is_fling {
+                    if vx > 0.0 {
+                        match self.mobile_panel {
+                            MobilePanel::End => MobilePanel::Center,
+                            MobilePanel::Center | MobilePanel::Start => MobilePanel::Start,
+                        }
+                    } else {
+                        match self.mobile_panel {
+                            MobilePanel::Start => MobilePanel::Center,
+                            MobilePanel::Center | MobilePanel::End => {
+                                if self.info.is_none() && self.thread.is_none() {
+                                    self.open_info(&room_key, window, cx);
+                                }
+                                MobilePanel::End
+                            }
+                        }
+                    }
+                } else if offset > panel_w * 0.45 {
+                    MobilePanel::Start
+                } else if offset < -panel_w * 0.45 {
+                    if self.info.is_none() && self.thread.is_none() {
+                        self.open_info(&room_key, window, cx);
+                    }
+                    MobilePanel::End
+                } else {
+                    MobilePanel::Center
+                };
+                // Inherit finger release momentum for a seamless Lampcord spring settle.
+                self.panel_spring.velocity = vx.clamp(-2400.0, 2400.0) * 0.55;
+                self.set_mobile_panel(next_panel, window, cx);
+            }
+        }
+    }
+
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.is_some() {
-            self.settings = None;
-            cx.notify();
+        let compact = crate::theme::is_compact(window);
+        if self.settings.is_some() && !self.settings_closing {
+            self.close_settings(compact, cx);
             return;
         }
         let account = self.panel_account().map(|a| a.meta.id);
@@ -1187,12 +1547,13 @@ impl AppView {
         let view = cx.new(|cx| SettingsView::new(mgr, rt, account, window, cx));
         let sub = cx.subscribe_in(&view, window, |this, _, ev: &SettingsEvent, window, cx| match ev {
             SettingsEvent::Close => {
-                this.settings = None;
-                this.refresh(cx);
+                let compact = crate::theme::is_compact(window);
+                this.close_settings(compact, cx);
             }
             SettingsEvent::AddAccount => this.open_login(None, window, cx),
             SettingsEvent::OpenRoom(key) => {
                 this.settings = None;
+                this.settings_closing = false;
                 this.wait_and_open(key.clone(), cx);
             }
             SettingsEvent::Verify(id) => {
@@ -1202,6 +1563,14 @@ impl AppView {
         });
         self.switcher_open = false;
         self.settings = Some((view, sub));
+        self.settings_closing = false;
+        if compact {
+            self.settings_spring.snap(1.0);
+            self.settings_spring.set_target(0.0);
+        } else {
+            self.settings_spring.snap(0.0);
+        }
+        crate::os::set_back_enabled(true);
         cx.notify();
     }
 
@@ -1272,8 +1641,8 @@ impl AppView {
         .detach();
     }
 
-    /// Emoji verification, either requested by us (`incoming == None`) or answering another
-    /// device's request.
+    /// Emoji / QR verification, either requested by us (`incoming == None`), verifying another
+    /// user (`incoming == Some((user, ""))`), or answering an incoming request (`flow` non-empty).
     fn start_verification(&mut self, account: AccountId, incoming: Option<(String, String)>) {
         let (mgr, tx) = (self.mgr.clone(), self.verify_tx.clone());
         // Verifying another person shows their ID; this device, the account's name.
@@ -1282,16 +1651,65 @@ impl AppView {
             _ => mgr.account(&account).map(|a| a.meta().label).unwrap_or_default(),
         };
         self.rt.spawn(async move {
+            use futures::FutureExt;
             let Ok(a) = mgr.account(&account) else { return };
-            let _ = tx.unbounded_send(VerifyMsg::Stage(label.clone(), VerifyStage::Waiting));
+            let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+            let is_incoming = matches!(&incoming, Some((_, flow)) if !flow.is_empty());
+
             let request = match incoming {
-                // Verifying another person.
-                Some((user, flow)) if flow.is_empty() => a.request_user_verification(&user).await,
-                Some((user, flow)) => a
-                    .verification_request(&user, &flow)
-                    .await
-                    .ok_or_else(|| accord_core::Error::Other("request expired".into())),
+                // Verifying another person (outgoing).
+                Some((user, flow)) if flow.is_empty() => {
+                    let _ = tx.unbounded_send(VerifyMsg::Stage(label.clone(), VerifyStage::Waiting, Some(cancel_tx)));
+                    a.request_user_verification(&user).await
+                }
+                // Incoming verification request from another device or user: ask Accept / Decline first.
+                Some((user, flow)) => match a.verification_request(&user, &flow).await {
+                    Some(r) => {
+                        let own_user = a.meta().user_id == user;
+                        let other_user = if own_user { None } else { Some(user) };
+                        let (accept_tx, accept_rx) = oneshot::channel::<bool>();
+                        let _ = tx.unbounded_send(VerifyMsg::Incoming {
+                            label: label.clone(),
+                            other_user,
+                            accept: accept_tx,
+                        });
+                        // Wait for Accept/Decline, or for the request to be cancelled / handled elsewhere.
+                        let mut changes = r.changes();
+                        let mut accept_rx = accept_rx.fuse();
+                        let accepted = loop {
+                            futures::select_biased! {
+                                ans = accept_rx => break ans.unwrap_or(false),
+                                s = changes.next().fuse() => match s {
+                                    Some(accord_core::matrix_sdk::encryption::verification::VerificationRequestState::Cancelled(_))
+                                    | None => {
+                                        let _ = tx.unbounded_send(VerifyMsg::Dismiss);
+                                        return;
+                                    }
+                                    Some(accord_core::matrix_sdk::encryption::verification::VerificationRequestState::Done) => {
+                                        let _ = tx.unbounded_send(VerifyMsg::Dismiss);
+                                        return;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        };
+                        if !accepted {
+                            let _ = r.cancel().await;
+                            let _ = tx.unbounded_send(VerifyMsg::Dismiss);
+                            return;
+                        }
+                        let _ = tx.unbounded_send(VerifyMsg::Stage(
+                            label.clone(),
+                            VerifyStage::Starting,
+                            Some(cancel_tx),
+                        ));
+                        Ok(r)
+                    }
+                    None => Err(accord_core::Error::Other("request expired".into())),
+                },
+                // Outgoing self-verification for this device.
                 None => {
+                    let _ = tx.unbounded_send(VerifyMsg::Stage(label.clone(), VerifyStage::Waiting, Some(cancel_tx)));
                     if a.wait_ready(Duration::from_secs(60)).await.is_err() {
                         return;
                     }
@@ -1300,6 +1718,7 @@ impl AppView {
                             let _ = tx.unbounded_send(VerifyMsg::Stage(
                                 label,
                                 VerifyStage::Finished("This device is already verified.".into()),
+                                None,
                             ));
                             return;
                         }
@@ -1342,20 +1761,31 @@ impl AppView {
                                 orx.await.unwrap_or(false)
                             }
                         },
+                        async move {
+                            if cancel_rx.await.is_err() {
+                                std::future::pending::<()>().await
+                            }
+                        },
                     )
                     .await
                 }
                 Err(e) => Err(e),
             };
             let text = match outcome {
-                Ok(VerificationOutcome::Verified) => "Verified. Encrypted history will unlock in a moment.".to_owned(),
+                Ok(VerificationOutcome::Verified) => {
+                    if is_incoming {
+                        "Verified.".to_owned()
+                    } else {
+                        "Verified. Encrypted history will unlock in a moment.".to_owned()
+                    }
+                }
                 Ok(VerificationOutcome::Mismatch) => {
                     "The check didn't match, so verification was cancelled.".to_owned()
                 }
                 Ok(VerificationOutcome::Cancelled { reason }) => format!("Verification cancelled: {reason}"),
                 Err(e) => format!("Verification failed: {e}"),
             };
-            let _ = tx.unbounded_send(VerifyMsg::Stage(label, VerifyStage::Finished(text)));
+            let _ = tx.unbounded_send(VerifyMsg::Stage(label, VerifyStage::Finished(text), None));
         });
     }
 
@@ -2712,6 +3142,35 @@ impl AppView {
     fn render_verify(&self, v: &VerifyPrompt, cx: &mut Context<Self>) -> impl IntoElement {
         let mut dialog = MaterialDialog::new("verify-dialog").modal(self.verify_open).icon(sym("verified_user"));
         dialog = match &v.stage {
+            VerifyStage::Incoming { other_user } => {
+                let (headline, body) = match other_user {
+                    Some(u) => (
+                        format!("Verify {u}"),
+                        format!("{u} wants to verify their encryption keys with you."),
+                    ),
+                    None => (
+                        format!("Verify another device · {}", v.label),
+                        tr("Another device signed in to your account wants to verify. Accept to compare emojis.")
+                            .to_string(),
+                    ),
+                };
+                dialog
+                    .width(520.)
+                    .headline(headline)
+                    .supporting_text(body)
+                    .action(
+                        MaterialButton::new("v-inc-no")
+                            .variant(ButtonVariant::Text)
+                            .child(tr("Decline"))
+                            .on_click(cx.listener(|this, _, _, cx| this.answer_verify(false, cx))),
+                    )
+                    .action(
+                        MaterialButton::new("v-inc-yes")
+                            .variant(ButtonVariant::Filled)
+                            .child(tr("Accept"))
+                            .on_click(cx.listener(|this, _, _, cx| this.answer_verify(true, cx))),
+                    )
+            }
             VerifyStage::Waiting if v.label.starts_with('@') => dialog
                 .width(560.)
                 .headline(format!("Verify {}", v.label))
@@ -2722,6 +3181,12 @@ impl AppView {
                         .justify_center()
                         .py(px(8.))
                         .child(LoadingIndicator::new("verify-wait-user", "Waiting")),
+                )
+                .action(
+                    MaterialButton::new("v-cancel-user")
+                        .variant(ButtonVariant::Text)
+                        .child(tr("Cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_verify(cx))),
                 ),
             VerifyStage::Waiting => dialog
                 .width(560.)
@@ -2729,6 +3194,25 @@ impl AppView {
                 .supporting_text(tr("Accept the request on another signed-in device, such as your phone."))
                 .content(
                     div().flex().justify_center().py(px(8.)).child(LoadingIndicator::new("verify-wait", "Waiting")),
+                )
+                .action(
+                    MaterialButton::new("v-cancel-wait")
+                        .variant(ButtonVariant::Text)
+                        .child(tr("Cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_verify(cx))),
+                ),
+            VerifyStage::Starting => dialog
+                .width(520.)
+                .headline(format!("Device verification · {}", v.label))
+                .supporting_text(tr("Starting verification with the other device…"))
+                .content(
+                    div().flex().justify_center().py(px(8.)).child(LoadingIndicator::new("verify-start", "Starting")),
+                )
+                .action(
+                    MaterialButton::new("v-cancel-start")
+                        .variant(ButtonVariant::Text)
+                        .child(tr("Cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_verify(cx))),
                 ),
             VerifyStage::Qr(bytes) => dialog
                 .width(560.)
@@ -2740,6 +3224,12 @@ impl AppView {
                 .supporting_text(tr("Scan this code with the other device, or compare emojis instead."))
                 .content(div().flex().justify_center().py(px(8.)).child(crate::login::qr_image(bytes)))
                 .action(
+                    MaterialButton::new("v-cancel-qr")
+                        .variant(ButtonVariant::Text)
+                        .child(tr("Cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_verify(cx))),
+                )
+                .action(
                     MaterialButton::new("v-sas")
                         .variant(ButtonVariant::Text)
                         .child(tr("Compare emojis instead"))
@@ -2748,7 +3238,7 @@ impl AppView {
                                 if let Some(tx) = v.want_sas.take() {
                                     let _ = tx.send(());
                                 }
-                                v.stage = VerifyStage::Waiting;
+                                v.stage = VerifyStage::Starting;
                             }
                             cx.notify();
                         })),
@@ -2773,7 +3263,7 @@ impl AppView {
                 .width(820.)
                 .headline(tr("Compare emojis"))
                 .supporting_text(tr("Your other device should show the same seven, in the same order."))
-                .content(div().flex().gap(px(8.)).children(emojis.iter().map(|e| {
+                .content(div().flex().flex_wrap().justify_center().gap(px(8.)).children(emojis.iter().map(|e| {
                     div()
                         .w(px(96.))
                         .py(px(16.))
@@ -2802,18 +3292,7 @@ impl AppView {
                 dialog.width(480.).headline(tr("Device verification")).supporting_text(text.clone()).action(
                     MaterialButton::new("v-close").variant(ButtonVariant::Filled).child(tr("Done")).on_click(
                         cx.listener(|this, _, _, cx| {
-                            this.verify_open = false;
-                            cx.spawn(async move |this, cx| {
-                                cx.background_executor().timer(Duration::from_millis(700)).await;
-                                let _ = this.update(cx, |t, cx| {
-                                    if !t.verify_open {
-                                        t.verify = None;
-                                        cx.notify();
-                                    }
-                                });
-                            })
-                            .detach();
-                            cx.notify();
+                            this.close_verify(cx);
                         }),
                     ),
                 )
@@ -2827,8 +3306,32 @@ impl AppView {
             if let Some(tx) = v.answer.take() {
                 let _ = tx.send(yes);
             }
-            v.stage = VerifyStage::Waiting;
+            v.stage = VerifyStage::Starting;
         }
+        cx.notify();
+    }
+
+    fn cancel_verify(&mut self, cx: &mut Context<Self>) {
+        if let Some(v) = &mut self.verify {
+            if let Some(tx) = v.cancel.take() {
+                let _ = tx.send(());
+            }
+        }
+        self.close_verify(cx);
+    }
+
+    fn close_verify(&mut self, cx: &mut Context<Self>) {
+        self.verify_open = false;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(700)).await;
+            let _ = this.update(cx, |t, cx| {
+                if !t.verify_open {
+                    t.verify = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -2989,10 +3492,30 @@ impl Render for AppView {
                 .into_any_element(),
         };
 
-        // Phones: one pane at a time (list, conversation, info or thread).
+        // Tell Android whether an in-app back destination exists (otherwise Android plays its
+        // native predictive back-to-home animation).
+        crate::os::set_back_enabled(self.can_go_back(cx));
+
         let compact = crate::theme::is_compact(window);
         let info = self.info.as_ref().map(|(v, _)| v.clone());
         let thread = self.thread.as_ref().map(|(v, _)| v.clone());
+
+        // Step Lampcord-style springs on compact screens.
+        if compact {
+            if !self.panel_dragging && self.panel_spring.step(0.35, 2.0) {
+                window.request_animation_frame();
+            }
+            if self.settings.is_some() {
+                let moving = self.settings_spring.step(0.002, 0.01);
+                if moving {
+                    window.request_animation_frame();
+                } else if self.settings_closing && self.settings_spring.value >= 0.99 {
+                    self.settings = None;
+                    self.settings_closing = false;
+                }
+            }
+        }
+
         // Desktop side panels slide in from the right edge and back out (spatial token); the
         // last view stays drawn until it has gone.
         if let Some(v) = &info {
@@ -3022,32 +3545,41 @@ impl Render for AppView {
                     .child(div().size_full().rounded(px(28.)).bg(c(BG)).overflow_hidden().child(v)),
             )
         };
-        let side = |v: AnyElement, w: f32, id: &'static str| {
-            div()
-                .when(!compact, |d| d.w(px(w)).flex_none().mr(px(8.)))
-                .when(compact, |d| d.flex_1().min_w(px(0.)).mx(px(8.)))
-                .my(px(8.))
-                .rounded(px(28.))
-                .bg(c(BG))
-                .overflow_hidden()
-                .child(enter(div().size_full().child(v), id, 12.))
-        };
-        let (show_list, show_main, show_info, show_thread) = if !compact {
-            (true, true, info.is_some(), thread.is_some())
-        } else if thread.is_some() {
-            (false, false, false, true)
-        } else if info.is_some() {
-            (false, false, true, false)
-        } else if self.room.is_some() {
-            (false, true, false, false)
-        } else {
-            (true, false, false, false)
-        };
+
         // Clear of the phone's status and navigation bars.
         let inset = crate::os::safe_area();
+        let vw = f32::from(window.viewport_size().width).max(320.0);
+        let vh = f32::from(window.viewport_size().height).max(480.0);
+        let panel_w = Self::mobile_panel_width(window);
+
+        // Lampcord DiscordPanels.kt expressive 3-panel math (compact screens):
+        //   offset in [-panel_w, +panel_w] (+panel_w = Start/list, 0 = Center/chat, -panel_w = End/info)
+        let back_p = if compact && self.settings.is_none() { self.back_progress } else { 0.0 };
+        let back_offset = if back_p > 0.0 {
+            match self.mobile_panel {
+                MobilePanel::Center => back_p * panel_w * 0.45,
+                MobilePanel::End => back_p * panel_w * 0.45,
+                MobilePanel::Start => 0.0,
+            }
+        } else {
+            0.0
+        };
+        let panel_offset = if !compact || self.room.is_none() {
+            panel_w
+        } else {
+            (self.panel_spring.value + back_offset).clamp(-panel_w, panel_w)
+        };
+        let progress = (panel_offset / panel_w).clamp(-1.0, 1.0);
+        let abs_p = progress.abs();
+        let start_visible = !compact || self.room.is_none() || progress > 0.001 || self.mobile_panel == MobilePanel::Start;
+        let end_panel_view = thread.as_ref().map(|v| v.clone().into_any_element()).or_else(|| info.as_ref().map(|v| v.clone().into_any_element()));
+        let end_visible = compact && self.room.is_some() && end_panel_view.is_some() && (progress < -0.001 || self.mobile_panel == MobilePanel::End);
+        let mut main = Some(main);
+
         div()
             .size_full()
             .relative()
+            .overflow_hidden()
             .flex()
             .pt(px(inset.top))
             .pb(px(inset.bottom))
@@ -3068,65 +3600,181 @@ impl Render for AppView {
             }))
             .bg(c(RAIL))
             .text_color(c(ON))
-            .when(show_list, |d| d.child(self.render_rail(window, cx)).child(self.render_panel(window, cx)))
-            .when(show_main, |d| d.child(main))
-            .when(compact, |d| {
-                d.when_some(info.clone().filter(|_| show_info), |d, v| {
-                    d.child(side(v.into_any_element(), 380., "info-panel"))
-                })
-                .when_some(thread.clone().filter(|_| show_thread), |d, v| {
-                    d.child(side(v.into_any_element(), 420., "thread-panel"))
-                })
-            })
+            // Desktop: classic multi-pane row.
             .when(!compact, |d| {
-                d.when_some(self.info_last.clone(), |d, v| d.child(slide(v.into_any_element(), 380., info_t)))
+                d.child(self.render_rail(window, cx))
+                    .child(self.render_panel(window, cx))
+                    .children(main.take())
+                    .when_some(self.info_last.clone(), |d, v| d.child(slide(v.into_any_element(), 380., info_t)))
                     .when_some(self.thread_last.clone(), |d, v| d.child(slide(v.into_any_element(), 420., thread_t)))
+            })
+            // Mobile: Lampcord DiscordPanels 3-panel layout (Start behind left, End behind right,
+            // Center chat card gliding on top with expressive parallax, dynamic corner radius and scrim).
+            .when(compact, |d| {
+                if self.room.is_none() {
+                    // Root screen with no room opened yet: full-width server/channel list.
+                    d.child(self.render_rail(window, cx)).child(self.render_panel(window, cx))
+                } else {
+                    let start_x = (progress - 1.0) * (panel_w * 0.30);
+                    let end_p = (-progress).clamp(0.0, 1.0);
+                    let end_x = (1.0 - end_p) * (panel_w * 0.30);
+                    let corner_r = 16.0 * abs_p;
+                    let scrim_alpha = ((abs_p * 0.45).clamp(0.0, 1.0) * 255.0) as u32;
+                    d.child(
+                        div()
+                            .size_full()
+                            .relative()
+                            .overflow_hidden()
+                            // 1. Start panel (Server / Channel list) — 30% expressive parallax behind Center.
+                            .when(start_visible, |c_div| {
+                                c_div.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(px(start_x))
+                                        .w(px(panel_w))
+                                        .rounded_t(px(16.))
+                                        .overflow_hidden()
+                                        .flex()
+                                        .child(self.render_rail(window, cx))
+                                        .child(self.render_panel(window, cx)),
+                                )
+                            })
+                            // 2. End panel (Room Info / Thread) — 30% expressive parallax behind Center on right.
+                            .when_some(end_panel_view.filter(|_| end_visible), |c_div, v| {
+                                c_div.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .right(px(-end_x))
+                                        .w(px(panel_w))
+                                        .pr(px(8.))
+                                        .py(px(4.))
+                                        .child(
+                                            div()
+                                                .size_full()
+                                                .rounded_t(px(16.))
+                                                .bg(c(BG))
+                                                .overflow_hidden()
+                                                .child(v),
+                                        ),
+                                )
+                            })
+                            // 3. Center panel (Chat) — glides on top by `panel_offset` with dynamic corners & scrim.
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(px(panel_offset))
+                                    .w(px(vw - inset.left - inset.right))
+                                    .rounded_t(px(corner_r))
+                                    .overflow_hidden()
+                                    .when(abs_p > 0.01, |el| el.shadow(gpui_kit_material::tokens::elevation::level3()))
+                                    .bg(c(BG))
+                                    .flex()
+                                    .children(main.take())
+                                    .when(abs_p > 0.01, |el| {
+                                        el.child(
+                                            div()
+                                                .id("mobile-center-scrim")
+                                                .absolute()
+                                                .inset_0()
+                                                .bg(gpui::rgba(scrim_alpha))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.set_mobile_panel(MobilePanel::Center, window, cx);
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    )
+                }
             })
             .when_some(self.login.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(v))
             .when_some(self.create.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(v))
             .when_some(self.verify.as_ref(), |d, v| d.child(self.render_verify(v, cx)))
-            // Settings: a window-sized dialog over a scrim; click outside (or ×) to close.
-            // Deferred above everything else in the window (tooltips, cards and popups the
-            // conversation draws above itself), so nothing paints through the dialog.
+            // Settings: Lampcord Phoenix bringUp/bringDown vertical spring on phones,
+            // or a centered dialog over a scrim on desktop.
             .when_some(self.settings.as_ref().map(|(v, _)| v.clone()), |d, v| {
-                d.child(
-                    gpui::deferred(
-                        div()
-                            .id("settings-scrim")
-                            .absolute()
-                            .inset_0()
-                            // Nothing under the scrim reacts to the pointer (no stray tooltips).
-                            .occlude()
-                            .bg(gpui::rgba(0x00000052))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings = None;
-                                this.refresh(cx);
-                            }))
-                            .child(enter_overlay(
-                                div()
-                                    .id("settings-dialog")
-                                    .when(!compact, |d| {
-                                        d.w(px(1180.))
-                                            .h(px(800.))
-                                            .max_w(gpui::relative(0.96))
-                                            .max_h(gpui::relative(0.94))
-                                            .rounded(px(32.))
-                                    })
-                                    .when(compact, |d| d.size_full())
-                                    .overflow_hidden()
-                                    .shadow(gpui_kit_material::tokens::elevation::level3())
-                                    // Clicks inside the dialog stay inside it.
-                                    .on_click(|_, _, cx| cx.stop_propagation())
-                                    .child(v),
-                                "settings-dialog",
-                                16.,
-                            )),
+                if compact {
+                    let s_y = self.settings_spring.value.clamp(0.0, 1.0) * vh;
+                    let s_back = self.back_progress;
+                    let s_swipe = self.swipe_dx.max(0.0);
+                    let s_shift = if s_swipe > 0.0 {
+                        s_swipe
+                    } else if s_back > 0.0 {
+                        s_back * 72.0 * if self.back_edge == 0 { 1.0 } else { -1.0 }
+                    } else {
+                        0.0
+                    };
+                    let s_inset = if s_back > 0.0 { s_back * 14.0 } else { 0.0 };
+                    let s_peeling = s_back > 0.0 || s_swipe > 0.0 || s_y > 1.0;
+                    d.child(
+                        gpui::deferred(
+                            div()
+                                .id("settings-mobile-root")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .when(s_peeling, |d| d.bg(gpui::rgba(0x00000038)))
+                                .child(
+                                    div()
+                                        .id("settings-mobile-sheet")
+                                        .absolute()
+                                        .top(px(s_y + s_inset))
+                                        .bottom(px(-s_y + s_inset))
+                                        .left(px(s_shift))
+                                        .right(px(-s_shift))
+                                        .when(s_peeling, |d| {
+                                            d.rounded(px(24.))
+                                                .shadow(gpui_kit_material::tokens::elevation::level3())
+                                        })
+                                        .overflow_hidden()
+                                        .bg(c(BG))
+                                        .child(v),
+                                ),
+                        )
+                        .with_priority(10),
                     )
-                    .with_priority(10),
-                )
+                } else {
+                    d.child(
+                        gpui::deferred(
+                            div()
+                                .id("settings-scrim")
+                                .absolute()
+                                .inset_0()
+                                // Nothing under the scrim reacts to the pointer (no stray tooltips).
+                                .occlude()
+                                .bg(gpui::rgba(0x00000052))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings = None;
+                                    this.refresh(cx);
+                                }))
+                                .child(enter_overlay(
+                                    div()
+                                        .id("settings-dialog")
+                                        .w(px(1180.))
+                                        .h(px(800.))
+                                        .max_w(gpui::relative(0.96))
+                                        .max_h(gpui::relative(0.94))
+                                        .rounded(px(32.))
+                                        .overflow_hidden()
+                                        .shadow(gpui_kit_material::tokens::elevation::level3())
+                                        // Clicks inside the dialog stay inside it.
+                                        .on_click(|_, _, cx| cx.stop_propagation())
+                                        .child(v),
+                                    "settings-dialog",
+                                    16.,
+                                )),
+                        )
+                        .with_priority(10),
+                    )
+                }
             })
             .children(self.closing.iter().cloned())
             .children(self.render_quick(cx))

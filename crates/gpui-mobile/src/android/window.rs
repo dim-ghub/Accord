@@ -1238,10 +1238,28 @@ impl PlatformWindow for AndroidPlatformWindow {
         // Preserve raw contacts so GPUI can arbitrate long presses, claimed
         // control drags and ordinary pans, including hover suppression and inertia.
         {
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum DragAxis {
+                Undecided,
+                Vertical,
+                Horizontal,
+            }
+            #[derive(Clone, Copy)]
+            struct SwipeTrack {
+                pointer: i32,
+                start_x: f32,
+                start_y: f32,
+                origin_x: f32,
+                last_x: f32,
+                last_t: std::time::Instant,
+                velocity_x: f32,
+                axis: DragAxis,
+            }
             let cb = Arc::clone(&input_cb);
             let window = Arc::downgrade(&self.window);
             let mut next_id = 0u64;
             let mut active_touches = HashMap::new();
+            let mut swipe: Option<SwipeTrack> = None;
             self.window.on_touch(move |touch| {
                 let phase = match touch.action {
                     0 => gpui::TouchPhase::Started,
@@ -1266,13 +1284,124 @@ impl PlatformWindow for AndroidPlatformWindow {
                     return;
                 };
                 let scale = window.scale_factor();
-                cb.lock()(gpui::PlatformInput::Touch(gpui::TouchEvent {
-                    id,
-                    phase,
-                    position: gpui::point(gpui::px(touch.x / scale), gpui::px(touch.y / scale)),
-                    predicted_position: None,
-                    force: None,
-                }));
+                let lx = touch.x / scale;
+                let ly = touch.y / scale;
+                let logical_w = window.logical_size().width.0.max(1.0);
+
+                // Recognize single-finger horizontal swipes away from the 28dp system edge-back zone.
+                let mut consumed_by_swipe = false;
+                match phase {
+                    gpui::TouchPhase::Started => {
+                        if active_touches.len() == 1 {
+                            let edge_margin = 28.0;
+                            let axis = if lx < edge_margin || lx > logical_w - edge_margin {
+                                DragAxis::Vertical
+                            } else {
+                                DragAxis::Undecided
+                            };
+                            swipe = Some(SwipeTrack {
+                                pointer: touch.id,
+                                start_x: lx,
+                                start_y: ly,
+                                origin_x: lx,
+                                last_x: lx,
+                                last_t: std::time::Instant::now(),
+                                velocity_x: 0.0,
+                                axis,
+                            });
+                        } else {
+                            // Multi-touch cancels any active single-finger swipe.
+                            if let Some(s) = swipe.take() {
+                                if s.axis == DragAxis::Horizontal {
+                                    crate::android::jni::dispatch_horizontal_swipe(
+                                        crate::android::jni::HorizontalSwipeEvent {
+                                            phase: crate::android::jni::SwipePhase::Cancelled,
+                                            dx: 0.0,
+                                            velocity_x: 0.0,
+                                            width: logical_w,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    gpui::TouchPhase::Moved => {
+                        if let Some(s) = swipe.as_mut().filter(|s| s.pointer == touch.id) {
+                            let dx = lx - s.start_x;
+                            let dy = ly - s.start_y;
+                            let now = std::time::Instant::now();
+                            let dt = now.duration_since(s.last_t).as_secs_f32();
+                            if dt > 0.001 {
+                                let inst_v = (lx - s.last_x) / dt;
+                                s.velocity_x = s.velocity_x * 0.4 + inst_v * 0.6;
+                            }
+                            s.last_x = lx;
+                            s.last_t = now;
+
+                            if s.axis == DragAxis::Undecided {
+                                if dy.abs() > 12.0 && dy.abs() >= dx.abs() {
+                                    s.axis = DragAxis::Vertical;
+                                } else if dx.abs() > 12.0 && dx.abs() > dy.abs() * 1.35 {
+                                    s.axis = DragAxis::Horizontal;
+                                    // Anchor origin here so the panel starts gliding from 0px
+                                    // without a 12px jump on engagement.
+                                    s.origin_x = lx;
+                                    // Cancel the in-flight GPUI touch so taps/scrolls don't fire.
+                                    cb.lock()(gpui::PlatformInput::Touch(gpui::TouchEvent {
+                                        id,
+                                        phase: gpui::TouchPhase::Cancelled,
+                                        position: gpui::point(gpui::px(lx), gpui::px(ly)),
+                                        predicted_position: None,
+                                        force: None,
+                                    }));
+                                }
+                            }
+                            if s.axis == DragAxis::Horizontal {
+                                consumed_by_swipe = true;
+                                crate::android::jni::dispatch_horizontal_swipe(
+                                    crate::android::jni::HorizontalSwipeEvent {
+                                        phase: crate::android::jni::SwipePhase::Moved,
+                                        dx: lx - s.origin_x,
+                                        velocity_x: s.velocity_x,
+                                        width: logical_w,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled => {
+                        if let Some(s) = swipe.as_ref().filter(|s| s.pointer == touch.id).copied() {
+                            swipe = None;
+                            if s.axis == DragAxis::Horizontal {
+                                consumed_by_swipe = true;
+                                let dx = lx - s.origin_x;
+                                let sp = if phase == gpui::TouchPhase::Ended {
+                                    crate::android::jni::SwipePhase::Ended
+                                } else {
+                                    crate::android::jni::SwipePhase::Cancelled
+                                };
+                                crate::android::jni::dispatch_horizontal_swipe(
+                                    crate::android::jni::HorizontalSwipeEvent {
+                                        phase: sp,
+                                        dx,
+                                        velocity_x: s.velocity_x,
+                                        width: logical_w,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if !consumed_by_swipe {
+                    cb.lock()(gpui::PlatformInput::Touch(gpui::TouchEvent {
+                        id,
+                        phase,
+                        position: gpui::point(gpui::px(lx), gpui::px(ly)),
+                        predicted_position: None,
+                        force: None,
+                    }));
+                }
                 if matches!(phase, gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled) {
                     active_touches.remove(&touch.id);
                 }

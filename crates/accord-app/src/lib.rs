@@ -24,7 +24,14 @@ mod richtext;
 mod settings;
 mod theme;
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
-mod tray;
+pub mod tray;
+
+/// Whether a desktop system tray icon is currently active (used by close-to-tray).
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+pub struct TrayActive(pub bool);
+
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+impl gpui::Global for TrayActive {}
 #[cfg_attr(target_os = "android", path = "video_stub.rs")]
 mod video;
 

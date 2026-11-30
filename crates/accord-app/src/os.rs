@@ -98,3 +98,92 @@ pub fn keep_alive(on: bool) {
     }
     let _ = on;
 }
+
+/// Phase of an Android predictive back gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackPhase {
+    Started,
+    Progressed,
+    Cancelled,
+    Invoked,
+}
+
+/// Predictive back gesture event delivered from Android's `OnBackAnimationCallback`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BackGesture {
+    pub phase: BackPhase,
+    pub progress: f32,
+    /// `0` = left edge, `1` = right edge.
+    pub edge: i32,
+}
+
+/// Phase of a horizontal panel swipe gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwipePhase {
+    Moved,
+    Ended,
+    Cancelled,
+}
+
+/// Horizontal swipe event recognized from single-finger touch input on Android.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HorizontalSwipe {
+    pub phase: SwipePhase,
+    pub dx: f32,
+    pub velocity_x: f32,
+    pub width: f32,
+}
+
+/// Enable or disable Android's in-app predictive back callback. When disabled (at the root
+/// screen), Android plays its native predictive back-to-home animation.
+pub fn set_back_enabled(enabled: bool) {
+    #[cfg(target_os = "android")]
+    gpui_mobile::android::jni::set_back_callback_enabled(enabled);
+    let _ = enabled;
+}
+
+/// Subscribe to Android predictive back gesture events (no-op stream on desktop).
+pub fn subscribe_back() -> futures::channel::mpsc::UnboundedReceiver<BackGesture> {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    #[cfg(target_os = "android")]
+    {
+        use gpui_mobile::android::jni::{self, BackGesturePhase};
+        jni::set_back_gesture_callback(move |ev| {
+            let phase = match ev.phase {
+                BackGesturePhase::Started => BackPhase::Started,
+                BackGesturePhase::Progressed => BackPhase::Progressed,
+                BackGesturePhase::Cancelled => BackPhase::Cancelled,
+                BackGesturePhase::Invoked => BackPhase::Invoked,
+            };
+            let _ = tx.unbounded_send(BackGesture { phase, progress: ev.progress, edge: ev.edge });
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = tx;
+    rx
+}
+
+/// Subscribe to horizontal touch swipe gestures on Android (no-op stream on desktop).
+pub fn subscribe_swipe() -> futures::channel::mpsc::UnboundedReceiver<HorizontalSwipe> {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    #[cfg(target_os = "android")]
+    {
+        use gpui_mobile::android::jni::{self, SwipePhase as JniSwipePhase};
+        jni::set_horizontal_swipe_callback(move |ev| {
+            let phase = match ev.phase {
+                JniSwipePhase::Moved => SwipePhase::Moved,
+                JniSwipePhase::Ended => SwipePhase::Ended,
+                JniSwipePhase::Cancelled => SwipePhase::Cancelled,
+            };
+            let _ = tx.unbounded_send(HorizontalSwipe {
+                phase,
+                dx: ev.dx,
+                velocity_x: ev.velocity_x,
+                width: ev.width,
+            });
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = tx;
+    rx
+}

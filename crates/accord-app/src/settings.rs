@@ -90,6 +90,10 @@ pub struct SettingsView {
     session_menu: Option<String>,
     /// Filters the navigation.
     search: Entity<InputState>,
+    /// On compact/phone screens, whether we've drilled into a section detail page.
+    mobile_detail: bool,
+    /// Lampcord Phoenix push/pop transition progress for mobile settings (entering_detail, start).
+    detail_anim: Option<(bool, std::time::Instant)>,
 }
 
 type Confirmed = Box<dyn Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>)>;
@@ -131,11 +135,30 @@ impl SettingsView {
             confirm: None,
             session_menu: None,
             search: cx.new(|cx| InputState::new(window, cx).placeholder(tr("Search settings"))),
+            mobile_detail: false,
+            detail_anim: None,
             mgr,
         };
         cx.observe(&this.search, |_, _, cx| cx.notify()).detach();
         this.load(window, cx);
         this
+    }
+
+    /// Step back inside Settings (closing a confirmation/key dialog, or returning from a mobile
+    /// section detail page to the category list). Returns `false` if Settings itself should close.
+    pub fn go_back(&mut self, compact: bool, cx: &mut Context<Self>) -> bool {
+        if self.confirm.take().is_some() || self.show_key.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        if compact && self.mobile_detail {
+            self.mobile_detail = false;
+            self.detail_anim = Some((false, std::time::Instant::now()));
+            self.notice = None;
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     fn summary(&self) -> Option<&AccountSummary> {
@@ -1532,7 +1555,7 @@ impl SettingsView {
 
     // ---- navigation --------------------------------------------------------------------------
 
-    fn render_nav(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_nav(&self, compact: bool, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let q = self.search.read(cx).value().trim().to_lowercase();
         let matches = |e: &NavEntry| q.is_empty() || [e.2, e.3, e.4].iter().any(|t| t.to_lowercase().contains(&q));
         let mut list =
@@ -1555,7 +1578,7 @@ impl SettingsView {
             let n = shown.len();
             let mut col = div().flex().flex_col().gap(px(2.));
             for (i, &&(s, ic, name, sub, _)) in shown.iter().enumerate() {
-                let selected = s == self.section;
+                let selected = !compact && s == self.section;
                 col = col.child(nav_item(
                     SharedString::from(format!("nav-{name}")),
                     ic,
@@ -1567,6 +1590,10 @@ impl SettingsView {
                     cx.listener(move |this, _, _, cx| {
                         this.section = s;
                         this.notice = None;
+                        if compact {
+                            this.mobile_detail = true;
+                            this.detail_anim = Some((true, std::time::Instant::now()));
+                        }
                         cx.notify();
                     }),
                 ));
@@ -1577,13 +1604,10 @@ impl SettingsView {
             list = list.child(desc_text("No settings match.").pl(px(16.)).pt(px(16.)));
         }
         // A trailing spacer: padding on a scrolling column isn't scrollable.
-        let list = list.child(div().h(px(16.)).flex_none());
+        let list = list.child(div().h(px(24.)).flex_none());
         div()
-            .w(px(340.))
-            .flex_none()
-            .h_full()
-            .px(px(20.))
-            .pt(px(16.))
+            .when(!compact, |d| d.w(px(340.)).flex_none().h_full().px(px(20.)).pt(px(16.)))
+            .when(compact, |d| d.flex_1().w_full().min_h(px(0.)).px(px(16.)).pt(px(4.)))
             .flex()
             .flex_col()
             .child(SearchField::new(&self.search).leading(icon("search", 24., ON_VAR)).when(!q.is_empty(), |f| {
@@ -1994,7 +2018,7 @@ impl Render for SettingsView {
                     }),
                 ))
         });
-        let nav = self.render_nav(window, cx);
+        let compact = crate::theme::is_compact(window);
         let notice = self.notice.clone().map(|n| {
             div().px(px(16.)).pt(px(16.)).child(
                 typo(
@@ -2004,6 +2028,154 @@ impl Render for SettingsView {
                 .child(n),
             )
         });
+        if compact {
+            let inset = crate::os::safe_area();
+            let vw = f32::from(window.viewport_size().width).max(320.0);
+
+            // Lampcord PhoenixPageTransitions: 300ms standard cubic-bezier (0.4, 0, 0.2, 1).
+            // `detail_t`: 0.0 = category list visible, 1.0 = detail page visible.
+            let detail_t = match self.detail_anim {
+                Some((entering, start)) => {
+                    let raw = (start.elapsed().as_secs_f32() / 0.30).clamp(0.0, 1.0);
+                    if raw >= 1.0 {
+                        self.detail_anim = None;
+                        if entering { 1.0 } else { 0.0 }
+                    } else {
+                        window.request_animation_frame();
+                        // Approximate cubic-bezier(0.4, 0, 0.2, 1) with smooth fast-out-slow-in.
+                        let eased = 1.0 - (1.0 - raw).powi(3);
+                        if entering { eased } else { 1.0 - eased }
+                    }
+                }
+                None => if self.mobile_detail { 1.0 } else { 0.0 },
+            };
+
+            let show_list_layer = detail_t < 0.999;
+            let show_detail_layer = detail_t > 0.001;
+
+            let list_layer = if show_list_layer {
+                let list_x = -detail_t * (vw / 3.0);
+                let list_header = div()
+                    .h(px(60.))
+                    .flex_none()
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        IconButton::new("settings-close-back", sym("arrow_back"), "Back")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Close))),
+                    )
+                    .child(
+                        typo(div().flex_1().min_w(px(0.)).truncate(), TypeRole::HeadlineSmall)
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(tr("Settings")),
+                    );
+                Some(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(list_x))
+                        .w(px(vw))
+                        .flex()
+                        .flex_col()
+                        .pt(px(inset.top))
+                        .pb(px(inset.bottom))
+                        .pl(px(inset.left))
+                        .pr(px(inset.right))
+                        .bg(c(BG))
+                        .child(list_header)
+                        .child(self.render_nav(true, window, cx)),
+                )
+            } else {
+                None
+            };
+
+            let detail_layer = if show_detail_layer {
+                let detail_x = (1.0 - detail_t) * vw;
+                let detail_header = div()
+                    .h(px(60.))
+                    .flex_none()
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        IconButton::new("settings-back", sym("arrow_back"), "Back").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.mobile_detail = false;
+                                this.detail_anim = Some((false, std::time::Instant::now()));
+                                this.notice = None;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        typo(div().flex_1().min_w(px(0.)).truncate(), TypeRole::TitleLarge)
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(tr(title)),
+                    )
+                    .child(
+                        IconButton::new("settings-close", sym("close"), "Close")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Close))),
+                    );
+                Some(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(detail_x))
+                        .w(px(vw))
+                        .flex()
+                        .flex_col()
+                        .pt(px(inset.top))
+                        .pb(px(inset.bottom))
+                        .pl(px(inset.left))
+                        .pr(px(inset.right))
+                        .bg(c(BG))
+                        .when(detail_t < 0.999, |d| d.shadow(gpui_kit_material::tokens::elevation::level3()))
+                        .child(detail_header)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h(px(0.))
+                                .mx(px(8.))
+                                .mb(px(8.))
+                                .rounded(px(24.))
+                                .bg(c(SURFACE))
+                                .overflow_hidden()
+                                .relative()
+                                .child(
+                                    div()
+                                        .id("settings-scroll")
+                                        .size_full()
+                                        .overflow_y_scroll()
+                                        .track_scroll(&self.page_scroll)
+                                        .children(notice)
+                                        .child(div().w_full().child(body))
+                                        .child(div().h(px(24.)).flex_none()),
+                                )
+                                .children(edge_fades_rounded(SURFACE, scroll_overflow(&self.page_scroll), 24.)),
+                        ),
+                )
+            } else {
+                None
+            };
+
+            return div()
+                .size_full()
+                .relative()
+                .overflow_hidden()
+                .bg(c(BG))
+                .text_color(c(ON))
+                .children(list_layer)
+                .children(detail_layer)
+                .children(key_dialog)
+                .children(confirm);
+        }
+
+        let nav = self.render_nav(false, window, cx);
         div()
             .size_full()
             .flex()

@@ -8,9 +8,14 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.media.AudioManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.KeyEvent;
+import android.window.BackEvent;
+import android.window.OnBackAnimationCallback;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 import androidx.core.splashscreen.SplashScreen;
 
@@ -36,6 +41,10 @@ public class GpuiActivity extends GpuiInputActivity {
 
     /** Whether the native .so has been loaded via System.loadLibrary. */
     private static volatile boolean sNativeLibLoaded = false;
+
+    /** Android 13+/14+ predictive back callback, registered only while in-app back is available. */
+    private Object mBackCallback = null;
+    private boolean mBackRegistered = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -73,6 +82,71 @@ public class GpuiActivity extends GpuiInputActivity {
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
 
         super.onCreate(savedInstanceState);
+
+        if (Build.VERSION.SDK_INT >= 34) {
+            mBackCallback = new OnBackAnimationCallback() {
+                @Override
+                public void onBackStarted(BackEvent backEvent) {
+                    try {
+                        nativeOnBackStarted(backEvent.getSwipeEdge());
+                    } catch (UnsatisfiedLinkError ignored) {}
+                }
+
+                @Override
+                public void onBackProgressed(BackEvent backEvent) {
+                    try {
+                        nativeOnBackProgressed(backEvent.getProgress(), backEvent.getSwipeEdge());
+                    } catch (UnsatisfiedLinkError ignored) {}
+                }
+
+                @Override
+                public void onBackCancelled() {
+                    try {
+                        nativeOnBackCancelled();
+                    } catch (UnsatisfiedLinkError ignored) {}
+                }
+
+                @Override
+                public void onBackInvoked() {
+                    try {
+                        nativeOnBackInvoked();
+                    } catch (UnsatisfiedLinkError ignored) {}
+                }
+            };
+        } else if (Build.VERSION.SDK_INT == 33) {
+            mBackCallback = (OnBackInvokedCallback) () -> {
+                try {
+                    nativeOnBackInvoked();
+                } catch (UnsatisfiedLinkError ignored) {}
+            };
+        }
+    }
+
+    /**
+     * Enable or disable the in-app predictive back callback.
+     * When disabled (at the root screen), Android plays its native predictive back-to-home animation.
+     */
+    public void setBackCallbackEnabled(final boolean enabled) {
+        if (Build.VERSION.SDK_INT < 33 || mBackCallback == null) {
+            return;
+        }
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            OnBackInvokedDispatcher dispatcher = getOnBackInvokedDispatcher();
+            if (enabled && !mBackRegistered) {
+                dispatcher.registerOnBackInvokedCallback(
+                        OnBackInvokedDispatcher.PRIORITY_OVERLAY,
+                        (OnBackInvokedCallback) mBackCallback);
+                mBackRegistered = true;
+                Log.i("GpuiActivity", "Predictive back callback REGISTERED (PRIORITY_OVERLAY)");
+            } else if (!enabled && mBackRegistered) {
+                dispatcher.unregisterOnBackInvokedCallback((OnBackInvokedCallback) mBackCallback);
+                mBackRegistered = false;
+                Log.i("GpuiActivity", "Predictive back callback UNREGISTERED (back-to-home)");
+            }
+        });
     }
 
     /**
@@ -165,4 +239,10 @@ public class GpuiActivity extends GpuiInputActivity {
      * JNI bridge to notify Rust of an incoming deeplink URL.
      */
     private static native void nativeOnDeepLink(String url);
+
+    /** Predictive back gesture JNI bridges (Android 13+/14+). */
+    private static native void nativeOnBackStarted(int swipeEdge);
+    private static native void nativeOnBackProgressed(float progress, int swipeEdge);
+    private static native void nativeOnBackCancelled();
+    private static native void nativeOnBackInvoked();
 }

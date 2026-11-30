@@ -21,6 +21,13 @@ find "$jni" -name '*.so' ! -name 'libaccord_android.so' -delete
 strip=$(ls "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-strip | head -1)
 "$strip" --strip-all "$jni"/*/libaccord_android.so
 
+# Bundle a CBDT NotoColorEmoji.ttf so Android 13+ (COLR v1 system font) renders colour emoji.
+emoji_asset="$here/app/src/main/assets/fonts/NotoColorEmoji.ttf"
+if [[ ! -f "$emoji_asset" && -f /usr/share/fonts/noto/NotoColorEmoji.ttf ]]; then
+    mkdir -p "$(dirname "$emoji_asset")"
+    cp /usr/share/fonts/noto/NotoColorEmoji.ttf "$emoji_asset"
+fi
+
 cd "$here"
 [[ -f local.properties || -z "${ANDROID_HOME:-}" ]] || echo "sdk.dir=$ANDROID_HOME" > local.properties
 "${GRADLE:-./gradlew}" --no-daemon -q assembleRelease
