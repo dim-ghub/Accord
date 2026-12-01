@@ -590,11 +590,17 @@ impl ChatView {
     /// Open the emoji picker for the composer or for reacting to a message.
     pub(super) fn open_emoji(&mut self, target: EmojiTarget, window: &mut Window, cx: &mut Context<Self>) {
         self.emoji_open = Some(target);
+        let phone = crate::theme::is_compact(window);
         let q = self.emoji_query.clone();
         q.update(cx, |s, cx| {
             s.set_value("", window, cx);
-            s.focus(window, cx);
+            if !phone {
+                s.focus(window, cx);
+            }
         });
+        if phone {
+            window.blur(cx);
+        }
         cx.notify();
     }
 
