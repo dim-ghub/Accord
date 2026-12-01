@@ -52,7 +52,10 @@ pub use notifications::{
     DisplayNotification, IncomingNotification, NotificationKind, NotificationLine, NotificationResponse,
     NotificationRouter, NotificationSink,
 };
-pub use push::{PushConfig, PushPayload};
+pub use push::{
+    discover_unifiedpush_gateway, unifiedpush_gateway_candidate, PushConfig, PushPayload, PushRegistrations,
+    UNIFIEDPUSH_FALLBACK_GATEWAY,
+};
 pub use room_ops::{PublicRoom, UserSearchResult};
 pub use rooms::{
     message_body as rooms_message_body, Membership, MessagePreview, RoomKey, RoomNotificationMode, RoomSummary,

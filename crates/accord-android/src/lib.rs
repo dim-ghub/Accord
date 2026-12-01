@@ -3,6 +3,8 @@
 
 #[cfg(target_os = "android")]
 mod notify;
+#[cfg(target_os = "android")]
+mod push;
 
 #[cfg(target_os = "android")]
 mod android {
@@ -65,6 +67,7 @@ mod android {
         {
             let b = boot.borrow();
             crate::notify::install(&b.mgr, &b.backend);
+            crate::push::install(&b.mgr, &b.backend);
         }
         let b = boot.clone();
         // Blocks, driving the Android event loop; the callback runs once a window surface exists.

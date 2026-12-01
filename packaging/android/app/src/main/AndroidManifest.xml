@@ -10,6 +10,13 @@
     <!-- Voice messages. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
+    <!-- Find UnifiedPush distributors (package visibility, Android 11+). -->
+    <queries>
+        <intent>
+            <action android:name="org.unifiedpush.android.distributor.REGISTER" />
+        </intent>
+    </queries>
+
     <!-- Rendering is wgpu: Vulkan where there is one, else OpenGL ES 3. -->
     <uses-feature android:name="android.hardware.vulkan.level" android:required="false" android:version="0" />
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
@@ -50,6 +57,19 @@
         <receiver
             android:name="dev.accord.NotificationActionReceiver"
             android:exported="false" />
+
+        <!-- UnifiedPush: endpoints and pushes from the distributor (ntfy, NextPush, …). -->
+        <receiver
+            android:name="dev.accord.UnifiedPushReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.MESSAGE" />
+                <action android:name="org.unifiedpush.android.connector.UNREGISTERED" />
+                <action android:name="org.unifiedpush.android.connector.NEW_ENDPOINT" />
+                <action android:name="org.unifiedpush.android.connector.REGISTRATION_FAILED" />
+            </intent-filter>
+        </receiver>
 
         <!-- Storage Access Framework picker for attachments. -->
         <activity

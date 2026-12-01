@@ -133,7 +133,118 @@ impl Account {
     }
 }
 
+/// Public Matrix push gateway for UnifiedPush, used when the push server offers none.
+pub const UNIFIEDPUSH_FALLBACK_GATEWAY: &str = "https://matrix.gateway.unifiedpush.org/_matrix/push/v1/notify";
+
+/// Where a UnifiedPush server's own Matrix gateway would be (`<origin>/_matrix/push/v1/notify`).
+pub fn unifiedpush_gateway_candidate(endpoint: &str) -> Option<String> {
+    let u = url::Url::parse(endpoint).ok()?;
+    if !matches!(u.scheme(), "https" | "http") {
+        return None;
+    }
+    let host = u.host_str()?;
+    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Some(format!("{}://{host}{port}/_matrix/push/v1/notify", u.scheme()))
+}
+
+/// Whether a gateway's discovery answer (`GET …/notify`) says it is a Matrix gateway.
+pub fn is_matrix_gateway_answer(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("unifiedpush")?.get("gateway")?.as_str().map(|g| g == "matrix"))
+        .unwrap_or(false)
+}
+
+/// The Matrix gateway to register a UnifiedPush endpoint with: the push server's own when it
+/// has one, else the public UnifiedPush gateway.
+pub async fn discover_unifiedpush_gateway(endpoint: &str) -> String {
+    if let Some(candidate) = unifiedpush_gateway_candidate(endpoint) {
+        let client = crate::tls::http_builder().timeout(std::time::Duration::from_secs(10)).build();
+        if let Ok(client) = client {
+            if let Ok(res) = client.get(&candidate).send().await {
+                if res.status().is_success() {
+                    if let Ok(body) = res.bytes().await {
+                        if is_matrix_gateway_answer(&body) {
+                            return candidate;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    UNIFIEDPUSH_FALLBACK_GATEWAY.to_owned()
+}
+
+/// Which pusher each account last registered (`push.json` in the data folder), so a restart
+/// with the same endpoint doesn't re-register.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushRegistrations {
+    pub accounts: std::collections::BTreeMap<String, PushConfig>,
+}
+
+impl PushRegistrations {
+    fn path(data: &std::path::Path) -> std::path::PathBuf {
+        data.join("push.json")
+    }
+
+    pub fn load(data: &std::path::Path) -> Self {
+        std::fs::read(Self::path(data)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self, data: &std::path::Path) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(Error::other)?;
+        std::fs::write(Self::path(data), bytes).map_err(Error::other)
+    }
+}
+
 impl AccountManager {
+    /// A UnifiedPush distributor gave `account` a new endpoint: register (or re-register) the
+    /// account's Matrix pusher with it, replacing an older endpoint's pusher. Does nothing when
+    /// this exact endpoint is already registered.
+    pub async fn set_unifiedpush_endpoint(
+        &self,
+        account: AccountId,
+        endpoint: &str,
+        app_id: &str,
+        device_name: &str,
+    ) -> Result<()> {
+        let data = self.config().paths.data.clone();
+        let mut regs = PushRegistrations::load(&data);
+        let key = account.to_string();
+        if regs.accounts.get(&key).is_some_and(|c| c.pushkey == endpoint) {
+            return Ok(());
+        }
+        let a = self.account(&account)?;
+        if let Some(old) = regs.accounts.get(&key) {
+            if let Err(e) = a.unregister_pusher(&old.app_id, &old.pushkey).await {
+                warn!(%account, "removing the old pusher failed: {e}");
+            }
+        }
+        let cfg = PushConfig {
+            app_id: app_id.to_owned(),
+            pushkey: endpoint.to_owned(),
+            gateway_url: discover_unifiedpush_gateway(endpoint).await,
+            device_display_name: device_name.to_owned(),
+            lang: "en".into(),
+        };
+        a.register_pusher(&cfg).await?;
+        regs.accounts.insert(key, cfg);
+        regs.save(&data)
+    }
+
+    /// The distributor dropped `account`'s endpoint: remove its pusher.
+    pub async fn clear_unifiedpush_endpoint(&self, account: AccountId) -> Result<()> {
+        let data = self.config().paths.data.clone();
+        let mut regs = PushRegistrations::load(&data);
+        if let Some(old) = regs.accounts.remove(&account.to_string()) {
+            if let Ok(a) = self.account(&account) {
+                a.unregister_pusher(&old.app_id, &old.pushkey).await?;
+            }
+            regs.save(&data)?;
+        }
+        Ok(())
+    }
+
     /// Entry point for the platform push receiver. `account` is known when the platform maps
     /// push keys to accounts; otherwise every account that knows the room is tried.
     pub async fn handle_push(&self, account: Option<AccountId>, payload: &PushPayload) -> Result<()> {
@@ -164,5 +275,40 @@ mod tests {
         assert_eq!(p.room_id.as_str(), "!r:x");
         assert_eq!(p.pushkey.as_deref(), Some("https://up.example/abc"));
         assert!(PushPayload::parse(b"{}").is_err());
+    }
+
+    #[test]
+    fn unifiedpush_gateway_discovery() {
+        assert_eq!(
+            unifiedpush_gateway_candidate("https://ntfy.example.org/upABC?up=1").as_deref(),
+            Some("https://ntfy.example.org/_matrix/push/v1/notify")
+        );
+        assert_eq!(
+            unifiedpush_gateway_candidate("http://10.0.0.2:8080/x").as_deref(),
+            Some("http://10.0.0.2:8080/_matrix/push/v1/notify")
+        );
+        assert_eq!(unifiedpush_gateway_candidate("not a url"), None);
+        assert!(is_matrix_gateway_answer(br#"{"unifiedpush":{"gateway":"matrix"}}"#));
+        assert!(!is_matrix_gateway_answer(br#"{"unifiedpush":{"gateway":"other"}}"#));
+        assert!(!is_matrix_gateway_answer(b"nope"));
+    }
+
+    #[test]
+    fn registrations_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(PushRegistrations::load(dir.path()), PushRegistrations::default());
+        let mut r = PushRegistrations::default();
+        r.accounts.insert(
+            "a".into(),
+            PushConfig {
+                app_id: "x".into(),
+                pushkey: "https://e".into(),
+                gateway_url: UNIFIEDPUSH_FALLBACK_GATEWAY.into(),
+                device_display_name: "Phone".into(),
+                lang: "en".into(),
+            },
+        );
+        r.save(dir.path()).unwrap();
+        assert_eq!(PushRegistrations::load(dir.path()), r);
     }
 }
