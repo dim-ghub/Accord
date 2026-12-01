@@ -1396,6 +1396,10 @@ impl AppView {
                 self.close_settings(compact, cx);
                 true
             }
+        } else if self.thread.as_ref().is_some_and(|(t, _)| t.update(cx, |c, cx| c.close_action_sheet(cx))) {
+            true
+        } else if self.chat.as_ref().is_some_and(|c| c.update(cx, |c, cx| c.close_action_sheet(cx))) {
+            true
         } else if self.confirm_leave.take().is_some()
             || self.bridge_prompt.take().is_some()
             || self.quick.take().is_some()
@@ -3483,8 +3487,15 @@ impl Render for AppView {
         // A newly opened conversation (or the empty state) fades and rises into the card.
         let phone = crate::theme::is_compact(window);
         let main = match (&self.chat, &self.room) {
+            (Some(chat), Some(key)) if phone => div()
+                .flex_1()
+                .min_w(px(0.))
+                .size_full()
+                .bg(c(BG))
+                .overflow_hidden()
+                .child(chat.clone())
+                .into_any_element(),
             (Some(chat), Some(key)) => card()
-                .when(phone, |d| d.ml(px(8.)))
                 .child(enter(div().size_full().child(chat.clone()), SharedString::from(format!("chat-{key}")), 12.))
                 .into_any_element(),
             _ => card()
@@ -3581,8 +3592,7 @@ impl Render for AppView {
             .relative()
             .overflow_hidden()
             .flex()
-            .pt(px(inset.top))
-            .pb(px(inset.bottom))
+            .when(!compact, |d| d.pt(px(inset.top)).pb(px(inset.bottom)))
             .pl(px(inset.left))
             .pr(px(inset.right))
             .track_focus(&self.focus)
@@ -3613,7 +3623,10 @@ impl Render for AppView {
             .when(compact, |d| {
                 if self.room.is_none() {
                     // Root screen with no room opened yet: full-width server/channel list.
-                    d.child(self.render_rail(window, cx)).child(self.render_panel(window, cx))
+                    d.pt(px(inset.top))
+                        .pb(px(inset.bottom))
+                        .child(self.render_rail(window, cx))
+                        .child(self.render_panel(window, cx))
                 } else {
                     let start_x = (progress - 1.0) * (panel_w * 0.30);
                     let end_p = (-progress).clamp(0.0, 1.0);
@@ -3634,7 +3647,9 @@ impl Render for AppView {
                                         .bottom_0()
                                         .left(px(start_x))
                                         .w(px(panel_w))
-                                        .rounded_t(px(16.))
+                                        .pt(px(inset.top))
+                                        .pb(px(inset.bottom))
+                                        .bg(c(RAIL))
                                         .overflow_hidden()
                                         .flex()
                                         .child(self.render_rail(window, cx))
@@ -3650,19 +3665,15 @@ impl Render for AppView {
                                         .bottom_0()
                                         .right(px(-end_x))
                                         .w(px(panel_w))
-                                        .pr(px(8.))
-                                        .py(px(4.))
-                                        .child(
-                                            div()
-                                                .size_full()
-                                                .rounded_t(px(16.))
-                                                .bg(c(BG))
-                                                .overflow_hidden()
-                                                .child(v),
-                                        ),
+                                        .pt(px(inset.top))
+                                        .pb(px(inset.bottom))
+                                        .bg(c(BG))
+                                        .overflow_hidden()
+                                        .child(v),
                                 )
                             })
-                            // 3. Center panel (Chat) — glides on top by `panel_offset` with dynamic corners & scrim.
+                            // 3. Center panel (Chat) — full-bleed edge-to-edge (header extends behind
+                            // status bar, composer extends behind gesture bar), gliding on top by `panel_offset`.
                             .child(
                                 div()
                                     .absolute()
@@ -3670,7 +3681,7 @@ impl Render for AppView {
                                     .bottom_0()
                                     .left(px(panel_offset))
                                     .w(px(vw - inset.left - inset.right))
-                                    .rounded_t(px(corner_r))
+                                    .when(corner_r > 0.5, |el| el.rounded_t(px(corner_r)))
                                     .overflow_hidden()
                                     .when(abs_p > 0.01, |el| el.shadow(gpui_kit_material::tokens::elevation::level3()))
                                     .bg(c(BG))

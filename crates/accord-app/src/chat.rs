@@ -163,7 +163,8 @@ impl ChatView {
     /// Something open inside the conversation that Escape (or Android's back) should close
     /// first: a reply or edit, a picker, suggestions, search, a viewer or a dialog.
     pub fn has_transient(&self) -> bool {
-        self.reply_to.is_some()
+        self.action_sheet.is_some()
+            || self.reply_to.is_some()
             || self.user_card.is_some()
             || self.editing.is_some()
             || self.emoji_open.is_some()
@@ -175,6 +176,26 @@ impl ChatView {
             || self.location_draft.is_some()
             || self.confirm_delete.is_some()
     }
+
+    /// Close the mobile message action drawer if open.
+    pub fn close_action_sheet(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.action_sheet.take().is_some() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Mobile Lampcord-style bottom drawer for message reactions & actions.
+struct MessageSheet {
+    src: usize,
+    room: RoomKey,
+    sender_name: String,
+    preview: String,
+    event: EventTimelineItem,
+    opened_at: std::time::Instant,
 }
 
 pub struct ChatView {
@@ -264,6 +285,8 @@ pub struct ChatView {
     react_open: Option<String>,
     /// Message whose "more" menu is open.
     menu_open: Option<String>,
+    /// Mobile bottom drawer of actions/reactions for a tapped message.
+    action_sheet: Option<MessageSheet>,
     /// Message waiting for the delete confirmation.
     confirm_delete: Option<(usize, EventTimelineItem)>,
     /// Toolbar button under the pointer.
@@ -625,6 +648,7 @@ impl ChatView {
             editing: None,
             react_open: None,
             menu_open: None,
+            action_sheet: None,
             confirm_delete: None,
             bar_hover: None,
             hovered: None,
@@ -1596,7 +1620,9 @@ impl ChatView {
         // The bubble: own messages on the right in the primary container, others on the left on a
         // raised surface. Large corners, except small ones on the sender's side where the bubble
         // joins the previous or next one in its group.
+        let phone = crate::theme::is_compact(window);
         let bubble = div()
+            .id(SharedString::from(format!("bubble-{key}")))
             .min_w(px(0.))
             .flex()
             .flex_col()
@@ -1609,7 +1635,11 @@ impl ChatView {
                 (true, _) => d,
                 (_, true) => d.px(px(14.)).py(px(8.)).border_1().border_color(c(OUTLINE)),
                 _ if compact => d.px(px(4.)).py(px(2.)),
-                _ => d.px(px(14.)).py(px(8.)).bg(c(if own { PRIMARY_CONT } else { SURFACE_HI })),
+                _ => d
+                    .px(px(14.))
+                    .py(px(8.))
+                    .bg(c(if own { PRIMARY_CONT } else { SURFACE_HI }))
+                    .text_color(c(if own { ON_PRIMARY_CONT } else { ON })),
             })
             // Mentions of you get an outline; a message you jumped to flashes.
             .when(mentions, |d| d.border_2().border_color(c(ColorRole::TERTIARY)))
@@ -1618,15 +1648,40 @@ impl ChatView {
                     || self.flash.as_deref() == ev.event_id().map(|e| e.as_str()),
                 |d| d.border_2().border_color(c(PRIMARY)),
             )
+            // On mobile, long-pressing a message (which Android maps to right-click) opens the
+            // Lampcord-style bottom action drawer instead of the desktop hover toolbar.
+            .when(phone && !deleted, |d| {
+                let (evc, room_c, sname) = (ev.clone(), room.clone(), name.clone());
+                let preview = ev
+                    .content()
+                    .as_message()
+                    .map(|m| m.body().replace('\n', " "))
+                    .unwrap_or_default();
+                d.on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |this, _, _, cx| {
+                        this.action_sheet = Some(MessageSheet {
+                            src,
+                            room: room_c.clone(),
+                            sender_name: sname.clone(),
+                            preview: preview.clone(),
+                            event: evc.clone(),
+                            opened_at: std::time::Instant::now(),
+                        });
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+            })
             .children(quote)
             .child(body);
         let bubble = div()
             .relative()
-            .max_w(gpui::relative(0.72))
+            .max_w(gpui::relative(if phone { 0.84 } else { 0.72 }))
             .flex()
             .child(bubble)
-            .when(fade > 0.01, |d| d.child(bar))
-            .children(picker);
+            .when(!phone && fade > 0.01, |d| d.child(bar))
+            .when(!phone, |d| d.children(picker));
         // Your bridged messages: what the network said about delivering them (Beeper).
         let delivery = (ev.is_own() && self.summary.bridge.is_some()
             || !self.summary.merged_networks.is_empty() && ev.is_own())
@@ -1879,6 +1934,320 @@ impl ChatView {
 }
 
 impl ChatView {
+    /// Lampcord-style mobile bottom sheet for message reactions and actions.
+    fn render_action_sheet(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let sheet = self.action_sheet.as_ref()?;
+        let src = sheet.src;
+        let room = sheet.room.clone();
+        let ev = sheet.event.clone();
+        let sender_name = sheet.sender_name.clone();
+        let preview = sheet.preview.clone();
+
+        // Smooth 220ms cubic-out slide-up entrance.
+        let raw_t = (sheet.opened_at.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+        let t = if raw_t < 1.0 {
+            window.request_animation_frame();
+            1.0 - (1.0 - raw_t).powi(3)
+        } else {
+            1.0
+        };
+        let scrim_a = ((0.45 * t).clamp(0.0, 1.0) * 255.0) as u32;
+        let slide_y = (1.0 - t) * 320.0;
+        let inset = crate::os::safe_area();
+
+        // Quick reactions row (48dp circles + add reaction button, matching Lampcord MessageItem.kt).
+        let mut react_row = div().w_full().flex().items_center().justify_between().gap(px(6.));
+        for r in QUICK_REACTIONS {
+            let evc = ev.clone();
+            react_row = react_row.child(
+                div()
+                    .id(SharedString::from(format!("sheet-react-{r}")))
+                    .size(px(48.))
+                    .rounded_full()
+                    .bg(c(SURFACE_HIER))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(24.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_reaction(src, &evc, r);
+                        this.action_sheet = None;
+                        cx.notify();
+                    }))
+                    .child(r),
+            );
+        }
+        let ev_more = ev.clone();
+        react_row = react_row.child(
+            div()
+                .id("sheet-react-more")
+                .size(px(48.))
+                .rounded_full()
+                .bg(c(SURFACE_HIER))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.action_sheet = None;
+                    this.open_emoji(EmojiTarget::Reaction(src, Box::new(ev_more.clone())), window, cx);
+                }))
+                .child(icon("add_reaction", 24., ON_VAR)),
+        );
+
+        // Build action rows in a Lampcord-style segmented Material 3 card.
+        type ActionRow = (&'static str, &'static str, SharedString, bool, Box<dyn Fn(&mut ChatView, &mut Window, &mut Context<ChatView>)>);
+        let mut actions: Vec<ActionRow> = Vec::new();
+
+        if ev.can_be_replied_to() {
+            let evc = ev.clone();
+            actions.push((
+                "sheet-reply",
+                "reply",
+                tr("Reply"),
+                false,
+                Box::new(move |this, window, cx| this.start_reply(src, &evc, window, cx)),
+            ));
+        }
+        if let Some(event_id) = ev.event_id().filter(|_| self.thread_root.is_none()) {
+            let (room2, eid) = (room.clone(), event_id.to_string());
+            actions.push((
+                "sheet-thread",
+                "forum",
+                tr("Reply in thread"),
+                false,
+                Box::new(move |_, _, cx| cx.emit(ChatEvent::OpenThread(room2.clone(), eid.clone()))),
+            ));
+        }
+        if ev.is_own() && ev.is_editable() {
+            let evc = ev.clone();
+            actions.push((
+                "sheet-edit",
+                "edit",
+                tr("Edit"),
+                false,
+                Box::new(move |this, window, cx| this.start_edit(src, &evc, window, cx)),
+            ));
+        }
+        if let Some(text) = ev.content().as_message().map(|m| m.body().to_owned()) {
+            actions.push((
+                "sheet-copy",
+                "content_copy",
+                tr("Copy text"),
+                false,
+                Box::new(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()))),
+            ));
+        }
+        if let Some(msg) = ev.content().as_message() {
+            let content = accord_core::matrix_sdk::ruma::events::room::message::RoomMessageEventContent::new(
+                msg.msgtype().clone(),
+            );
+            actions.push((
+                "sheet-forward",
+                "forward",
+                tr("Forward"),
+                false,
+                Box::new(move |_, _, cx| cx.emit(ChatEvent::Forward(Box::new(content.clone())))),
+            ));
+        }
+        if let Some(event_id) = ev.event_id().filter(|_| self.thread_root.is_none()) {
+            let pinned = self.pinned.iter().any(|p| p == event_id.as_str());
+            let (tl, eid, rt) = (self.sources[src].timeline.clone(), event_id.to_string(), self.rt.clone());
+            actions.push((
+                "sheet-pin",
+                "push_pin",
+                SharedString::from(if pinned { "Unpin" } else { "Pin" }),
+                false,
+                Box::new(move |_, _, _| {
+                    if let Some(tl) = tl.clone() {
+                        let eid = eid.clone();
+                        rt.spawn(async move {
+                            if let Err(e) = tl.set_pinned(&eid, !pinned).await {
+                                tracing::warn!("pin failed: {e}");
+                            }
+                        });
+                    }
+                }),
+            ));
+        }
+        if let Some(event_id) = ev.event_id() {
+            let link = format!("https://matrix.to/#/{}/{}", room.room, event_id);
+            actions.push((
+                "sheet-link",
+                "link",
+                tr("Copy link"),
+                false,
+                Box::new(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()))),
+            ));
+        }
+        if let Some(json) = ev.original_json().or(ev.latest_json()).map(|j| j.json().get().to_owned()) {
+            actions.push((
+                "sheet-source",
+                "code",
+                tr("View source"),
+                false,
+                Box::new(move |this, _, cx| {
+                    let pretty = serde_json::from_str::<serde_json::Value>(&json)
+                        .ok()
+                        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                        .unwrap_or_else(|| json.clone());
+                    this.source_view = Some(pretty);
+                    cx.notify();
+                }),
+            ));
+        }
+        if let Some(event_id) = ev.event_id().filter(|_| !ev.is_own()) {
+            let (mgr, rt, key, eid) = (self.mgr.clone(), self.rt.clone(), room.clone(), event_id.to_string());
+            actions.push((
+                "sheet-report",
+                "flag",
+                tr("Report"),
+                true,
+                Box::new(move |this, _, cx| {
+                    let (mgr, key, eid) = (mgr.clone(), key.clone(), eid.clone());
+                    rt.spawn(async move {
+                        if let Ok(a) = mgr.account(&key.account) {
+                            let _ = a.report(&key.room, &eid, None).await;
+                        }
+                    });
+                    this.composer_notice = Some("Reported to your server's admins.".into());
+                    cx.notify();
+                }),
+            ));
+        }
+        if ev.is_own() {
+            let evc = ev.clone();
+            actions.push((
+                "sheet-delete",
+                "delete",
+                tr("Delete"),
+                true,
+                Box::new(move |this, _, cx| {
+                    this.confirm_delete = Some((src, evc.clone()));
+                    cx.notify();
+                }),
+            ));
+        }
+
+        let n = actions.len();
+        let mut list = div().w_full().flex().flex_col().gap(px(2.));
+        for (i, (id, ic, label, danger, action)) in actions.into_iter().enumerate() {
+            let (top_r, bot_r) = match (i == 0, i + 1 == n) {
+                (true, true) => (20., 20.),
+                (true, false) => (20., 4.),
+                (false, true) => (4., 20.),
+                (false, false) => (4., 4.),
+            };
+            let role = if danger { ColorRole::ERROR } else { ON };
+            let ic_role = if danger { ColorRole::ERROR } else { ON_VAR };
+            list = list.child(
+                div()
+                    .id(id)
+                    .w_full()
+                    .h(px(50.))
+                    .px(px(16.))
+                    .rounded_t(px(top_r))
+                    .rounded_b(px(bot_r))
+                    .bg(c(SURFACE_HIER))
+                    .flex()
+                    .items_center()
+                    .gap(px(14.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.action_sheet = None;
+                        action(this, window, cx);
+                        cx.notify();
+                    }))
+                    .child(icon(ic, 22., ic_role))
+                    .child(typo(div().flex_1().text_color(c(role)), TypeRole::BodyLarge).child(label)),
+            );
+        }
+
+        let preview_trunc: String = if preview.chars().count() > 96 {
+            format!("{}…", preview.chars().take(95).collect::<String>())
+        } else {
+            preview
+        };
+
+        let drawer = div()
+            .id("msg-action-drawer")
+            .w_full()
+            .max_w(px(560.))
+            .max_h(gpui::relative(0.84))
+            .rounded_t(px(28.))
+            .bg(c(SURFACE_HI))
+            .shadow(gpui_kit_material::tokens::elevation::level3())
+            .relative()
+            .top(px(slide_y))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            // Drag handle pill (matches DiscordBottomSheet.kt: 36x4dp).
+            .child(
+                div()
+                    .w_full()
+                    .pt(px(10.))
+                    .pb(px(6.))
+                    .flex()
+                    .justify_center()
+                    .child(div().w(px(36.)).h(px(4.)).rounded_full().bg(c(ON_VAR)).opacity(0.4)),
+            )
+            .child(
+                div()
+                    .id("msg-action-drawer-scroll")
+                    .w_full()
+                    .overflow_y_scroll()
+                    .px(px(16.))
+                    .pt(px(4.))
+                    .pb(px(inset.bottom + 16.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    // Sender + message preview header (Lampcord showContextMenuMessage).
+                    .child(
+                        div()
+                            .px(px(4.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                typo(div().text_color(c(ON)).truncate(), TypeRole::TitleMedium)
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child(sender_name),
+                            )
+                            .when(!preview_trunc.is_empty(), |d| {
+                                d.child(typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium).child(preview_trunc))
+                            }),
+                    )
+                    .child(react_row)
+                    .child(list),
+            );
+
+        Some(
+            gpui::deferred(
+                div()
+                    .id("msg-action-scrim")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .bg(gpui::rgba(scrim_a))
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .items_center()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.action_sheet = None;
+                        cx.notify();
+                    }))
+                    .child(drawer),
+            )
+            .with_priority(8)
+            .into_any_element(),
+        )
+    }
+
     /// A 40 px icon button for the message toolbar. Drawn here rather than with the library's
     /// IconButton because that one blocks the pointer from the message row, which then stops
     /// being hovered and hides the toolbar. Its hover layer fades on the effects token.
@@ -2029,14 +2398,16 @@ impl Render for ChatView {
         }
         // Phones show one pane at a time: a back arrow returns to the list.
         let compact = crate::theme::is_compact(window) && self.thread_root.is_none();
+        let inset = if compact { crate::os::safe_area() } else { crate::os::Insets::default() };
         let header = div()
-            .h(px(64.))
+            .h(px(if compact { 60. + inset.top } else { 64. }))
             .flex_none()
             .flex()
             .items_center()
             .gap(px(12.))
+            .pt(px(inset.top))
             .px(px(if compact { 8. } else { 24. }))
-            .rounded_t(px(28.))
+            .when(!compact, |d| d.rounded_t(px(28.)))
             .bg(c(ColorRole::SURFACE_CONTAINER_LOW))
             .when(compact, |d| {
                 d.child(
@@ -2515,7 +2886,13 @@ impl Render for ChatView {
             .overflow_hidden()
             .child(div().relative().left(px(8. + (1. - shown) * SEND)).opacity(fade).child(send));
 
-        let composer = div().mx(px(8.)).mb(px(8.)).flex().items_end().child(field).child(slot);
+        let composer = div()
+            .mx(px(8.))
+            .mb(px(if compact { inset.bottom + 8. } else { 8. }))
+            .flex()
+            .items_end()
+            .child(field)
+            .child(slot);
 
         // Deleting asks first.
         let confirm = self.confirm_delete.clone().map(|(src, item)| {
@@ -2571,6 +2948,7 @@ impl Render for ChatView {
             .children(self.render_lightbox(cx))
             .children(self.render_video_viewer(window, cx))
             .children(self.render_user_card(cx))
+            .children(self.render_action_sheet(window, cx))
     }
 }
 

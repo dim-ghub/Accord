@@ -1260,7 +1260,10 @@ impl PlatformWindow for AndroidPlatformWindow {
             let mut next_id = 0u64;
             let mut active_touches = HashMap::new();
             let mut swipe: Option<SwipeTrack> = None;
+            let long_press_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let long_press_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
             self.window.on_touch(move |touch| {
+                use std::sync::atomic::Ordering;
                 let phase = match touch.action {
                     0 => gpui::TouchPhase::Started,
                     1 => gpui::TouchPhase::Ended,
@@ -1288,10 +1291,15 @@ impl PlatformWindow for AndroidPlatformWindow {
                 let ly = touch.y / scale;
                 let logical_w = window.logical_size().width.0.max(1.0);
 
-                // Recognize single-finger horizontal swipes away from the 28dp system edge-back zone.
+                // Recognize single-finger horizontal swipes (away from the 28dp edge-back zone)
+                // and 450ms long-presses (synthesized as desktop right-click so all context menus
+                // and the mobile message drawer trigger naturally on long-press).
                 let mut consumed_by_swipe = false;
+                let mut consumed_by_long_press = false;
                 match phase {
                     gpui::TouchPhase::Started => {
+                        long_press_fired.store(false, Ordering::SeqCst);
+                        let gen = long_press_gen.fetch_add(1, Ordering::SeqCst) + 1;
                         if active_touches.len() == 1 {
                             let edge_margin = 28.0;
                             let axis = if lx < edge_margin || lx > logical_w - edge_margin {
@@ -1309,8 +1317,58 @@ impl PlatformWindow for AndroidPlatformWindow {
                                 velocity_x: 0.0,
                                 axis,
                             });
+
+                            // Schedule a 450ms long-press → right-click check on the main thread.
+                            if let Some(platform) = crate::android::jni::platform() {
+                                let disp = platform.foreground_executor();
+                                let disp_main = Arc::clone(&disp);
+                                let gen_ref = Arc::clone(&long_press_gen);
+                                let fired_ref = Arc::clone(&long_press_fired);
+                                let cb_lp = Arc::clone(&cb);
+                                let win_lp = Arc::downgrade(&window);
+                                disp.dispatch_after(std::time::Duration::from_millis(450), move || {
+                                    if gen_ref.load(Ordering::SeqCst) != gen {
+                                        return;
+                                    }
+                                    disp_main.dispatch_on_main_thread(move || {
+                                        if gen_ref.load(Ordering::SeqCst) != gen {
+                                            return;
+                                        }
+                                        fired_ref.store(true, Ordering::SeqCst);
+                                        let pos = gpui::point(gpui::px(lx), gpui::px(ly));
+                                        let mut guard = cb_lp.lock();
+                                        // Cancel the in-flight touch so lifting doesn't fire a tap.
+                                        let _ = guard(gpui::PlatformInput::Touch(gpui::TouchEvent {
+                                            id,
+                                            phase: gpui::TouchPhase::Cancelled,
+                                            position: pos,
+                                            predicted_position: None,
+                                            force: None,
+                                        }));
+                                        // Synthesize right-click (down + up) at the press location.
+                                        let _ = guard(gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                                            button: gpui::MouseButton::Right,
+                                            position: pos,
+                                            modifiers: gpui::Modifiers::none(),
+                                            click_count: 1,
+                                            first_mouse: false,
+                                        }));
+                                        let _ = guard(gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                                            button: gpui::MouseButton::Right,
+                                            position: pos,
+                                            modifiers: gpui::Modifiers::none(),
+                                            click_count: 1,
+                                        }));
+                                        drop(guard);
+                                        if let Some(w) = win_lp.upgrade() {
+                                            w.request_frame();
+                                        }
+                                    });
+                                });
+                            }
                         } else {
-                            // Multi-touch cancels any active single-finger swipe.
+                            // Multi-touch cancels any pending long-press and active single-finger swipe.
+                            long_press_gen.fetch_add(1, Ordering::SeqCst);
                             if let Some(s) = swipe.take() {
                                 if s.axis == DragAxis::Horizontal {
                                     crate::android::jni::dispatch_horizontal_swipe(
@@ -1326,9 +1384,15 @@ impl PlatformWindow for AndroidPlatformWindow {
                         }
                     }
                     gpui::TouchPhase::Moved => {
-                        if let Some(s) = swipe.as_mut().filter(|s| s.pointer == touch.id) {
+                        if long_press_fired.load(Ordering::SeqCst) {
+                            consumed_by_long_press = true;
+                        } else if let Some(s) = swipe.as_mut().filter(|s| s.pointer == touch.id) {
                             let dx = lx - s.start_x;
                             let dy = ly - s.start_y;
+                            if dx.abs() > 10.0 || dy.abs() > 10.0 {
+                                // Finger moved past slop: cancel pending long-press.
+                                long_press_gen.fetch_add(1, Ordering::SeqCst);
+                            }
                             let now = std::time::Instant::now();
                             let dt = now.duration_since(s.last_t).as_secs_f32();
                             if dt > 0.001 {
@@ -1370,7 +1434,11 @@ impl PlatformWindow for AndroidPlatformWindow {
                         }
                     }
                     gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled => {
-                        if let Some(s) = swipe.as_ref().filter(|s| s.pointer == touch.id).copied() {
+                        long_press_gen.fetch_add(1, Ordering::SeqCst);
+                        if long_press_fired.swap(false, Ordering::SeqCst) {
+                            consumed_by_long_press = true;
+                            swipe = None;
+                        } else if let Some(s) = swipe.as_ref().filter(|s| s.pointer == touch.id).copied() {
                             swipe = None;
                             if s.axis == DragAxis::Horizontal {
                                 consumed_by_swipe = true;
@@ -1393,7 +1461,7 @@ impl PlatformWindow for AndroidPlatformWindow {
                     }
                 }
 
-                if !consumed_by_swipe {
+                if !consumed_by_swipe && !consumed_by_long_press {
                     cb.lock()(gpui::PlatformInput::Touch(gpui::TouchEvent {
                         id,
                         phase,

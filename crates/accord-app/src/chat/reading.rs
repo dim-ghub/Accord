@@ -21,10 +21,11 @@ impl ChatView {
         let msg_key = key.to_owned();
         let avatars = self.avatars.clone();
         let account = self.summary.key.account;
+        let on_primary = self.body_shape.1 && crate::prefs::Prefs::get(cx).layout != crate::prefs::Layout::Compact;
         RenderCtx {
             id: format!("msg-{key}"),
-            text_color: c(ON).into(),
-            link_color: c(PRIMARY).into(),
+            text_color: c(if on_primary { ON_PRIMARY_CONT } else { ON }).into(),
+            link_color: c(if on_primary { ON_PRIMARY_CONT } else { PRIMARY }).into(),
             mention_bg: c(ColorRole::TERTIARY_CONTAINER).into(),
             code_bg: c(SURFACE_HIER).into(),
             syntax: [
