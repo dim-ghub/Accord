@@ -56,8 +56,10 @@ enum PanelItem {
     Bottom,
 }
 
-/// Mobile long-press bottom drawer for a space icon or a room/channel row.
+/// Mobile long-press bottom drawer for rail icons (Home, bridges, spaces) and room/channel rows.
 enum AppSheet {
+    Home,
+    Bridge(NetworkSummary),
     Space(SpaceEntry),
     Room(RoomSummary),
 }
@@ -2813,9 +2815,10 @@ impl AppView {
         content: AnyElement,
         image: Option<Arc<gpui::Image>>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        on_right_click: Option<Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let hovered = self.rail_hover.as_ref() == Some(&id);
         let active = if selected {
             1.
@@ -2870,7 +2873,14 @@ impl AppView {
                     }
                 }))
             })
-            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+            .when_some(on_right_click, |d, on_rc| {
+                d.on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, _, window, cx| {
+                    on_rc(this, window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+            });
         let button = match (image, shape_roles) {
             // A space's own picture: a circle that eases to a rounded square.
             (Some(image), _) => {
@@ -2940,11 +2950,16 @@ impl AppView {
             .when_some(badge, |d, (text, mention)| {
                 d.child(div().absolute().right(px(-4.)).bottom(px(-2.)).child(count_pill(text, mention)))
             });
+        // On mobile/touch, skip MaterialTooltip (hover-only on desktop, and intercepts right-click/long-press).
+        if crate::theme::IS_MOBILE || crate::theme::is_compact(window) {
+            return item.into_any_element();
+        }
         // M3 plain tooltip with the item's name, to the right of the rail.
         MaterialTooltip::plain(tip_id, tip_label)
             .placement(gpui_base::Placement::Right)
             .show_delay(Duration::from_millis(250))
             .trigger(item)
+            .into_any_element()
     }
 
     fn render_rail(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2961,6 +2976,7 @@ impl AppView {
             })
             .len() as u64;
 
+        let mobile_sheet = crate::theme::is_compact(window) || crate::theme::IS_MOBILE;
         let mut rail = div()
             .w(px(76.))
             .flex_none()
@@ -2983,6 +2999,11 @@ impl AppView {
                         .into_any_element(),
                     None,
                     |this, _, cx| this.select_server(Server::Home, cx),
+                    mobile_sheet.then(|| {
+                        Box::new(|this: &mut Self, _: &mut Window, _: &mut Context<Self>| {
+                            this.app_sheet = Some((AppSheet::Home, std::time::Instant::now()));
+                        }) as Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>
+                    }),
                     window,
                     cx,
                 ),
@@ -3015,6 +3036,7 @@ impl AppView {
                     }
                     _ => n.name.clone(),
                 };
+                let bridge_entry = n.clone();
                 tray = tray.child(self.rail_button(
                     format!("rail-bridge-{}", n.protocol).into(),
                     label.into(),
@@ -3030,6 +3052,11 @@ impl AppView {
                     div().child(network_letter(&n.protocol, &n.name)).into_any_element(),
                     image,
                     move |this, _, cx| this.select_server(Server::Bridge(proto.clone()), cx),
+                    mobile_sheet.then(|| {
+                        Box::new(move |this: &mut Self, _: &mut Window, _: &mut Context<Self>| {
+                            this.app_sheet = Some((AppSheet::Bridge(bridge_entry.clone()), std::time::Instant::now()));
+                        }) as Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>
+                    }),
                     window,
                     cx,
                 ));
@@ -3048,6 +3075,7 @@ impl AppView {
             let image = self.avatars.update(cx, |a, cx| a.get(s.key.account, s.avatar_url.as_deref(), cx));
             let key = s.key.clone();
             let menu = self.space_menu(s, cx);
+            let space_entry = s.clone();
             let button = self.rail_button(
                 format!("rail-space-{}", s.key).into(),
                 s.name.clone().into(),
@@ -3059,23 +3087,17 @@ impl AppView {
                 div().child(initials(&s.name)).into_any_element(),
                 image,
                 move |this, _, cx| this.select_server(Server::Space(key.clone()), cx),
+                mobile_sheet.then(|| {
+                    Box::new(move |this: &mut Self, _: &mut Window, _: &mut Context<Self>| {
+                        this.app_sheet = Some((AppSheet::Space(space_entry.clone()), std::time::Instant::now()));
+                    }) as Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>
+                }),
                 window,
                 cx,
             );
-            // Right-click (desktop) → context menu; long-press (mobile) → bottom drawer.
-            if crate::theme::is_compact(window) || crate::theme::IS_MOBILE {
-                let space_entry = s.clone();
-                rail = rail.child(
-                    div()
-                        .id(SharedString::from(format!("space-hold-{}", s.key)))
-                        .relative()
-                        .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, _, _, cx| {
-                            this.app_sheet = Some((AppSheet::Space(space_entry.clone()), std::time::Instant::now()));
-                            cx.stop_propagation();
-                            cx.notify();
-                        }))
-                        .child(button),
-                );
+            // Right-click (desktop) → context menu; long-press (mobile) → bottom drawer on button directly.
+            if mobile_sheet {
+                rail = rail.child(button);
             } else {
                 rail = rail.child(
                     div()
@@ -3097,6 +3119,7 @@ impl AppView {
             icon("add", 24., PRIMARY).into_any_element(),
             None,
             |this, window, cx| this.open_create(window, cx),
+            None,
             window,
             cx,
         ))
@@ -3510,6 +3533,88 @@ impl AppView {
             Option<String>,
             Option<AnyElement>,
         ) = match sheet {
+            AppSheet::Home => {
+                let av = div()
+                    .size(px(40.))
+                    .rounded_full()
+                    .bg(c(PRIMARY_CONT))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon("chat_bubble", 22., ON_PRIMARY_CONT))
+                    .into_any_element();
+                actions.push((
+                    "as-home-read",
+                    "done_all",
+                    tr("Mark all unread as read"),
+                    false,
+                    Box::new(move |this, _, _| {
+                        let rooms = this.mgr.inbox().snapshot(&InboxFilter {
+                            home: true,
+                            unread_only: true,
+                            accounts: this.filter_accounts(),
+                            ..Default::default()
+                        });
+                        for r in rooms {
+                            run_room_action(&this.mgr, &this.rt, r.key, RoomAction::MarkRead);
+                        }
+                        this.toast = Some("Marked all as read".into());
+                    }),
+                ));
+                (av, "Home".into(), Some("Direct messages & rooms".into()), None)
+            }
+            AppSheet::Bridge(n) => {
+                let (rest, _) = (network_colors(&n.protocol), network_accent(&n.protocol));
+                let beeper_account = self.accounts.iter().find(|a| a.meta.kind == AccountKind::Beeper).map(|a| a.meta.id);
+                let image = beeper_account.and_then(|id| self.avatars.update(cx, |a, cx| a.get(id, n.avatar.as_deref(), cx)));
+                let av = match image {
+                    Some(img) => gpui::img(img).size(px(40.)).rounded_full().into_any_element(),
+                    None => div()
+                        .size(px(40.))
+                        .rounded_full()
+                        .bg(hex(rest.0))
+                        .text_color(hex(rest.1))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(network_letter(&n.protocol, &n.name))
+                        .into_any_element(),
+                };
+                let proto = n.protocol.clone();
+                actions.push((
+                    "as-bridge-read",
+                    "done_all",
+                    tr("Mark all as read"),
+                    false,
+                    Box::new(move |this, _, _| {
+                        let rooms = this.mgr.inbox().snapshot(&InboxFilter {
+                            network: Some(proto.clone()),
+                            unread_only: true,
+                            ..Default::default()
+                        });
+                        for r in rooms {
+                            run_room_action(&this.mgr, &this.rt, r.key, RoomAction::MarkRead);
+                        }
+                        this.toast = Some("Marked all as read".into());
+                    }),
+                ));
+                actions.push((
+                    "as-bridge-settings",
+                    "settings",
+                    tr("Bridge settings"),
+                    false,
+                    Box::new(move |this, window, cx| {
+                        this.open_settings(window, cx);
+                    }),
+                ));
+                let status = self
+                    .bridge_states
+                    .get(&n.protocol)
+                    .map(|s| if s.ok() { "Connected".into() } else { s.message.clone().unwrap_or_else(|| "Disconnected".into()) })
+                    .unwrap_or_else(|| "Bridge".into());
+                (av, n.name.clone(), Some(status), None)
+            }
             AppSheet::Space(s) => {
                 let image = self.avatars.update(cx, |a, cx| a.get(s.key.account, s.avatar_url.as_deref(), cx));
                 let av = avatar_or_image(image, s.key.room.as_str(), &s.name, 40.).into_any_element();
