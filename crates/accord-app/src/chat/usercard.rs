@@ -24,6 +24,8 @@ pub(super) struct UserCard {
     pub pos: Point<Pixels>,
     pub member: Option<MemberInfo>,
     pub perms: Option<RoomPermissions>,
+    /// Their presence (online / away) and custom status message, if their server shares it.
+    pub presence: Option<accord_core::PresenceInfo>,
     /// "kick" or "ban" after a first click, waiting for the second.
     pub confirm: Option<&'static str>,
 }
@@ -47,6 +49,7 @@ impl ChatView {
             pos,
             member: None,
             perms: None,
+            presence: None,
             confirm: None,
         });
         let (mgr, key) = (self.mgr.clone(), self.sources[src].key.clone());
@@ -54,14 +57,16 @@ impl ChatView {
             let a = mgr.account(&key.account).ok()?;
             let member = a.member(&key.room, &user_id).await.ok().flatten();
             let perms = a.permissions(&key.room).await.ok();
-            Some((user_id, member, perms))
+            let presence = a.user_presence(&user_id).await;
+            Some((user_id, member, perms, presence))
         });
         cx.spawn(async move |this, cx| {
-            if let Some(Some((user, member, perms))) = task.await {
+            if let Some(Some((user, member, perms, presence))) = task.await {
                 let _ = this.update(cx, |this, cx| {
                     if let Some(card) = this.user_card.as_mut().filter(|c| c.user_id == user) {
                         card.member = member;
                         card.perms = perms;
+                        card.presence = presence;
                         cx.notify();
                     }
                 });
@@ -139,6 +144,7 @@ impl ChatView {
         let ignored = card.member.as_ref().is_some_and(|m| m.is_ignored);
         let perms = card.perms.unwrap_or_default();
         let confirm = card.confirm;
+        let presence = card.presence.clone();
         let theirs_lower = card.member.as_ref().and_then(|m| m.power_level).is_some_and(|p| p < 100);
 
         let chip = |text: String| {
@@ -297,6 +303,35 @@ impl ChatView {
                             .child(typo(div().text_color(c(ON)), TypeRole::TitleLarge).child(name.clone()))
                             .child(typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium).child(user.clone())),
                     )
+                    // Presence and their custom status message (`status_msg`).
+                    .when_some(presence, |d, p| {
+                        let (dot, label) = if p.online {
+                            (OK, "Online")
+                        } else if p.away {
+                            (WARN, "Away")
+                        } else {
+                            (ON_MUTED, "Offline")
+                        };
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .px(px(12.))
+                                .py(px(8.))
+                                .rounded(px(12.))
+                                .bg(c(SURFACE_HIER))
+                                .child(div().flex_none().size(px(10.)).rounded_full().bg(c(dot)))
+                                .child(
+                                    typo(div().flex_1().min_w(px(0.)).text_color(c(ON)), TypeRole::BodyMedium).child(
+                                        match p.status {
+                                            Some(s) => s,
+                                            None => tr(label).to_string(),
+                                        },
+                                    ),
+                                ),
+                        )
+                    })
                     .when(role.is_some() || network.is_some() || own, |d| {
                         d.child(
                             div()

@@ -239,6 +239,10 @@ pub struct AppView {
     ringing: Option<Ringing>,
     /// Asking for who to chat with (or search for) on a network: protocol, search?, field.
     bridge_prompt: Option<(String, bool, Entity<gpui_kit::component::input::InputState>)>,
+    /// "Set status" dialog from the user panel: the account and the message being typed.
+    status_prompt: Option<(AccountId, Entity<gpui_kit::component::input::InputState>)>,
+    /// Each account's custom status message (fetched once, updated when you change it).
+    own_status: std::collections::HashMap<AccountId, Option<String>>,
     pending_open: Option<RoomKey>,
     /// Active panel in mobile 3-panel layout (Start = list, Center = chat, End = room info/thread).
     mobile_panel: MobilePanel,
@@ -631,6 +635,8 @@ impl AppView {
             toast: None,
             ringing: None,
             bridge_prompt: None,
+            status_prompt: None,
+            own_status: Default::default(),
             pending_open: None,
             mobile_panel: MobilePanel::Start,
             panel_spring: SpringAnim::new(0.0, 0.85, 1200.0),
@@ -666,6 +672,7 @@ impl AppView {
         if self.demo && self.accounts.is_empty() {
             self.accounts = crate::demo::ACCOUNTS.get().cloned().unwrap_or_default();
         }
+        self.fetch_own_statuses(cx);
         let inbox = self.mgr.inbox();
         // Beeper bridges stay pinned whatever the rail filter says.
         let beeper: Vec<AccountId> =
@@ -1270,6 +1277,112 @@ impl AppView {
     }
 
     /// "New chat" / "Find people" on a network: the bridge bot does it and answers in its chat.
+    /// Look up the custom status message of signed-in accounts not asked yet.
+    fn fetch_own_statuses(&mut self, cx: &mut Context<Self>) {
+        if self.demo {
+            return;
+        }
+        for a in &self.accounts {
+            let id = a.meta.id;
+            if !matches!(a.state, AccountState::Syncing) || self.own_status.contains_key(&id) {
+                continue;
+            }
+            self.own_status.insert(id, None);
+            let mgr = self.mgr.clone();
+            let task = on_backend(&self.rt, async move { mgr.account(&id).ok()?.own_status_message().await });
+            cx.spawn(async move |this, cx| {
+                if let Some(Some(status)) = task.await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.own_status.insert(id, Some(status));
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn open_status_prompt(&mut self, account: AccountId, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.own_status.get(&account).cloned().flatten().unwrap_or_default();
+        let input = cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx).default_value(current));
+        input.update(cx, |s, cx| s.focus(window, cx));
+        self.status_prompt = Some((account, input));
+        self.switcher_open = false;
+        cx.notify();
+    }
+
+    fn save_status(&mut self, account: AccountId, status: Option<String>, cx: &mut Context<Self>) {
+        self.status_prompt = None;
+        let status = accord_core::normalize_status(status.as_deref());
+        let online = crate::prefs::Prefs::get(cx).share_presence;
+        let mgr = self.mgr.clone();
+        let sent = status.clone();
+        let task = on_backend(&self.rt, async move {
+            mgr.account(&account)?.set_status_message(sent.as_deref(), online).await
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.toast = Some(match res {
+                    Some(Ok(())) => {
+                        let cleared = status.is_none();
+                        this.own_status.insert(account, status);
+                        if cleared { "Status cleared".into() } else { "Status updated".into() }
+                    }
+                    Some(Err(e)) => format!("Couldn't set your status: {e}"),
+                    None => "Couldn't set your status".into(),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn render_status_prompt(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (account, input) = self.status_prompt.clone()?;
+        let has = self.own_status.get(&account).is_some_and(Option::is_some);
+        let mut dialog = MaterialDialog::new("status-prompt")
+            .modal(true)
+            .width(440.)
+            .icon(sym("edit_note"))
+            .headline(tr("Set a status"))
+            .supporting_text(tr("Shown on your profile card to people who share a room with you."))
+            .content(
+                div().px(px(24.)).child(
+                    TextField::new("status-prompt-field", &input)
+                        .outlined()
+                        .label(tr("Status message"))
+                        .placeholder(tr("What's happening?"))
+                        .w_full(),
+                ),
+            )
+            .action(MaterialButton::new("status-cancel").variant(ButtonVariant::Text).child(tr("Cancel")).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.status_prompt = None;
+                    cx.notify();
+                }),
+            ));
+        if has {
+            dialog = dialog.action(
+                MaterialButton::new("status-clear")
+                    .variant(ButtonVariant::Text)
+                    .child(tr("Clear"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.save_status(account, None, cx))),
+            );
+        }
+        Some(
+            dialog
+                .action(MaterialButton::new("status-save").variant(ButtonVariant::Filled).child(tr("Set")).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        let text = input.read(cx).value().to_string();
+                        this.save_status(account, Some(text), cx);
+                    }),
+                ))
+                .into_any_element(),
+        )
+    }
+
     fn render_bridge_prompt(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (proto, search, input) = self.bridge_prompt.clone()?;
         let network =
@@ -1395,6 +1508,7 @@ impl AppView {
             || self.create.is_some()
             || self.quick.is_some()
             || self.bridge_prompt.is_some()
+            || self.status_prompt.is_some()
             || self.confirm_leave.is_some()
             || self.verify_open
             || self.mobile_panel != MobilePanel::Start
@@ -1427,6 +1541,7 @@ impl AppView {
             true
         } else if self.confirm_leave.take().is_some()
             || self.bridge_prompt.take().is_some()
+            || self.status_prompt.take().is_some()
             || self.quick.take().is_some()
             || self.login.take().is_some()
             || self.create.take().is_some()
@@ -3026,7 +3141,16 @@ impl AppView {
                     .child(
                         typo(div().truncate(), TypeRole::BodySmall)
                             .text_color(c(if syncing { ON_VAR } else { status_color }))
-                            .child(if syncing { acc.meta.user_id.clone() } else { status_text.to_owned() }),
+                            .child(if syncing {
+                                // Your custom status message, else your Matrix ID.
+                                self.own_status
+                                    .get(&acc.meta.id)
+                                    .cloned()
+                                    .flatten()
+                                    .unwrap_or_else(|| acc.meta.user_id.clone())
+                            } else {
+                                status_text.to_owned()
+                            }),
                     ),
             )
             .children(others.into_iter().map(|(text, mention)| count_pill(text, mention)));
@@ -3128,6 +3252,7 @@ impl AppView {
         let verify_target = self.panel_account().map(|a| a.meta.id);
         let mut options = vec![("add", "Add account")];
         if verify_target.is_some() {
+            options.push(("status", "Status"));
             options.push(("verify", "Verify"));
         }
         let this = cx.entity().downgrade();
@@ -3136,11 +3261,17 @@ impl AppView {
             .options(options)
             .icon("add", sym("person_add"))
             .icon("verify", sym("verified_user"))
+            .icon("status", sym("edit_note"))
             .full_width()
             .on_activate(move |value, window, cx| {
                 let value = value.clone();
                 let _ = this.update(cx, |this, cx| match value.as_ref() {
                     "add" => this.open_login(None, window, cx),
+                    "status" => {
+                        if let Some(id) = verify_target {
+                            this.open_status_prompt(id, window, cx);
+                        }
+                    }
                     "verify" => {
                         if let Some(id) = verify_target {
                             this.switcher_open = false;
@@ -3815,6 +3946,7 @@ impl Render for AppView {
             .children(self.closing.iter().cloned())
             .children(self.render_quick(cx))
             .children(self.render_bridge_prompt(cx))
+            .children(self.render_status_prompt(cx))
             .when_some(self.confirm_leave.clone(), |d, r| {
                 let this = cx.entity().downgrade();
                 d.child(

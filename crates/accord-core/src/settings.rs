@@ -193,6 +193,27 @@ impl Account {
     }
 }
 
+/// A status message as it is stored: trimmed, single line, at most 128 characters; empty
+/// means none.
+pub fn normalize_status(status: Option<&str>) -> Option<String> {
+    let s = status?.split_whitespace().collect::<Vec<_>>().join(" ");
+    let s: String = s.chars().take(128).collect();
+    (!s.is_empty()).then_some(s)
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::normalize_status;
+
+    #[test]
+    fn normalizes() {
+        assert_eq!(normalize_status(None), None);
+        assert_eq!(normalize_status(Some("   ")), None);
+        assert_eq!(normalize_status(Some(" On  a\nbreak ")), Some("On a break".into()));
+        assert_eq!(normalize_status(Some(&"x".repeat(200))).map(|s| s.len()), Some(128));
+    }
+}
+
 /// Someone's online status, as their server reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresenceInfo {
@@ -207,13 +228,20 @@ impl Account {
     /// The other person's status in a direct chat. `None` when the room isn't a DM, the server
     /// doesn't share presence (Beeper and matrix.org don't), or nothing is known.
     pub async fn dm_presence(&self, room: &matrix_sdk::ruma::RoomId) -> Option<PresenceInfo> {
+        let r = self.client.get_room(room)?;
+        let targets = r.direct_targets();
+        let user = targets.iter().find_map(|t| t.as_user_id())?.to_owned();
+        self.user_presence(user.as_str()).await
+    }
+
+    /// Anyone's online status and custom status message (`status_msg`), when their server
+    /// shares presence. `None` when nothing is known.
+    pub async fn user_presence(&self, user: &str) -> Option<PresenceInfo> {
         use matrix_sdk::ruma::{api::client::presence::get_presence, presence::PresenceState};
         if self.is_beeper() {
             return None; // Beeper answers 501: it has no presence.
         }
-        let r = self.client.get_room(room)?;
-        let targets = r.direct_targets();
-        let user = targets.iter().find_map(|t| t.as_user_id())?.to_owned();
+        let user = matrix_sdk::ruma::UserId::parse(user).ok()?;
         let res = self.client.send(get_presence::v3::Request::new(user)).await.ok()?;
         #[allow(deprecated)]
         let status = res.status_msg.filter(|s| !s.is_empty());
@@ -228,6 +256,27 @@ impl Account {
             last_active_ms_ago: last,
             status,
         })
+    }
+
+    /// Your own custom status message, if one is set.
+    pub async fn own_status_message(&self) -> Option<String> {
+        let me = self.client.user_id()?.to_string();
+        self.user_presence(&me).await.and_then(|p| p.status)
+    }
+
+    /// Set (or with `None` / empty, clear) your custom status message. `share_online` keeps
+    /// your presence as online; otherwise it stays offline and only the message is shared.
+    pub async fn set_status_message(&self, status: Option<&str>, share_online: bool) -> Result<()> {
+        use matrix_sdk::ruma::{api::client::presence::set_presence, presence::PresenceState};
+        if self.is_beeper() {
+            return Err(Error::Other("This server doesn't support status messages".into()));
+        }
+        let user = self.client.user_id().ok_or_else(|| Error::Other("not signed in".into()))?.to_owned();
+        let state = if share_online { PresenceState::Online } else { PresenceState::Offline };
+        let mut req = set_presence::v3::Request::new(user, state);
+        req.status_msg = Some(normalize_status(status).unwrap_or_default());
+        self.client.send(req).await?;
+        Ok(())
     }
 
     /// Share (or stop sharing) that you're online.

@@ -58,6 +58,8 @@ struct AccountData {
     ignored: Vec<String>,
     /// Beeper: each network's bridge and its logins.
     bridges: Option<Vec<accord_core::BridgeStatus>>,
+    /// Your custom status message (presence `status_msg`).
+    status_msg: Option<String>,
 }
 
 pub struct SettingsView {
@@ -75,6 +77,7 @@ pub struct SettingsView {
     show_key: Option<String>,
     label: Entity<InputState>,
     display_name: Entity<InputState>,
+    status_msg: Entity<InputState>,
     recovery: Entity<InputState>,
     passphrase: Entity<InputState>,
     keyword: Entity<InputState>,
@@ -123,6 +126,7 @@ impl SettingsView {
             show_key: None,
             label: input(cx, window),
             display_name: input(cx, window),
+            status_msg: input(cx, window),
             recovery: input(cx, window),
             passphrase: cx.new(|cx| InputState::new(window, cx).masked(true)),
             keyword: input(cx, window),
@@ -190,11 +194,14 @@ impl SettingsView {
                     None
                 },
                 ignored: a.ignored_users(),
+                status_msg: a.own_status_message().await,
             })
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Some(Ok(data)) = task.await {
-                let _ = this.update(cx, |this, cx| {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let status = data.status_msg.clone().unwrap_or_default();
+                    this.status_msg.update(cx, |s, cx| s.set_value(status, window, cx));
                     this.data = data;
                     cx.notify();
                 });
@@ -451,6 +458,37 @@ impl SettingsView {
                     });
                 }),
             ));
+        let status = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(div().flex_1().child(
+                TextField::new("profile-status", &self.status_msg)
+                    .outlined()
+                    .label(tr("Status message"))
+                    .placeholder(tr("What's happening?"))
+                    .w_full(),
+            ))
+            .when(self.data.status_msg.is_some(), |d| {
+                d.child(MaterialButton::new("profile-status-clear").variant(ButtonVariant::Text).child(tr("Clear")).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.status_msg.update(cx, |s, cx| s.set_value("", window, cx));
+                        let online = Prefs::get(cx).share_presence;
+                        this.act("Status cleared", window, cx, move |a| {
+                            Box::pin(async move { a.set_status_message(None, online).await })
+                        });
+                    }),
+                ))
+            })
+            .child(MaterialButton::new("profile-status-save").variant(ButtonVariant::Tonal).child(tr("Set")).on_click(
+                cx.listener(|this, _, window, cx| {
+                    let text = this.status_msg.read(cx).value().to_string();
+                    let online = Prefs::get(cx).share_presence;
+                    this.act("Status updated", window, cx, move |a| {
+                        Box::pin(async move { a.set_status_message(Some(&text), online).await })
+                    });
+                }),
+            ));
         let picture = Row::new("profile-avatar", "Change picture")
             .icon("image")
             .desc("Shown to everyone in every room")
@@ -477,7 +515,14 @@ impl SettingsView {
             }));
         page()
             .children(self.account_picker(cx))
-            .child(group(Some("Profile"), vec![card("profile-name-card", name.into_any_element()), picture]))
+            .child(group(
+                Some("Profile"),
+                vec![
+                    card("profile-name-card", name.into_any_element()),
+                    card("profile-status-card", status.into_any_element()),
+                    picture,
+                ],
+            ))
             .children(self.account_controls(cx))
             .into_any_element()
     }
