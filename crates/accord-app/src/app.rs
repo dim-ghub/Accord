@@ -755,6 +755,8 @@ impl AppView {
     fn unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.locked = false;
         self.lock_error = None;
+        // The biometric prompt itself pauses the activity; that doesn't count as leaving.
+        self.hidden_since = None;
         self.lock_pin.update(cx, |s, cx| s.set_value("", window, cx));
         window.focus(&self.focus, cx);
         cx.notify();
