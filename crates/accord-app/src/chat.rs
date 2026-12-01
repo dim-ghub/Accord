@@ -291,6 +291,8 @@ pub struct ChatView {
     /// The thread this view shows, if it is a thread panel.
     thread_root: Option<String>,
     attach_open: bool,
+    /// Waveform scrubbing: the clip and bar last sought to while dragging.
+    scrub: Option<(String, usize)>,
     /// Files in the pre-send preview, and its caption field.
     staged: Option<compose::Staged>,
     stage_caption: Entity<InputState>,
@@ -712,6 +714,7 @@ impl ChatView {
             thread_root,
             source_view: None,
             attach_open: false,
+            scrub: None,
             staged: None,
             stage_caption,
             header_menu_open: false,

@@ -86,6 +86,7 @@ impl ChatView {
         for (i, b) in bars.iter().enumerate() {
             let at = i as f32 / BARS as f32;
             let (k, s, r) = (key.clone(), source.clone(), room.clone());
+            let k2 = key.clone();
             wave = wave.child(
                 div()
                     .id(SharedString::from(format!("bar-{key}-{i}")))
@@ -97,6 +98,21 @@ impl ChatView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_audio(k.clone(), s.clone(), r.clone(), Some(at), cx)
                     }))
+                    // Scrub: dragging across the waveform with the button held seeks as it goes.
+                    .on_mouse_move(cx.listener(move |this, e: &gpui::MouseMoveEvent, _, cx| {
+                        if e.pressed_button != Some(gpui::MouseButton::Left) {
+                            return;
+                        }
+                        if this.scrub.as_ref() == Some(&(k2.clone(), i)) {
+                            return;
+                        }
+                        this.scrub = Some((k2.clone(), i));
+                        if let Some(Some(clip)) = this.clips.get(&k2).cloned() {
+                            let to = clip.duration().mul_f32(at);
+                            let _ = cx.global_mut::<AudioOut>().seek(k2.clone(), &clip, to);
+                            cx.notify();
+                        }
+                    }))
                     .child(div().w_full().h(px((b * 28.).max(4.))).rounded_full().bg(if at < progress {
                         c(PRIMARY)
                     } else {
@@ -105,10 +121,31 @@ impl ChatView {
             );
         }
         let shown_time = if playing || !pos.is_zero() { fmt_time(pos) } else { fmt_time(total) };
-        let player =
-            div().flex().items_center().gap(px(12.)).child(button).child(wave).child(
-                typo(div().w(px(40.)).flex_none().text_color(c(ON_VAR)), TypeRole::LabelMedium).child(shown_time),
-            );
+        // Speed: 1× → 1.5× → 2×, for every clip.
+        let speed = cx.global::<AudioOut>().speed();
+        let speed_chip = div()
+            .id(SharedString::from(format!("speed-{key}")))
+            .accessible(gpui::Role::Button, "Playback speed")
+            .flex_none()
+            .px(px(6.))
+            .py(px(2.))
+            .rounded_full()
+            .bg(c(SURFACE_HIER))
+            .cursor_pointer()
+            .on_click(cx.listener(move |_, _, _, cx| {
+                let out = cx.global_mut::<AudioOut>();
+                out.set_speed(crate::audio::next_speed(speed));
+                cx.notify();
+            }))
+            .child(typo(div().text_color(c(ON_VAR)), TypeRole::LabelSmall).child(crate::audio::speed_label(speed)));
+        let player = div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(button)
+            .child(wave)
+            .child(typo(div().w(px(40.)).flex_none().text_color(c(ON_VAR)), TypeRole::LabelMedium).child(shown_time))
+            .child(speed_chip);
         super::shaped(div(), self.body_shape.0)
             .w(px(320.))
             .px(px(12.))
@@ -142,6 +179,8 @@ impl ChatView {
                 let out = cx.global_mut::<AudioOut>();
                 let current = out.current.as_deref() == Some(key.as_str());
                 let result = match seek {
+                    // Seeking a clip that isn't playing starts it there.
+                    Some(f) if current => out.seek(key, &clip, clip.duration().mul_f32(f)),
                     Some(f) => out.play(key, &clip, clip.duration().mul_f32(f)),
                     None if current && out.is_playing(&key) => {
                         out.pause();
@@ -263,9 +302,10 @@ impl ChatView {
 
     /// The composer while recording: a red dot, the time, a live level meter and cancel.
     pub(super) fn render_recording(&self, rec: &crate::audio::Recorder, cx: &mut Context<Self>) -> AnyElement {
-        let elapsed = rec.started.elapsed();
+        let elapsed = rec.elapsed();
         let level = rec.level();
-        let blink = (elapsed.as_millis() / 500).is_multiple_of(2);
+        let paused = rec.is_paused();
+        let blink = paused || (rec.started.elapsed().as_millis() / 500).is_multiple_of(2);
         div()
             .h(px(48.))
             .px(px(8.))
@@ -278,14 +318,34 @@ impl ChatView {
                 IconButton::new("record-cancel", sym("delete"), "Discard")
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_recording(cx))),
             )
-            .child(div().size(px(10.)).rounded_full().bg(c(DANGER)).opacity(if blink { 1. } else { 0.3 }))
+            .child(div().size(px(10.)).rounded_full().bg(c(if paused { ON_VAR } else { DANGER })).opacity(if blink { 1. } else { 0.3 }))
             .child(typo(div().w(px(44.)).text_color(c(ON)), TypeRole::LabelLarge).child(fmt_time(elapsed)))
             .child(div().flex_1().min_w(px(0.)).child(
                 LinearProgress::new("record-level", tr("Microphone level")).value(Some(level.sqrt().clamp(0., 1.))),
             ))
             .child(
-                typo(div().pr(px(8.)).text_color(c(ON_VAR)), TypeRole::BodySmall)
-                    .child(tr("Recording… send with the arrow")),
+                IconButton::new(
+                    "record-pause",
+                    sym(if paused { "mic" } else { "pause" }),
+                    if paused { "Resume recording" } else { "Pause recording" },
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(rec) = this.recording.as_mut() {
+                        if rec.is_paused() {
+                            rec.resume();
+                        } else {
+                            rec.pause();
+                        }
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                typo(div().pr(px(8.)).text_color(c(ON_VAR)), TypeRole::BodySmall).child(tr(if paused {
+                    "Paused… send with the arrow"
+                } else {
+                    "Recording… send with the arrow"
+                })),
             )
             .into_any_element()
     }

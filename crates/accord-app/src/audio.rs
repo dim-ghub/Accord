@@ -168,9 +168,29 @@ pub struct AudioOut {
     /// (Wall-clock rather than samples taken by the device, which come in uneven chunks.)
     played: Duration,
     running_since: Option<Instant>,
+    /// Playback speed (1×, 1.5× or 2×), kept across clips.
+    speed: f32,
 }
 
 impl Global for AudioOut {}
+
+/// The playback speeds the speed chip cycles through.
+pub const SPEEDS: [f32; 3] = [1.0, 1.5, 2.0];
+
+/// The speed after `s` (1× → 1.5× → 2× → 1×).
+pub fn next_speed(s: f32) -> f32 {
+    let i = SPEEDS.iter().position(|x| (x - s).abs() < 0.01).unwrap_or(0);
+    SPEEDS[(i + 1) % SPEEDS.len()]
+}
+
+/// "1×", "1.5×", "2×".
+pub fn speed_label(s: f32) -> String {
+    if (s.fract()).abs() < 0.01 {
+        format!("{}×", s as u32)
+    } else {
+        format!("{s:.1}×")
+    }
+}
 
 impl AudioOut {
     fn ensure_sink(&mut self) -> Result<&rodio::MixerDeviceSink, String> {
@@ -192,6 +212,7 @@ impl AudioOut {
         let start = ((from.as_secs_f64() * clip.rate as f64) as usize * clip.channels as usize).min(clip.samples.len());
         let data: Vec<rodio::Sample> = clip.samples[start..].iter().map(|s| *s as rodio::Sample).collect();
         player.append(rodio::buffer::SamplesBuffer::new(channels, rate, data));
+        player.set_speed(self.speed());
         self.player = Some(player);
         self.current = Some(key);
         self.duration = clip.duration();
@@ -207,8 +228,40 @@ impl AudioOut {
             p.pause();
         }
         if let Some(t) = self.running_since.take() {
-            self.played += t.elapsed();
+            self.played += t.elapsed().mul_f32(self.speed());
         }
+    }
+
+    /// The playback speed (1× until changed).
+    pub fn speed(&self) -> f32 {
+        if self.speed > 0. {
+            self.speed
+        } else {
+            1.
+        }
+    }
+
+    /// Change the speed, also for the clip playing now.
+    pub fn set_speed(&mut self, speed: f32) {
+        // Bank the time played at the old speed before switching.
+        if let Some(t) = self.running_since.take() {
+            self.played += t.elapsed().mul_f32(self.speed());
+            self.running_since = Some(Instant::now());
+        }
+        self.speed = speed;
+        if let Some(p) = &self.player {
+            p.set_speed(speed);
+        }
+    }
+
+    /// Jump to `to` in `clip` (the one for `key`), staying paused if it was paused.
+    pub fn seek(&mut self, key: String, clip: &Clip, to: Duration) -> Result<(), String> {
+        let was_paused = self.current.as_deref() == Some(key.as_str()) && self.running_since.is_none();
+        self.play(key, clip, to)?;
+        if was_paused {
+            self.pause();
+        }
+        Ok(())
     }
 
     pub fn resume(&mut self) {
@@ -227,7 +280,7 @@ impl AudioOut {
     }
 
     fn elapsed(&self) -> Duration {
-        self.offset + self.played + self.running_since.map(|t| t.elapsed()).unwrap_or_default()
+        self.offset + self.played + self.running_since.map(|t| t.elapsed().mul_f32(self.speed())).unwrap_or_default()
     }
 
     pub fn is_playing(&self, key: &str) -> bool {
@@ -256,6 +309,10 @@ type RecordResult = Result<(Vec<f32>, u16, u32), String>;
 /// A voice message being recorded.
 pub struct Recorder {
     stop: Arc<AtomicBool>,
+    /// While set, the microphone keeps running but its samples are dropped.
+    paused: Arc<AtomicBool>,
+    paused_total: Duration,
+    paused_since: Option<Instant>,
     /// The latest input level (0–1, as f32 bits), for the live meter.
     level: Arc<AtomicU32>,
     thread: Option<std::thread::JoinHandle<RecordResult>>,
@@ -266,9 +323,10 @@ impl Recorder {
     /// Open the default microphone and start recording.
     pub fn start() -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
         let level = Arc::new(AtomicU32::new(0));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-        let (s, l) = (stop.clone(), level.clone());
+        let (s, l, pz) = (stop.clone(), level.clone(), paused.clone());
         let thread = std::thread::spawn(move || {
             let mic = rodio::microphone::MicrophoneBuilder::new()
                 .default_device()
@@ -291,6 +349,10 @@ impl Recorder {
             let mut n = 0usize;
             while !s.load(Ordering::Relaxed) {
                 let Some(x) = mic.next() else { break };
+                if pz.load(Ordering::Relaxed) {
+                    // Paused: keep draining the device, keep nothing.
+                    continue;
+                }
                 out.push(x);
                 peak = peak.max(x.abs());
                 n += 1;
@@ -303,7 +365,41 @@ impl Recorder {
             Ok((out, channels, rate))
         });
         ready_rx.recv().map_err(|e| e.to_string())??;
-        Ok(Self { stop, level, thread: Some(thread), started: Instant::now() })
+        Ok(Self {
+            stop,
+            paused,
+            paused_total: Duration::ZERO,
+            paused_since: None,
+            level,
+            thread: Some(thread),
+            started: Instant::now(),
+        })
+    }
+
+    /// Pause recording (the time and level meter stop too).
+    pub fn pause(&mut self) {
+        if self.paused_since.is_none() {
+            self.paused.store(true, Ordering::Relaxed);
+            self.paused_since = Some(Instant::now());
+            self.level.store(0f32.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn resume(&mut self) {
+        if let Some(t) = self.paused_since.take() {
+            self.paused_total += t.elapsed();
+            self.paused.store(false, Ordering::Relaxed);
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused_since.is_some()
+    }
+
+    /// How long has been recorded (pauses excluded).
+    pub fn elapsed(&self) -> Duration {
+        let paused = self.paused_total + self.paused_since.map(|t| t.elapsed()).unwrap_or_default();
+        self.started.elapsed().saturating_sub(paused)
     }
 
     pub fn level(&self) -> f32 {
@@ -328,6 +424,17 @@ impl Drop for Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speeds_cycle() {
+        assert_eq!(next_speed(1.0), 1.5);
+        assert_eq!(next_speed(1.5), 2.0);
+        assert_eq!(next_speed(2.0), 1.0);
+        assert_eq!(next_speed(0.0), 1.5);
+        assert_eq!(speed_label(1.0), "1×");
+        assert_eq!(speed_label(1.5), "1.5×");
+        assert_eq!(AudioOut::default().speed(), 1.0);
+    }
 
     #[test]
     fn opus_round_trip() {
