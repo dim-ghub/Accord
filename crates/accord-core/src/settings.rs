@@ -191,6 +191,167 @@ impl Account {
     pub fn ignored_users(&self) -> Vec<String> {
         self.client.subscribe_to_ignore_user_list_changes().get().iter().map(|u| u.to_string()).collect()
     }
+
+    /// Whether invites from people who don't share a room with you should be ignored.
+    pub async fn ignore_unknown_invites(&self) -> bool {
+        use matrix_sdk::ruma::events::GlobalAccountDataEventType;
+        let Ok(Some(raw)) = self
+            .client
+            .account()
+            .account_data_raw(GlobalAccountDataEventType::from("dev.accord.invite_rules"))
+            .await
+        else {
+            return false;
+        };
+        serde_json::from_str::<serde_json::Value>(raw.json().get())
+            .ok()
+            .and_then(|v| v["content"]["ignore_unknown"].as_bool())
+            .unwrap_or(false)
+    }
+
+    /// Persist the "ignore invites from unknown people" rule in Matrix account data.
+    pub async fn set_ignore_unknown_invites(&self, ignore: bool) -> Result<()> {
+        use matrix_sdk::ruma::events::GlobalAccountDataEventType;
+        let content = serde_json::json!({ "ignore_unknown": ignore });
+        let raw = matrix_sdk::ruma::serde::Raw::new(&content).map_err(Error::other)?.cast_unchecked();
+        self.client
+            .account()
+            .set_account_data_raw(GlobalAccountDataEventType::from("dev.accord.invite_rules"), raw)
+            .await?;
+        Ok(())
+    }
+
+    /// Subscribed Mjolnir / Draupnir moderation policy lists (`org.matrix.mjolnir.watched_lists`).
+    pub async fn moderation_policy_lists(&self) -> Vec<ModerationPolicyList> {
+        use matrix_sdk::ruma::events::{GlobalAccountDataEventType, StateEventType};
+        let refs = match self
+            .client
+            .account()
+            .account_data_raw(GlobalAccountDataEventType::from("org.matrix.mjolnir.watched_lists"))
+            .await
+        {
+            Ok(Some(raw)) => serde_json::from_str::<serde_json::Value>(raw.json().get())
+                .ok()
+                .and_then(|v| {
+                    v["content"]["references"].as_array().map(|arr| {
+                        arr.iter().filter_map(|x| x.as_str().map(ToOwned::to_owned)).collect::<Vec<_>>()
+                    })
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let mut out = Vec::with_capacity(refs.len());
+        for room_id_str in refs {
+            let mut name = room_id_str.clone();
+            let mut rule_count = 0usize;
+            if let Ok(rid) = matrix_sdk::ruma::RoomId::parse(&room_id_str) {
+                if let Some(r) = self.client.get_room(&rid) {
+                    if let Some(dn) = r.cached_display_name() {
+                        name = dn.to_string();
+                    }
+                    for ty in ["m.policy.rule.user", "m.policy.rule.room", "m.policy.rule.server"] {
+                        if let Ok(evs) = r.get_state_events(StateEventType::from(ty)).await {
+                            rule_count += evs.len();
+                        }
+                    }
+                }
+            }
+            out.push(ModerationPolicyList { room_id: room_id_str, name, rule_count });
+        }
+        out
+    }
+
+    /// Subscribe to a Mjolnir / Draupnir moderation policy list room (by room ID or `#alias:server`).
+    pub async fn subscribe_policy_list(&self, room_or_alias: &str) -> Result<ModerationPolicyList> {
+        use matrix_sdk::ruma::events::GlobalAccountDataEventType;
+        let input = room_or_alias.trim();
+        if input.is_empty() {
+            return Err(Error::Other("Enter a room ID or alias".into()));
+        }
+        let room_id = if input.starts_with('#') {
+            let alias = matrix_sdk::ruma::RoomAliasId::parse(input)
+                .map_err(|e| Error::Other(format!("Invalid room alias: {e}")))?;
+            self.client.resolve_room_alias(&alias).await?.room_id
+        } else {
+            matrix_sdk::ruma::RoomId::parse(input)
+                .map_err(|e| Error::Other(format!("Invalid room ID: {e}")))?
+        };
+        if self.client.get_room(&room_id).is_none() {
+            let _ = self.client.join_room_by_id(&room_id).await;
+        }
+        let mut lists = self.moderation_policy_lists().await;
+        let rid_str = room_id.to_string();
+        if !lists.iter().any(|l| l.room_id == rid_str) {
+            let mut refs: Vec<String> = lists.iter().map(|l| l.room_id.clone()).collect();
+            refs.push(rid_str.clone());
+            let content = serde_json::json!({ "references": refs });
+            let raw = matrix_sdk::ruma::serde::Raw::new(&content).map_err(Error::other)?.cast_unchecked();
+            self.client
+                .account()
+                .set_account_data_raw(GlobalAccountDataEventType::from("org.matrix.mjolnir.watched_lists"), raw)
+                .await?;
+            lists = self.moderation_policy_lists().await;
+        }
+        Ok(lists
+            .into_iter()
+            .find(|l| l.room_id == rid_str)
+            .unwrap_or(ModerationPolicyList { room_id: rid_str.clone(), name: rid_str, rule_count: 0 }))
+    }
+
+    /// Unsubscribe from a Mjolnir / Draupnir moderation policy list room.
+    pub async fn unsubscribe_policy_list(&self, room_id: &str) -> Result<()> {
+        use matrix_sdk::ruma::events::GlobalAccountDataEventType;
+        let refs: Vec<String> = self
+            .moderation_policy_lists()
+            .await
+            .into_iter()
+            .filter(|l| l.room_id != room_id)
+            .map(|l| l.room_id)
+            .collect();
+        let content = serde_json::json!({ "references": refs });
+        let raw = matrix_sdk::ruma::serde::Raw::new(&content).map_err(Error::other)?.cast_unchecked();
+        self.client
+            .account()
+            .set_account_data_raw(GlobalAccountDataEventType::from("org.matrix.mjolnir.watched_lists"), raw)
+            .await?;
+        Ok(())
+    }
+}
+
+/// A subscribed Mjolnir / Draupnir moderation policy list room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModerationPolicyList {
+    pub room_id: String,
+    pub name: String,
+    pub rule_count: usize,
+}
+
+/// Matrix policy rule glob matching (`*` = zero or more chars, `?` = single char, per MSC2313).
+pub fn policy_matches_glob(pattern: &str, value: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let v: Vec<char> = value.chars().collect();
+    let (mut pi, mut vi) = (0usize, 0usize);
+    let (mut star_p, mut star_v) = (None, 0usize);
+    while vi < v.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == v[vi]) {
+            pi += 1;
+            vi += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            star_v = vi;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_v += 1;
+            vi = star_v;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 /// A status message as it is stored: trimmed, single line, at most 128 characters; empty
@@ -211,6 +372,16 @@ mod status_tests {
         assert_eq!(normalize_status(Some("   ")), None);
         assert_eq!(normalize_status(Some(" On  a\nbreak ")), Some("On a break".into()));
         assert_eq!(normalize_status(Some(&"x".repeat(200))).map(|s| s.len()), Some(128));
+    }
+
+    #[test]
+    fn policy_glob_matching() {
+        use super::policy_matches_glob;
+        assert!(policy_matches_glob("*@spam.example", "@bot@spam.example"));
+        assert!(policy_matches_glob("@bad_?:example.org", "@bad_1:example.org"));
+        assert!(!policy_matches_glob("@bad_?:example.org", "@bad_12:example.org"));
+        assert!(policy_matches_glob("*:evil.tld", "@alice:evil.tld"));
+        assert!(!policy_matches_glob("*:evil.tld", "@alice:good.tld"));
     }
 }
 

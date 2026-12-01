@@ -63,6 +63,10 @@ struct AccountData {
     bridges: Option<Vec<accord_core::BridgeStatus>>,
     /// Your custom status message (presence `status_msg`).
     status_msg: Option<String>,
+    /// Ignore invites from people who don't share a room with you.
+    ignore_unknown_invites: bool,
+    /// Subscribed Mjolnir / Draupnir moderation policy lists.
+    policy_lists: Vec<accord_core::ModerationPolicyList>,
 }
 
 pub struct SettingsView {
@@ -101,6 +105,8 @@ pub struct SettingsView {
     confirm: Option<(String, Confirmed)>,
     /// The session whose menu is open.
     session_menu: Option<String>,
+    /// Room ID or alias input for subscribing to a moderation policy list.
+    policy_list_input: Entity<InputState>,
     /// Filters the navigation.
     search: Entity<InputState>,
     /// On compact/phone screens, whether we've drilled into a section detail page.
@@ -152,6 +158,7 @@ impl SettingsView {
             renaming: None,
             confirm: None,
             session_menu: None,
+            policy_list_input: cx.new(|cx| InputState::new(window, cx).placeholder(tr("#list:server or !room:server"))),
             search: cx.new(|cx| InputState::new(window, cx).placeholder(tr("Search settings"))),
             mobile_detail: false,
             detail_anim: None,
@@ -209,6 +216,8 @@ impl SettingsView {
                 },
                 ignored: a.ignored_users(),
                 status_msg: a.own_status_message().await,
+                ignore_unknown_invites: a.ignore_unknown_invites().await,
+                policy_lists: a.moderation_policy_lists().await,
             })
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -1220,6 +1229,82 @@ impl SettingsView {
         if !rows.is_empty() {
             p = p.child(group(Some("Sessions"), rows));
         }
+
+        // Invite rules & moderation policy lists (Mjolnir / Draupnir).
+        let ignore_unknown = self.data.ignore_unknown_invites;
+        let this_inv = cx.entity().downgrade();
+        let mut mod_rows = vec![Row::new("sec-ignore-unknown", tr("Ignore invites from unknown people"))
+            .icon("person_off")
+            .desc(tr("Automatically filter room invites from users you don't share a room with"))
+            .switch(ignore_unknown)
+            .on_click(std::rc::Rc::new(move |window, cx| {
+                let next = !ignore_unknown;
+                let _ = this_inv.update(cx, |this, cx| {
+                    this.data.ignore_unknown_invites = next;
+                    this.act("Invite rule updated", window, cx, move |a| {
+                        Box::pin(async move { a.set_ignore_unknown_invites(next).await })
+                    });
+                });
+            }))];
+        for list in &self.data.policy_lists {
+            let rid = list.room_id.clone();
+            let this_pol = cx.entity().downgrade();
+            let desc = if list.rule_count > 0 {
+                format!("{} · {} rules", list.room_id, list.rule_count)
+            } else {
+                list.room_id.clone()
+            };
+            mod_rows.push(
+                Row::new(format!("pol-{rid}"), list.name.clone())
+                    .icon("gavel")
+                    .desc(desc)
+                    .trailing_text(tr("Unsubscribe"))
+                    .on_click(std::rc::Rc::new(move |window, cx| {
+                        let rid = rid.clone();
+                        let _ = this_pol.update(cx, |this, cx| {
+                            this.act("Unsubscribed from policy list", window, cx, move |a| {
+                                Box::pin(async move { a.unsubscribe_policy_list(&rid).await })
+                            });
+                        });
+                    })),
+            );
+        }
+        mod_rows.push(card(
+            "sec-policy-add",
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div().flex_1().child(
+                        TextField::new("policy-list-input", &self.policy_list_input)
+                            .outlined()
+                            .label(tr("Subscribe to Mjolnir / Draupnir policy list"))
+                            .w_full(),
+                    ),
+                )
+                .child(
+                    MaterialButton::new("policy-list-sub")
+                        .variant(ButtonVariant::Filled)
+                        .child(tr("Subscribe"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let val = this.policy_list_input.read(cx).value().trim().to_owned();
+                            if val.is_empty() {
+                                return;
+                            }
+                            this.policy_list_input.update(cx, |s, cx| s.set_value("", window, cx));
+                            this.act("Subscribed to policy list", window, cx, move |a| {
+                                Box::pin(async move {
+                                    a.subscribe_policy_list(&val).await?;
+                                    Ok(())
+                                })
+                            });
+                        })),
+                )
+                .into_any_element(),
+        ));
+        p = p.child(group(Some("Invite rules & moderation"), mod_rows));
+
         p.into_any_element()
     }
 
