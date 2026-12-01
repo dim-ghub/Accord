@@ -33,8 +33,11 @@ pub struct TrayActive(pub bool);
 
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
 impl gpui::Global for TrayActive {}
-#[cfg_attr(target_os = "android", path = "video_stub.rs")]
+#[cfg_attr(target_os = "android", path = "video_android.rs")]
 mod video;
+/// Android video conversion, compiled everywhere so its helpers are unit-tested.
+#[cfg(all(test, not(target_os = "android")))]
+mod video_android;
 
 use std::sync::Arc;
 
