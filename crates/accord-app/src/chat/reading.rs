@@ -796,7 +796,7 @@ impl ChatView {
         )
     }
 
-    pub(super) fn open_search(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_search(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
         let field = cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx));
         cx.subscribe(&field, |this: &mut Self, _, ev: &gpui_kit::component::input::InputEvent, cx| {
             if let gpui_kit::component::input::InputEvent::PressEnter { .. } = ev {

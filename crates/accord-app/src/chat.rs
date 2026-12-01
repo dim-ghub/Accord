@@ -777,6 +777,16 @@ impl ChatView {
         self.summary = summary;
     }
 
+    /// Mark all sources of this open conversation as read (used by `Shift+Esc`).
+    pub(crate) fn mark_current_read(&self) {
+        let tls: Vec<_> = self.sources.iter().filter_map(|s| s.timeline.clone()).collect();
+        self.rt.spawn(async move {
+            for tl in tls {
+                let _ = tl.mark_read_with(false).await;
+            }
+        });
+    }
+
     fn render_live_beacons(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

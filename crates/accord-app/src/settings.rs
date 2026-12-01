@@ -113,6 +113,8 @@ pub struct SettingsView {
     policy_list_input: Entity<InputState>,
     /// Filters the navigation.
     search: Entity<InputState>,
+    /// Filters the Keyboard Shortcuts reference page.
+    shortcuts_search: Entity<InputState>,
     /// On compact/phone screens, whether we've drilled into a section detail page.
     mobile_detail: bool,
     /// Lampcord Phoenix push/pop transition progress for mobile settings (entering_detail, start).
@@ -166,11 +168,13 @@ impl SettingsView {
             selected_sessions: std::collections::HashSet::new(),
             policy_list_input: cx.new(|cx| InputState::new(window, cx).placeholder(tr("#list:server or !room:server"))),
             search: cx.new(|cx| InputState::new(window, cx).placeholder(tr("Search settings"))),
+            shortcuts_search: cx.new(|cx| InputState::new(window, cx).placeholder(tr("Filter shortcuts"))),
             mobile_detail: false,
             detail_anim: None,
             mgr,
         };
         cx.observe(&this.search, |_, _, cx| cx.notify()).detach();
+        cx.observe(&this.shortcuts_search, |_, _, cx| cx.notify()).detach();
         this.load(window, cx);
         this
     }
@@ -1835,9 +1839,16 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn shortcuts_section(&self) -> AnyElement {
-        const KEYS: [(&str, &str); 12] = [
+    fn shortcuts_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        const KEYS: [(&str, &str); 19] = [
             ("Ctrl+K", "Jump to a conversation (any account)"),
+            ("Alt+Shift+Down", "Next unread conversation"),
+            ("Alt+Shift+Up", "Previous unread conversation"),
+            ("Shift+Escape", "Mark current conversation as read"),
+            ("Ctrl+F", "Search messages in current conversation"),
+            ("Ctrl+,", "Open Settings"),
+            ("Ctrl+Shift+M", "Toggle Do Not Disturb"),
+            ("Double-click / Double-tap", "Edit your own message, or reply to another"),
             ("Enter", "Send"),
             ("Shift+Enter", "New line"),
             ("Ctrl+B / Ctrl+I", "Bold / italic"),
@@ -1850,11 +1861,21 @@ impl SettingsView {
             ("Right-click", "Room and message menus"),
             ("Ctrl+click", "Open a link without asking"),
         ];
-        let rows = KEYS
-            .iter()
-            .enumerate()
-            .map(|(i, (k, what))| Row::new(format!("key-{i}"), *what).icon("keyboard").trailing_text(*k).plain())
-            .collect();
+        let q = self.shortcuts_search.read(cx).value().trim().to_ascii_lowercase();
+        let mut rows: Vec<Seg> = vec![card(
+            "shortcuts-filter-card",
+            TextField::new("shortcuts-filter", &self.shortcuts_search)
+                .outlined()
+                .label(tr("Search keyboard shortcuts"))
+                .w_full()
+                .into_any_element(),
+        )];
+        for (i, (k, what)) in KEYS.iter().enumerate() {
+            if !q.is_empty() && !k.to_ascii_lowercase().contains(&q) && !what.to_ascii_lowercase().contains(&q) {
+                continue;
+            }
+            rows.push(Row::new(format!("key-{i}"), *what).icon("keyboard").trailing_text(*k).plain());
+        }
         page().child(group(Some("Keyboard shortcuts"), rows)).into_any_element()
     }
 
@@ -2563,7 +2584,7 @@ impl Render for SettingsView {
             Section::Voice => self.voice_section(cx),
             Section::Appearance => self.appearance_section(cx),
             Section::Chat => self.chat_section(cx),
-            Section::Shortcuts => self.shortcuts_section(),
+            Section::Shortcuts => self.shortcuts_section(cx),
             Section::Application => self.application_section(cx),
             Section::About => self.about_section(cx),
         };

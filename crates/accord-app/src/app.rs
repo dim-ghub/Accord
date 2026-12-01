@@ -2266,6 +2266,28 @@ impl AppView {
         }
     }
 
+    /// Jump to the next (`forward = true`) or previous (`forward = false`) unread conversation.
+    fn jump_unread(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let unread_keys: Vec<RoomKey> = self
+            .rooms
+            .iter()
+            .filter(|r| r.unread_notifications > 0 || r.unread_messages > 0 || r.is_marked_unread)
+            .map(|r| r.key.clone())
+            .collect();
+        if unread_keys.is_empty() {
+            self.toast = Some("No unread conversations".into());
+            cx.notify();
+            return;
+        }
+        let next = match self.room.as_ref().and_then(|cur| unread_keys.iter().position(|k| k == cur)) {
+            Some(idx) if forward => unread_keys[(idx + 1) % unread_keys.len()].clone(),
+            Some(idx) => unread_keys[(idx + unread_keys.len() - 1) % unread_keys.len()].clone(),
+            None if forward => unread_keys[0].clone(),
+            None => unread_keys[unread_keys.len() - 1].clone(),
+        };
+        self.open_room(next, window, cx);
+    }
+
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let compact = crate::theme::is_compact(window);
         if self.settings.is_some() && !self.settings_closing {
@@ -4457,13 +4479,51 @@ impl Render for AppView {
             // App-wide shortcuts, from wherever focus is.
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
                 let k = &ev.keystroke;
-                if (k.modifiers.control || k.modifiers.platform) && k.key == "k" {
-                    if this.quick.is_some() {
-                        this.close_quick(window, cx);
-                    } else {
-                        this.open_quick(window, cx);
+                let primary = k.modifiers.control || k.modifiers.platform;
+                match k.key.as_str() {
+                    "k" if primary && !k.modifiers.shift && !k.modifiers.alt => {
+                        if this.quick.is_some() {
+                            this.close_quick(window, cx);
+                        } else {
+                            this.open_quick(window, cx);
+                        }
+                        cx.stop_propagation();
                     }
-                    cx.stop_propagation();
+                    "f" if primary && !k.modifiers.shift && !k.modifiers.alt => {
+                        if let Some(chat) = &this.chat {
+                            chat.update(cx, |c, cx| c.open_search(window, cx));
+                            cx.stop_propagation();
+                        }
+                    }
+                    "," if primary && !k.modifiers.alt => {
+                        this.open_settings(window, cx);
+                        cx.stop_propagation();
+                    }
+                    "m" if primary && k.modifiers.shift && !k.modifiers.alt => {
+                        let n = this.mgr.notifications();
+                        let next = !n.do_not_disturb();
+                        n.set_do_not_disturb(next);
+                        this.toast = Some(if next { "Do not disturb is on" } else { "Do not disturb is off" }.into());
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    "down" if k.modifiers.alt && k.modifiers.shift => {
+                        this.jump_unread(true, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "up" if k.modifiers.alt && k.modifiers.shift => {
+                        this.jump_unread(false, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" if k.modifiers.shift => {
+                        if let Some(chat) = &this.chat {
+                            chat.read(cx).mark_current_read();
+                            this.toast = Some("Marked as read".into());
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }
+                    _ => {}
                 }
             }))
             .bg(c(RAIL))
