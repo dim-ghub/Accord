@@ -105,6 +105,10 @@ pub struct SettingsView {
     confirm: Option<(String, Confirmed)>,
     /// The session whose menu is open.
     session_menu: Option<String>,
+    /// Enhanced Session Manager: show only sessions inactive for >90 days.
+    sessions_inactive_only: bool,
+    /// Enhanced Session Manager: selected device IDs for bulk sign-out.
+    selected_sessions: std::collections::HashSet<String>,
     /// Room ID or alias input for subscribing to a moderation policy list.
     policy_list_input: Entity<InputState>,
     /// Filters the navigation.
@@ -158,6 +162,8 @@ impl SettingsView {
             renaming: None,
             confirm: None,
             session_menu: None,
+            sessions_inactive_only: false,
+            selected_sessions: std::collections::HashSet::new(),
             policy_list_input: cx.new(|cx| InputState::new(window, cx).placeholder(tr("#list:server or !room:server"))),
             search: cx.new(|cx| InputState::new(window, cx).placeholder(tr("Search settings"))),
             mobile_detail: false,
@@ -1130,10 +1136,82 @@ impl SettingsView {
             ],
         ));
 
-        // Sessions.
+        // Sessions: enhanced manager with Inactive (>90d) filter, client type, IP/timestamp, and bulk sign-out.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let inactive_count = self.data.devices.iter().filter(|d| d.is_inactive(now_ms)).count();
+        let selected_count = self.selected_sessions.len();
         let mut rows = Vec::new();
+        if !self.data.devices.is_empty() {
+            let inactive_only = self.sessions_inactive_only;
+            let total_count = self.data.devices.len();
+            rows.push(card(
+                "sec-sessions-toolbar",
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        MaterialButton::new("sess-filter-all")
+                            .variant(if !inactive_only { ButtonVariant::Filled } else { ButtonVariant::Outlined })
+                            .child(format!("All ({total_count})"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sessions_inactive_only = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        MaterialButton::new("sess-filter-inactive")
+                            .variant(if inactive_only { ButtonVariant::Filled } else { ButtonVariant::Outlined })
+                            .child(format!("Inactive >90d ({inactive_count})"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sessions_inactive_only = true;
+                                cx.notify();
+                            })),
+                    )
+                    .when(inactive_count > 0, |d| {
+                        d.child(
+                            MaterialButton::new("sess-select-inactive")
+                                .variant(ButtonVariant::Tonal)
+                                .child(tr("Select inactive"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    for dev in &this.data.devices {
+                                        if dev.is_inactive(now_ms) {
+                                            this.selected_sessions.insert(dev.id.clone());
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(selected_count > 0, |d| {
+                        d.child(
+                            MaterialButton::new("sess-bulk-signout")
+                                .variant(ButtonVariant::Filled)
+                                .tone(ButtonTone::Danger)
+                                .child(format!("Sign out selected ({selected_count})"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let ids: Vec<String> = this.selected_sessions.drain().collect();
+                                    let pass = this.password.read(cx).value().to_string();
+                                    let pass = (!pass.is_empty()).then_some(pass);
+                                    this.act("Signed out selected sessions", window, cx, move |a| {
+                                        Box::pin(async move { a.delete_devices(&ids, pass.as_deref()).await })
+                                    });
+                                })),
+                        )
+                    })
+                    .into_any_element(),
+            ));
+        }
         for d in &self.data.devices {
-            let (id1, id2) = (d.id.clone(), d.id.clone());
+            let inactive = d.is_inactive(now_ms);
+            if self.sessions_inactive_only && !inactive {
+                continue;
+            }
+            let (id1, id2, id3) = (d.id.clone(), d.id.clone(), d.id.clone());
             if self.renaming.as_deref() == Some(d.id.as_str()) {
                 let field = div()
                     .flex()
@@ -1159,21 +1237,28 @@ impl SettingsView {
             let when = d
                 .last_seen_ms
                 .and_then(|ms| chrono::DateTime::from_timestamp_millis(ms as i64))
-                .map(|t| t.with_timezone(&chrono::Local).format("%e %b %Y").to_string())
-                .unwrap_or_default();
+                .map(|t| t.with_timezone(&chrono::Local).format("%e %b %Y %H:%M").to_string())
+                .unwrap_or_else(|| "Never seen".into());
             let name = d.name.clone().unwrap_or_else(|| d.id.clone());
-            let sub = [Some(d.id.clone()), d.last_seen_ip.clone(), Some(when)]
-                .into_iter()
-                .flatten()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ");
+            let selected = self.selected_sessions.contains(&d.id);
+            let sub = [
+                Some(d.client_kind().to_owned()),
+                Some(d.id.clone()),
+                d.last_seen_ip.clone(),
+                Some(when),
+                inactive.then(|| "Inactive >90d".to_owned()),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
             let current = d.current;
             let name2 = name.clone();
-            // The row opens a menu: rename, and sign out for other sessions.
+            // The row opens a menu: select for bulk sign-out, rename, and sign out for other sessions.
             let this = cx.entity().downgrade();
-            let (t1, t2) = (this.clone(), this);
-            let mut menu = MaterialMenu::new(SharedString::from(format!("dev-menu-{}", d.id))).width(200.).item(
+            let (t1, t2, t3) = (this.clone(), this.clone(), this);
+            let mut menu = MaterialMenu::new(SharedString::from(format!("dev-menu-{}", d.id))).width(220.).item(
                 MaterialMenuItem::new(tr("Rename")).leading(icon("edit", 20., ON_VAR)).on_click(
                     move |_, window, cx| {
                         let (id, n) = (id1.clone(), name2.clone());
@@ -1187,18 +1272,40 @@ impl SettingsView {
                 ),
             );
             if !current {
-                menu = menu.item(MaterialMenuItem::new(tr("Sign out")).leading(icon("logout", 20., ON_VAR)).on_click(
-                    move |_, window, cx| {
-                        let id = id2.clone();
-                        let _ = t2.update(cx, |this, cx| {
-                            this.session_menu = None;
-                            this.sign_out_device(id, window, cx);
-                        });
-                    },
-                ));
+                menu = menu
+                    .item(
+                        MaterialMenuItem::new(if selected { tr("Deselect") } else { tr("Select for bulk sign-out") })
+                            .leading(icon(if selected { "check_box" } else { "check_box_outline_blank" }, 20., ON_VAR))
+                            .on_click(move |_, _, cx| {
+                                let id = id3.clone();
+                                let _ = t3.update(cx, |this, cx| {
+                                    this.session_menu = None;
+                                    if !this.selected_sessions.remove(&id) {
+                                        this.selected_sessions.insert(id);
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .item(MaterialMenuItem::new(tr("Sign out")).leading(icon("logout", 20., ON_VAR)).on_click(
+                        move |_, window, cx| {
+                            let id = id2.clone();
+                            let _ = t2.update(cx, |this, cx| {
+                                this.session_menu = None;
+                                this.sign_out_device(id, window, cx);
+                            });
+                        },
+                    ));
             }
-            let item = Row::new(format!("dev-{}", d.id), if current { format!("{name} (this one)") } else { name })
-                .icon(if current { "computer" } else { "devices" })
+            let title = if current {
+                format!("{name} (this one)")
+            } else if selected {
+                format!("✓ {name}")
+            } else {
+                name
+            };
+            let item = Row::new(format!("dev-{}", d.id), title)
+                .icon(d.client_icon())
                 .desc(sub)
                 .icon_trailing_more()
                 .item();

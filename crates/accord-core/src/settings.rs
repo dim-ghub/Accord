@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{account::Account, rooms::RoomNotificationMode, Error, Result};
 
+/// 90 days in milliseconds: threshold for marking a session inactive.
+pub const INACTIVE_SESSION_MS: u64 = 90 * 24 * 60 * 60 * 1000;
+
 /// One signed-in session of this account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceInfo {
@@ -14,6 +17,57 @@ pub struct DeviceInfo {
     pub last_seen_ms: Option<u64>,
     /// This is the session Accord is using.
     pub current: bool,
+}
+
+impl DeviceInfo {
+    /// Whether this session has been inactive for more than 90 days (never true for the current session).
+    pub fn is_inactive(&self, now_ms: u64) -> bool {
+        if self.current {
+            return false;
+        }
+        match self.last_seen_ms {
+            Some(ts) => now_ms.saturating_sub(ts) > INACTIVE_SESSION_MS,
+            None => true,
+        }
+    }
+
+    /// Best-effort client category inferred from the session's display name / user-agent.
+    pub fn client_kind(&self) -> &'static str {
+        let lower = self.name.as_deref().unwrap_or_default().to_ascii_lowercase();
+        if lower.contains("android") || lower.contains("ios") || lower.contains("iphone") || lower.contains("mobile") {
+            "Mobile"
+        } else if lower.contains("firefox")
+            || lower.contains("chrome")
+            || lower.contains("safari")
+            || lower.contains("edge")
+            || lower.contains("web")
+            || lower.contains("http")
+        {
+            "Web"
+        } else if lower.contains("linux")
+            || lower.contains("macos")
+            || lower.contains("windows")
+            || lower.contains("desktop")
+            || lower.contains("accord")
+        {
+            "Desktop"
+        } else {
+            "Device"
+        }
+    }
+
+    /// Material symbol name for this session's client type.
+    pub fn client_icon(&self) -> &'static str {
+        if self.current {
+            return "computer";
+        }
+        match self.client_kind() {
+            "Mobile" => "smartphone",
+            "Web" => "language",
+            "Desktop" => "computer",
+            _ => "devices",
+        }
+    }
 }
 
 impl Account {
@@ -51,14 +105,22 @@ impl Account {
     /// Sign out another session. Servers ask for the password again; accounts signed in through
     /// the browser manage sessions on the account page instead.
     pub async fn delete_device(&self, id: &str, password: Option<&str>) -> Result<()> {
+        self.delete_devices(&[id.to_owned()], password).await
+    }
+
+    /// Sign out multiple sessions in a single `/delete_devices` call (with optional UIAA password).
+    pub async fn delete_devices(&self, ids: &[String], password: Option<&str>) -> Result<()> {
         use matrix_sdk::ruma::api::client::uiaa::{AuthData, MatrixUserIdentifier, Password, UserIdentifier};
-        let id: matrix_sdk::ruma::OwnedDeviceId = id.into();
-        match self.client.delete_devices(std::slice::from_ref(&id), None).await {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let owned: Vec<matrix_sdk::ruma::OwnedDeviceId> = ids.iter().map(|s| s.as_str().into()).collect();
+        match self.client.delete_devices(&owned, None).await {
             Ok(_) => Ok(()),
             Err(e) => {
                 let Some(info) = e.as_uiaa_response() else { return Err(e.into()) };
                 let Some(password) = password else {
-                    return Err(Error::Other("your server wants your password to sign that session out".into()));
+                    return Err(Error::Other("your server wants your password to sign those sessions out".into()));
                 };
                 let user = self.client.user_id().ok_or_else(|| Error::Other("not signed in".into()))?;
                 let mut auth = Password::new(
@@ -66,7 +128,7 @@ impl Account {
                     password.to_owned(),
                 );
                 auth.session = info.session.clone();
-                self.client.delete_devices(&[id], Some(AuthData::Password(auth))).await?;
+                self.client.delete_devices(&owned, Some(AuthData::Password(auth))).await?;
                 Ok(())
             }
         }
@@ -382,6 +444,32 @@ mod status_tests {
         assert!(!policy_matches_glob("@bad_?:example.org", "@bad_12:example.org"));
         assert!(policy_matches_glob("*:evil.tld", "@alice:evil.tld"));
         assert!(!policy_matches_glob("*:evil.tld", "@alice:good.tld"));
+    }
+
+    #[test]
+    fn device_inactivity_and_client_kind() {
+        use super::{DeviceInfo, INACTIVE_SESSION_MS};
+        let now = 200 * 24 * 60 * 60 * 1000u64;
+        let active = DeviceInfo {
+            id: "A".into(),
+            name: Some("Element Android".into()),
+            last_seen_ip: Some("1.2.3.4".into()),
+            last_seen_ms: Some(now - 10_000),
+            current: false,
+        };
+        assert!(!active.is_inactive(now));
+        assert_eq!(active.client_kind(), "Mobile");
+        assert_eq!(active.client_icon(), "smartphone");
+
+        let stale = DeviceInfo {
+            id: "B".into(),
+            name: Some("Firefox on Linux".into()),
+            last_seen_ip: None,
+            last_seen_ms: Some(now - INACTIVE_SESSION_MS - 1),
+            current: false,
+        };
+        assert!(stale.is_inactive(now));
+        assert_eq!(stale.client_kind(), "Web");
     }
 }
 
