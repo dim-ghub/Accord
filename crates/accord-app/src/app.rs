@@ -696,13 +696,16 @@ impl AppView {
                                 t.verify_open = true;
                             }
                             VerifyMsg::Ask(emojis, tx) => {
-                                let label = t.verify.as_ref().map(|v| v.label.clone()).unwrap_or_default();
+                                let (label, cancel) = match t.verify.as_mut() {
+                                    Some(v) => (v.label.clone(), v.cancel.take()),
+                                    None => (String::new(), None),
+                                };
                                 t.verify = Some(VerifyPrompt {
                                     label,
                                     stage: VerifyStage::Compare(emojis),
                                     answer: Some(tx),
                                     want_sas: None,
-                                    cancel: None,
+                                    cancel,
                                     scan: None,
                                 });
                                 t.verify_open = true;
@@ -735,13 +738,16 @@ impl AppView {
                                 t.verify_open = true;
                             }
                             VerifyMsg::Scanned(tx) => {
-                                let label = t.verify.as_ref().map(|v| v.label.clone()).unwrap_or_default();
+                                let (label, cancel) = match t.verify.as_mut() {
+                                    Some(v) => (v.label.clone(), v.cancel.take()),
+                                    None => (String::new(), None),
+                                };
                                 t.verify = Some(VerifyPrompt {
                                     label,
                                     stage: VerifyStage::Scanned,
                                     answer: Some(tx),
                                     want_sas: None,
-                                    cancel: None,
+                                    cancel,
                                     scan: None,
                                 });
                                 t.verify_open = true;
@@ -2407,13 +2413,20 @@ impl AppView {
             use futures::FutureExt;
             let Ok(a) = mgr.account(&account) else { return };
             let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+            let mut cancel_rx = cancel_rx.fuse();
             let is_incoming = matches!(&incoming, Some((_, flow)) if !flow.is_empty());
 
             let request = match incoming {
                 // Verifying another person (outgoing).
                 Some((user, flow)) if flow.is_empty() => {
                     let _ = tx.unbounded_send(VerifyMsg::Stage(label.clone(), VerifyStage::Waiting, Some(cancel_tx)));
-                    a.request_user_verification(&user).await
+                    futures::select_biased! {
+                        _ = cancel_rx => {
+                            let _ = tx.unbounded_send(VerifyMsg::Dismiss);
+                            return;
+                        }
+                        res = a.request_user_verification(&user).fuse() => res,
+                    }
                 }
                 // Incoming verification request from another device or user: ask Accept / Decline first.
                 Some((user, flow)) => match a.verification_request(&user, &flow).await {
@@ -2463,7 +2476,21 @@ impl AppView {
                 // Outgoing self-verification for this device.
                 None => {
                     let _ = tx.unbounded_send(VerifyMsg::Stage(label.clone(), VerifyStage::Waiting, Some(cancel_tx)));
-                    if a.wait_ready(Duration::from_secs(60)).await.is_err() {
+                    let ready = futures::select_biased! {
+                        _ = cancel_rx => {
+                            let _ = tx.unbounded_send(VerifyMsg::Dismiss);
+                            return;
+                        }
+                        res = a.wait_ready(Duration::from_secs(60)).fuse() => res,
+                    };
+                    if let Err(e) = ready {
+                        let _ = tx.unbounded_send(VerifyMsg::Stage(
+                            label,
+                            VerifyStage::Finished(format!(
+                                "Couldn't start verification ({e}). You can try again from Settings → Security."
+                            )),
+                            None,
+                        ));
                         return;
                     }
                     match a.encryption_status().await {
@@ -2477,7 +2504,13 @@ impl AppView {
                         }
                         _ => {}
                     }
-                    a.request_self_verification().await
+                    futures::select_biased! {
+                        _ = cancel_rx => {
+                            let _ = tx.unbounded_send(VerifyMsg::Dismiss);
+                            return;
+                        }
+                        res = a.request_self_verification().fuse() => res,
+                    }
                 }
             };
             let outcome = match request {
@@ -2533,6 +2566,10 @@ impl AppView {
                 Err(e) => Err(e),
             };
             let text = match outcome {
+                Ok(VerificationOutcome::UserCancelled) => {
+                    let _ = tx.unbounded_send(VerifyMsg::Dismiss);
+                    return;
+                }
                 Ok(VerificationOutcome::Verified) => {
                     if is_incoming {
                         "Verified.".to_owned()
@@ -4196,6 +4233,7 @@ impl AppView {
     }
 
     fn cancel_verify(&mut self, cx: &mut Context<Self>) {
+        crate::os::keep_alive(false);
         if let Some(v) = &mut self.verify {
             if let Some(tx) = v.cancel.take() {
                 let _ = tx.send(());

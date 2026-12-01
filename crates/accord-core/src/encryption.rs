@@ -66,10 +66,16 @@ pub enum VerificationOutcome {
     Verified,
     /// The user said the emojis did not match.
     Mismatch,
+    /// Cancelled locally by the user clicking Cancel.
+    UserCancelled,
     Cancelled {
         reason: String,
     },
 }
+
+/// Maximum time to wait for the other device at any single verification step before timing out
+/// cleanly (Matrix spec recommends cancelling unresponsive verification flows after 2 minutes).
+const VERIFICATION_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Methods Accord supports: emoji comparison (SAS), showing a QR code for another device to
 /// scan and, on Android (which has a camera scanner), scanning theirs.
@@ -110,15 +116,16 @@ impl Account {
         }
         let mut changes = request.changes();
         let mut state = request.state();
+        let mut never_cancel = std::future::pending::<()>().fuse();
         loop {
             match state {
                 VerificationRequestState::Ready { .. } if request.we_started() => {
                     if let Some(sas) = request.start_sas().await.map_err(Error::other)? {
-                        return self.run_sas(sas, &mut confirm).await;
+                        return self.run_sas(sas, &mut confirm, &mut never_cancel).await;
                     }
                 }
                 VerificationRequestState::Transitioned { verification: Verification::SasV1(sas) } => {
-                    return self.run_sas(sas, &mut confirm).await;
+                    return self.run_sas(sas, &mut confirm, &mut never_cancel).await;
                 }
                 VerificationRequestState::Transitioned { .. } => {
                     request.cancel().await.map_err(Error::other)?;
@@ -207,7 +214,7 @@ impl Account {
                     if !showed_qr && !scan_offered {
                         if request.we_started() {
                             if let Some(sas) = request.start_sas().await.map_err(Error::other)? {
-                                return self.run_sas(sas, &mut confirm).await;
+                                return self.run_sas(sas, &mut confirm, &mut cancel).await;
                             }
                         } else {
                             // Give the requester a brief window to start SAS first; if it doesn't
@@ -217,11 +224,11 @@ impl Account {
                     }
                 }
                 VerificationRequestState::Transitioned { verification: Verification::SasV1(sas) } => {
-                    return self.run_sas(sas, &mut confirm).await;
+                    return self.run_sas(sas, &mut confirm, &mut cancel).await;
                 }
                 VerificationRequestState::Transitioned { verification: Verification::QrV1(qr) } => {
                     // The other device scanned our code (or we scanned theirs).
-                    return Self::run_qr(qr, &mut confirm_scanned).await;
+                    return Self::run_qr(qr, &mut confirm_scanned, &mut cancel).await;
                 }
                 VerificationRequestState::Transitioned { .. } => {
                     request.cancel().await.map_err(Error::other)?;
@@ -233,9 +240,15 @@ impl Account {
                 }
                 _ => {}
             }
-            // Wait for the next state, user choosing emoji, a scanned code, fallback timer, or
-            // cancellation.
+            // Wait for the next state, user choosing emoji, a scanned code, fallback timer,
+            // cancellation, or step timeout (so a silently-expired remote device never hangs the UI).
+            let step_timeout = tokio::time::sleep(VERIFICATION_STEP_TIMEOUT).fuse();
+            futures_util::pin_mut!(step_timeout);
             let next = futures_util::select_biased! {
+                _ = cancel => {
+                    let _ = request.cancel().await;
+                    return Ok(VerificationOutcome::UserCancelled);
+                }
                 s = changes.next().fuse() => s,
                 code = scanned.next().fuse() => {
                     let Some(code) = code else { continue };
@@ -243,18 +256,14 @@ impl Account {
                         continue; // Not a verification code: keep scanning.
                     };
                     match request.scan_qr_code(data).await.map_err(Error::other)? {
-                        Some(qr) => return Self::run_qr(qr, &mut confirm_scanned).await,
+                        Some(qr) => return Self::run_qr(qr, &mut confirm_scanned, &mut cancel).await,
                         None => continue,
                     }
-                }
-                _ = cancel => {
-                    let _ = request.cancel().await;
-                    return Ok(VerificationOutcome::Cancelled { reason: "Cancelled.".into() });
                 }
                 _ = want_sas => {
                     if request.we_started() || request.is_ready() {
                         if let Some(sas) = request.start_sas().await.map_err(Error::other)? {
-                            return self.run_sas(sas, &mut confirm).await;
+                            return self.run_sas(sas, &mut confirm, &mut cancel).await;
                         }
                     }
                     continue;
@@ -268,10 +277,16 @@ impl Account {
                     fallback_sas = None;
                     if request.is_ready() {
                         if let Some(sas) = request.start_sas().await.map_err(Error::other)? {
-                            return self.run_sas(sas, &mut confirm).await;
+                            return self.run_sas(sas, &mut confirm, &mut cancel).await;
                         }
                     }
                     continue;
+                }
+                _ = step_timeout => {
+                    let _ = request.cancel().await;
+                    return Ok(VerificationOutcome::Cancelled {
+                        reason: "Timed out waiting for the other device.".into(),
+                    });
                 }
             };
             state = match next {
@@ -282,14 +297,16 @@ impl Account {
     }
 
     /// Follow a QR verification to its end: confirm a scan of our code (`confirm_scanned`), or
-    /// wait for the other side to confirm ours.
-    async fn run_qr<C, CF>(
+    /// wait for the other side to confirm ours. Always honours `cancel` and step timeouts.
+    async fn run_qr<C, CF, X>(
         qr: matrix_sdk::encryption::verification::QrVerification,
         confirm_scanned: &mut C,
+        mut cancel: &mut X,
     ) -> Result<VerificationOutcome>
     where
         C: FnMut() -> CF,
         CF: std::future::Future<Output = bool>,
+        X: futures_util::future::FusedFuture<Output = ()> + Unpin,
     {
         use matrix_sdk::encryption::verification::QrVerificationState;
         let mut qr_changes = qr.changes();
@@ -297,7 +314,14 @@ impl Account {
         loop {
             match qs {
                 QrVerificationState::Scanned => {
-                    if confirm_scanned().await {
+                    let ans = futures_util::select_biased! {
+                        _ = cancel => {
+                            let _ = qr.cancel().await;
+                            return Ok(VerificationOutcome::UserCancelled);
+                        }
+                        yes = confirm_scanned().fuse() => yes,
+                    };
+                    if ans {
                         qr.confirm().await.map_err(Error::other)?;
                     } else {
                         qr.cancel().await.map_err(Error::other)?;
@@ -310,17 +334,37 @@ impl Account {
                 }
                 _ => {}
             }
-            qs = match qr_changes.next().await {
-                Some(s) => s,
-                None => return Ok(VerificationOutcome::Cancelled { reason: "verification stream ended".into() }),
+            let step_timeout = tokio::time::sleep(VERIFICATION_STEP_TIMEOUT).fuse();
+            futures_util::pin_mut!(step_timeout);
+            qs = futures_util::select_biased! {
+                _ = cancel => {
+                    let _ = qr.cancel().await;
+                    return Ok(VerificationOutcome::UserCancelled);
+                }
+                s = qr_changes.next().fuse() => match s {
+                    Some(s) => s,
+                    None => return Ok(VerificationOutcome::Cancelled { reason: "verification stream ended".into() }),
+                },
+                _ = step_timeout => {
+                    let _ = qr.cancel().await;
+                    return Ok(VerificationOutcome::Cancelled {
+                        reason: "Timed out waiting for the other device.".into(),
+                    });
+                }
             };
         }
     }
 
-    async fn run_sas<F, Fut>(&self, sas: SasVerification, confirm: &mut F) -> Result<VerificationOutcome>
+    async fn run_sas<F, Fut, X>(
+        &self,
+        sas: SasVerification,
+        confirm: &mut F,
+        mut cancel: &mut X,
+    ) -> Result<VerificationOutcome>
     where
         F: FnMut(Vec<SasEmoji>) -> Fut,
         Fut: std::future::Future<Output = bool>,
+        X: futures_util::future::FusedFuture<Output = ()> + Unpin,
     {
         if !sas.we_started() {
             sas.accept().await.map_err(Error::other)?;
@@ -343,7 +387,14 @@ impl Account {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    if confirm(emojis).await {
+                    let ans = futures_util::select_biased! {
+                        _ = cancel => {
+                            let _ = sas.cancel().await;
+                            return Ok(VerificationOutcome::UserCancelled);
+                        }
+                        yes = confirm(emojis).fuse() => yes,
+                    };
+                    if ans {
                         sas.confirm().await.map_err(Error::other)?;
                     } else {
                         sas.mismatch().await.map_err(Error::other)?;
@@ -356,9 +407,23 @@ impl Account {
                 }
                 _ => {}
             }
-            state = match changes.next().await {
-                Some(s) => s,
-                None => return Ok(VerificationOutcome::Cancelled { reason: "verification stream ended".into() }),
+            let step_timeout = tokio::time::sleep(VERIFICATION_STEP_TIMEOUT).fuse();
+            futures_util::pin_mut!(step_timeout);
+            state = futures_util::select_biased! {
+                _ = cancel => {
+                    let _ = sas.cancel().await;
+                    return Ok(VerificationOutcome::UserCancelled);
+                }
+                s = changes.next().fuse() => match s {
+                    Some(s) => s,
+                    None => return Ok(VerificationOutcome::Cancelled { reason: "verification stream ended".into() }),
+                },
+                _ = step_timeout => {
+                    let _ = sas.cancel().await;
+                    return Ok(VerificationOutcome::Cancelled {
+                        reason: "Timed out waiting for the other device.".into(),
+                    });
+                }
             };
         }
     }
