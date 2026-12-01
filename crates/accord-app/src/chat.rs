@@ -282,6 +282,10 @@ pub struct ChatView {
     /// Poll history dialog: `Some(false)` shows active polls, `Some(true)` ended ones.
     poll_history: Option<bool>,
     lightbox: Option<reading::Lightbox>,
+    /// Image viewer: zoom (1 = fit), pan offset when zoomed, and the swipe-down distance.
+    lightbox_zoom: f32,
+    lightbox_pan: (f32, f32),
+    lightbox_swipe: f32,
     /// Runs of state events the person expanded.
     expanded_states: std::collections::HashSet<String>,
     /// The thread this view shows, if it is a thread panel.
@@ -697,6 +701,9 @@ impl ChatView {
             perms: Default::default(),
             poll_history: None,
             lightbox: None,
+            lightbox_zoom: 1.,
+            lightbox_pan: (0., 0.),
+            lightbox_swipe: 0.,
             expanded_states: Default::default(),
             thread_root,
             source_view: None,
@@ -1290,6 +1297,9 @@ impl ChatView {
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.lightbox = Some((image2.clone(), name.clone(), full.clone(), room2.clone()));
+                                this.lightbox_zoom = 1.;
+                                this.lightbox_pan = (0., 0.);
+                                this.lightbox_swipe = 0.;
                                 cx.notify();
                             }))
                             // Images aren't clipped by their parent's corners: round them too.

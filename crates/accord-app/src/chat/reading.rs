@@ -531,13 +531,29 @@ impl ChatView {
     /// Full-size image viewer over the conversation; click or Escape closes it.
     pub(super) fn render_lightbox(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (image, name, source, room) = self.lightbox.clone()?;
+        let (zoom, (pan_x, pan_y), swipe) = (self.lightbox_zoom, self.lightbox_pan, self.lightbox_swipe);
+        // Swiping down (unzoomed) fades the viewer out as it follows the finger.
+        let fade = (1. - swipe.abs() / 400.).clamp(0.3, 1.);
+        // The picture fills a clipped box; zooming enlarges it around the centre, then pans.
+        let inset = -(zoom - 1.) / 2.;
+        let picture = div().relative().w_full().h(gpui::relative(0.85)).overflow_hidden().child(
+            img(image)
+                .absolute()
+                .w(gpui::relative(zoom))
+                .h(gpui::relative(zoom))
+                .left(gpui::relative(inset))
+                .top(gpui::relative(inset))
+                .ml(px(pan_x))
+                .mt(px(pan_y + swipe))
+                .object_fit(gpui::ObjectFit::Contain),
+        );
         Some(
             enter_overlay(
                 div()
                     .id("lightbox")
                     .absolute()
                     .inset_0()
-                    .bg(gpui::rgba(0x000000dd))
+                    .bg(gpui::black().opacity(0.87 * fade))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -545,10 +561,51 @@ impl ChatView {
                     .gap(px(12.))
                     .p(px(24.))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.lightbox = None;
+                        if this.lightbox_zoom > 1.01 {
+                            // Zoomed in: a tap goes back to fitting the screen first.
+                            this.lightbox_zoom = 1.;
+                            this.lightbox_pan = (0., 0.);
+                        } else {
+                            this.lightbox = None;
+                        }
                         cx.notify();
                     }))
-                    .child(img(image).max_w_full().max_h(gpui::relative(0.85)).object_fit(gpui::ObjectFit::Contain))
+                    // Pinch (two fingers, or a trackpad) zooms between 1× and 5×.
+                    .on_pinch(cx.listener(|this, e: &gpui::PinchEvent, _, cx| {
+                        this.lightbox_zoom = (this.lightbox_zoom * (1. + e.delta)).clamp(1., 5.);
+                        if this.lightbox_zoom <= 1.01 {
+                            this.lightbox_pan = (0., 0.);
+                        }
+                        this.lightbox_swipe = 0.;
+                        cx.notify();
+                    }))
+                    // Dragging pans a zoomed picture; unzoomed, a long enough swipe down (or up)
+                    // closes the viewer.
+                    .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, _, cx| {
+                        let d = e.delta.pixel_delta(px(20.));
+                        let (dx, dy) = (f32::from(d.x), f32::from(d.y));
+                        if this.lightbox_zoom > 1.01 {
+                            let limit = 600. * (this.lightbox_zoom - 1.);
+                            this.lightbox_pan = (
+                                (this.lightbox_pan.0 + dx).clamp(-limit, limit),
+                                (this.lightbox_pan.1 + dy).clamp(-limit, limit),
+                            );
+                        } else {
+                            this.lightbox_swipe += dy;
+                            if matches!(e.touch_phase, gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled) {
+                                if this.lightbox_swipe.abs() > 140. {
+                                    this.lightbox = None;
+                                }
+                                this.lightbox_swipe = 0.;
+                            } else if this.lightbox_swipe.abs() > 260. {
+                                this.lightbox = None;
+                                this.lightbox_swipe = 0.;
+                            }
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child(picture)
                     .child(
                         div()
                             .flex()

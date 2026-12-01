@@ -1260,6 +1260,10 @@ impl PlatformWindow for AndroidPlatformWindow {
             let mut next_id = 0u64;
             let mut active_touches = HashMap::new();
             let mut swipe: Option<SwipeTrack> = None;
+            // Two-finger pinch → `PlatformInput::Pinch` (GPUI's touch recognizer doesn't do
+            // pinches yet): finger positions by Android pointer id, and the last distance.
+            let mut fingers: HashMap<i32, (f32, f32)> = HashMap::new();
+            let mut pinch_dist: Option<f32> = None;
             let long_press_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let long_press_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
             self.window.on_touch(move |touch| {
@@ -1290,6 +1294,47 @@ impl PlatformWindow for AndroidPlatformWindow {
                 let lx = touch.x / scale;
                 let ly = touch.y / scale;
                 let logical_w = window.logical_size().width.0.max(1.0);
+
+                match phase {
+                    gpui::TouchPhase::Started | gpui::TouchPhase::Moved => {
+                        fingers.insert(touch.id, (lx, ly));
+                    }
+                    gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled => {
+                        fingers.remove(&touch.id);
+                    }
+                }
+                {
+                    let pinch = |phase: gpui::TouchPhase, cx: f32, cy: f32, delta: f32| {
+                        gpui::PlatformInput::Pinch(gpui::PinchEvent {
+                            position: gpui::point(gpui::px(cx), gpui::px(cy)),
+                            delta,
+                            modifiers: gpui::Modifiers::none(),
+                            phase,
+                        })
+                    };
+                    if fingers.len() == 2 {
+                        let mut it = fingers.values();
+                        let (a, b) = (*it.next().unwrap(), *it.next().unwrap());
+                        let dist = ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
+                        let (cx, cy) = ((a.0 + b.0) / 2., (a.1 + b.1) / 2.);
+                        match pinch_dist {
+                            None => {
+                                pinch_dist = Some(dist);
+                                cb.lock()(pinch(gpui::TouchPhase::Started, cx, cy, 0.));
+                            }
+                            Some(prev) if prev > 1. => {
+                                let delta = dist / prev - 1.;
+                                if delta.abs() > 0.002 {
+                                    pinch_dist = Some(dist);
+                                    cb.lock()(pinch(gpui::TouchPhase::Moved, cx, cy, delta));
+                                }
+                            }
+                            Some(_) => pinch_dist = Some(dist),
+                        }
+                    } else if pinch_dist.take().is_some() {
+                        cb.lock()(pinch(gpui::TouchPhase::Ended, lx, ly, 0.));
+                    }
+                }
 
                 // Recognize single-finger horizontal swipes (away from the 28dp edge-back zone)
                 // and 450ms long-presses (synthesized as desktop right-click so all context menus
