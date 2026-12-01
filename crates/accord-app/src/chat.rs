@@ -187,6 +187,7 @@ impl ChatView {
             || !self.suggestions.is_empty()
             || self.search.is_some()
             || self.lightbox.is_some()
+            || self.doc.is_some()
             || self.video.is_some()
             || self.poll_draft.is_some()
             || self.location_draft.is_some()
@@ -195,7 +196,7 @@ impl ChatView {
 
     /// Close mobile bottom sheets (message action drawer or inline emoji picker) if open.
     pub fn close_action_sheet(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.action_sheet.take().is_some() || self.emoji_open.take().is_some() {
+        if self.action_sheet.take().is_some() || self.emoji_open.take().is_some() || self.doc.take().is_some() {
             cx.notify();
             true
         } else {
@@ -293,6 +294,8 @@ pub struct ChatView {
     attach_open: bool,
     /// Waveform scrubbing: the clip and bar last sought to while dragging.
     scrub: Option<(String, usize)>,
+    /// The document viewer (PDF, Markdown, text and code attachments), while open.
+    doc: Option<reading::DocView>,
     /// Files in the pre-send preview, and its caption field.
     staged: Option<compose::Staged>,
     stage_caption: Entity<InputState>,
@@ -715,6 +718,7 @@ impl ChatView {
             source_view: None,
             attach_open: false,
             scrub: None,
+            doc: None,
             staged: None,
             stage_caption,
             header_menu_open: false,
@@ -1339,6 +1343,9 @@ impl ChatView {
             Body::File { name, detail, source, icon: ic } => {
                 let room = room.clone();
                 let label = name.clone();
+                // Previewable documents open in the viewer; the download icon still saves.
+                let kind = crate::viewer::kind_for(&name, None);
+                let (save_name, save_source, save_room) = (name.clone(), source.clone(), room.clone());
                 div()
                     .id(SharedString::from(format!("file-{name}-{detail}")))
                     .accessible(gpui::Role::Button, format!("Download {name}"))
@@ -1352,9 +1359,10 @@ impl ChatView {
                     .bg(c(if self.body_shape.1 { PRIMARY_CONT } else { SURFACE_HI }))
                     .cursor_pointer()
                     .hover(|s| s.bg(c(SURFACE_HIER)))
-                    .on_click(
-                        cx.listener(move |this, _, _, _| this.save_file(name.clone(), source.clone(), room.clone())),
-                    )
+                    .on_click(cx.listener(move |this, _, _, cx| match &kind {
+                        Some(k) => this.open_doc(name.clone(), source.clone(), room.clone(), k.clone(), cx),
+                        None => this.save_file(name.clone(), source.clone(), room.clone()),
+                    }))
                     .child(
                         div()
                             .size(px(40.))
@@ -1374,7 +1382,19 @@ impl ChatView {
                             .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).truncate().child(label))
                             .child(div().text_size(px(12.)).text_color(c(ON_VAR)).child(detail)),
                     )
-                    .child(icon("download", 18., ON_VAR))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("file-save-{save_name}")))
+                            .accessible(gpui::Role::Button, "Save")
+                            .p(px(4.))
+                            .rounded_full()
+                            .hover(|s| s.bg(c(SURFACE_HIER)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.save_file(save_name.clone(), save_source.clone(), save_room.clone());
+                            }))
+                            .child(icon("download", 18., ON_VAR)),
+                    )
                     .into_any_element()
             }
             Body::Video { key, name, source, thumb, w, h, duration } => {
@@ -3196,6 +3216,7 @@ impl Render for ChatView {
             .children(self.render_files(cx))
             .children(self.render_poll_history(cx))
             .children(self.render_staged(cx))
+            .children(self.render_doc(window, cx))
             .children(self.render_search(cx))
             .children(self.render_lightbox(cx))
             .children(self.render_video_viewer(window, cx))

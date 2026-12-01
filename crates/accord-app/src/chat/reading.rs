@@ -1247,6 +1247,163 @@ impl ChatView {
     }
 }
 
+/// The document viewer: what is open and what it shows.
+pub(super) struct DocView {
+    name: String,
+    source: accord_core::matrix_sdk::ruma::events::room::MediaSource,
+    room: RoomKey,
+    state: DocState,
+}
+
+enum DocState {
+    Loading,
+    Pages(Vec<std::sync::Arc<gpui::RenderImage>>),
+    Blocks(Vec<crate::richtext::Block>),
+    Error(String),
+}
+
+impl ChatView {
+    /// Download a document and show it: PDF pages, Markdown, or text / code.
+    pub(super) fn open_doc(
+        &mut self,
+        name: String,
+        source: accord_core::matrix_sdk::ruma::events::room::MediaSource,
+        room: RoomKey,
+        kind: crate::viewer::DocKind,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::viewer::DocKind;
+        self.doc = Some(DocView { name, source: source.clone(), room: room.clone(), state: DocState::Loading });
+        let mgr = self.mgr.clone();
+        // Pages are decoded off the UI thread; the images are made on it.
+        enum Loaded {
+            Pages(Vec<crate::viewer::Page>),
+            Blocks(Vec<crate::richtext::Block>),
+        }
+        let task = on_backend(&self.rt, async move {
+            let bytes = mgr.account(&room.account).map_err(|e| e.to_string())?.media_source(source, None).await.map_err(|e| e.to_string())?;
+            tokio::task::spawn_blocking(move || -> Result<Loaded, String> {
+                match kind {
+                    DocKind::Pdf => crate::viewer::render_pdf(bytes, 1.5).map(Loaded::Pages),
+                    DocKind::Markdown => {
+                        let text = crate::viewer::text_of(&bytes)?;
+                        // The same Markdown → HTML as sending a message, then our rich text.
+                        let content = accord_core::matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_markdown(&text);
+                        let html = match content.msgtype {
+                            accord_core::matrix_sdk::ruma::events::room::message::MessageType::Text(t) => {
+                                t.formatted.map(|f| f.body)
+                            }
+                            _ => None,
+                        };
+                        Ok(Loaded::Blocks(match html {
+                            Some(h) => crate::richtext::parse_html(&h),
+                            None => crate::richtext::parse_plain(&text),
+                        }))
+                    }
+                    DocKind::Text { lang } => {
+                        let text = crate::viewer::text_of(&bytes)?;
+                        Ok(Loaded::Blocks(vec![crate::richtext::Block::Code(text, lang)]))
+                    }
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await.unwrap_or_else(|| Err("cancelled".into()));
+            let _ = this.update(cx, |this, cx| {
+                let Some(doc) = this.doc.as_mut() else { return };
+                doc.state = match res {
+                    Ok(Loaded::Pages(pages)) => DocState::Pages(
+                        pages
+                            .into_iter()
+                            .filter_map(|p| image::RgbaImage::from_raw(p.width, p.height, p.bgra))
+                            .map(|buf| std::sync::Arc::new(gpui::RenderImage::new(smallvec::smallvec![image::Frame::new(buf)])))
+                            .collect(),
+                    ),
+                    Ok(Loaded::Blocks(b)) => DocState::Blocks(b),
+                    Err(e) => DocState::Error(e),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn close_doc(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if let Some(DocView { state: DocState::Pages(pages), .. }) = self.doc.take() {
+            for p in pages {
+                let _ = window.drop_image(p);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_doc(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use gpui_kit_material::prelude::*;
+        let doc = self.doc.as_ref()?;
+        let (name, source, room) = (doc.name.clone(), doc.source.clone(), doc.room.clone());
+        let body: AnyElement = match &doc.state {
+            DocState::Loading => div()
+                .flex()
+                .justify_center()
+                .p(px(32.))
+                .child(LoadingIndicator::new("doc-loading", "Loading"))
+                .into_any_element(),
+            DocState::Error(e) => {
+                typo(div().p(px(24.)).text_color(c(ON_VAR)), TypeRole::BodyLarge).child(e.clone()).into_any_element()
+            }
+            DocState::Pages(pages) => div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(12.))
+                .p(px(12.))
+                .children(pages.iter().map(|p| {
+                    gpui::img(gpui::ImageSource::Render(p.clone())).w_full().max_w(px(900.)).object_fit(gpui::ObjectFit::Contain)
+                }))
+                .into_any_element(),
+            DocState::Blocks(blocks) => {
+                let ctx = self.text_ctx("doc-viewer", cx);
+                div().p(px(16.)).child(crate::richtext::render(blocks, &ctx, window, cx)).into_any_element()
+            }
+        };
+        Some(
+            div()
+                .id("doc-viewer")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(c(ColorRole::SURFACE))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(56.))
+                        .flex_none()
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .bg(c(ColorRole::SURFACE_CONTAINER_LOW))
+                        .child(
+                            IconButton::new("doc-close", sym("close"), "Close")
+                                .on_click(cx.listener(|this, _, window, cx| this.close_doc(window, cx))),
+                        )
+                        .child(typo(div().flex_1().min_w(px(0.)).truncate(), TypeRole::TitleMedium).child(name.clone()))
+                        .child(
+                            IconButton::new("doc-save", sym("download"), "Save").on_click(cx.listener(move |this, _, _, _| {
+                                this.save_file(name.clone(), source.clone(), room.clone())
+                            })),
+                        ),
+                )
+                .child(div().id("doc-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().child(body))
+                .into_any_element(),
+        )
+    }
+}
+
 /// What the image viewer shows: the picture, its file name, where to download it, its room.
 pub(super) type Lightbox =
     (std::sync::Arc<gpui::Image>, String, accord_core::matrix_sdk::ruma::events::room::MediaSource, RoomKey);

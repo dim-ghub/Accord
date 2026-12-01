@@ -37,6 +37,8 @@ anyhow = "1"
 eyeball = "0.8"
 eyeball-im = "0.9"
 futures = "0.3"
+# In-app PDF viewer (pure Rust, same on every platform).
+hayro = "0.9"
 # Reading QR codes from the camera (verification, MSC4108 sign-in).
 rqrr = "0.11"
 # App lock PIN hashing.
