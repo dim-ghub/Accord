@@ -178,7 +178,12 @@ public final class AndroidNotifier {
                     .setShortcutId(tag)
                     .addAction(reply)
                     .addAction(read);
-            if (n.optBoolean("silent")) {
+            if ("call".equals(n.optString("kind"))) {
+                // Incoming call: ring over the lock screen and open the room full screen.
+                b.setCategory(Notification.CATEGORY_CALL)
+                        .setFullScreenIntent(tap, true)
+                        .setTimeoutAfter(60_000);
+            } else if (n.optBoolean("silent")) {
                 b.setSilent(true);
             }
             NotificationManager nm = ctx.getSystemService(NotificationManager.class);

@@ -50,6 +50,7 @@ open = "5"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
 gpui_mobile = { package = "gpui-pre-mobile", path = "../gpui-mobile", default-features = false, features = ["url_launcher"] }
 
 [target.'cfg(all(target_os = "linux", not(target_os = "android")))'.dependencies]

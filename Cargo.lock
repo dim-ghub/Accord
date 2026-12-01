@@ -139,6 +139,7 @@ dependencies = [
  "gstreamer-app",
  "gstreamer-video",
  "image",
+ "jni 0.22.4",
  "ksni",
  "ogg",
  "open",

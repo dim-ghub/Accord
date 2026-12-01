@@ -123,12 +123,53 @@ pub fn install(mgr: &Arc<AccountManager>, backend: &accord_core::Backend) {
                         .unwrap_or_default();
                     ensure_account(state, account, label);
                 }
+                Ok(BackendEvent::AccountsChanged) => forget_removed_accounts(state),
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 Err(_) => break,
             }
         }
     });
+}
+
+/// Accounts that were signed out: drop their UnifiedPush instance and registration (the
+/// server removed their pushers with the session).
+fn forget_removed_accounts(state: &'static State) {
+    let current: HashSet<String> = state.mgr.summaries().iter().map(|s| s.meta.id.to_string()).collect();
+    let data = state.mgr.config().paths.data.clone();
+    let mut regs = accord_core::PushRegistrations::load(&data);
+    let removed: Vec<String> = regs.accounts.keys().filter(|k| !current.contains(*k)).cloned().collect();
+    if removed.is_empty() {
+        return;
+    }
+    for token in &removed {
+        regs.accounts.remove(token);
+        if let Ok(mut asked) = state.asked.lock() {
+            asked.remove(token);
+        }
+        let res = gjni::with_env(|env| {
+            let ctx = gjni::activity(env)?;
+            let class = gjni::find_app_class(env, HELPER)?;
+            let t = env.new_string(token).map_err(|e| e.to_string())?;
+            env.call_static_method(
+                &class,
+                jni::jni_str!("unregister"),
+                jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;)V"),
+                &[JValue::Object(&ctx), JValue::Object(&t)],
+            )
+            .map_err(|e| {
+                env.exception_clear();
+                e.to_string()
+            })?;
+            Ok(())
+        });
+        if let Err(e) = res {
+            tracing::warn!("UnifiedPush unregister: {e}");
+        }
+    }
+    if let Err(e) = regs.save(&data) {
+        tracing::warn!("saving push registrations: {e}");
+    }
 }
 
 fn jstring(raw: *mut std::ffi::c_void) -> String {

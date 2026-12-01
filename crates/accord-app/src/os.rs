@@ -99,6 +99,35 @@ pub fn keep_alive(on: bool) {
     let _ = on;
 }
 
+/// Android: the UnifiedPush distributor that delivers pushes while Accord is closed (its app
+/// name), or `Some("")` when none is installed. `None` on desktops.
+pub fn push_distributor() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        use gpui_mobile::android::jni;
+        let res = jni::with_env(|env| {
+            let ctx = jni::activity(env)?;
+            let class = jni::find_app_class(env, "dev.accord.UnifiedPush")?;
+            let v = env
+                .call_static_method(
+                    &class,
+                    ::jni::jni_str!("status"),
+                    ::jni::jni_sig!("(Landroid/content/Context;)Ljava/lang/String;"),
+                    &[::jni::objects::JValue::Object(&ctx)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|e| {
+                    env.exception_clear();
+                    e.to_string()
+                })?;
+            Ok(jni::get_string(env, &v))
+        });
+        return res.inspect_err(|e| tracing::warn!("push status: {e}")).ok();
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
 /// Phase of an Android predictive back gesture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackPhase {

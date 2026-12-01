@@ -1031,7 +1031,20 @@ impl SettingsView {
             .child(desc_text("You're notified when these words are mentioned, in any room. Click one to remove it."))
             .when(!self.data.keywords.is_empty(), |d| d.child(chips))
             .child(add);
+        // Android: whether pushes reach Accord while it is closed (UnifiedPush).
+        let push = crate::os::push_distributor().map(|d| {
+            let (title, desc) = if d.is_empty() {
+                (
+                    "Background notifications are off",
+                    "Install a UnifiedPush distributor, such as ntfy, to be notified while Accord is closed".to_owned(),
+                )
+            } else {
+                ("Background notifications", format!("Delivered by {d} (UnifiedPush) while Accord is closed"))
+            };
+            Row::new("n-push", title).icon("cloud_sync").desc(desc).plain()
+        });
         page()
+            .children(push.map(|row| group(Some("Push"), vec![row])))
             .child(group(
                 Some("General"),
                 vec![
