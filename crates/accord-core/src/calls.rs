@@ -243,6 +243,7 @@ pub const ELEMENT_CALL_URL: &str = "https://call.element.io";
 /// A running in-app call: the URL the web view loads and the bridge to the widget driver,
 /// which answers Element Call's widget API with this account's session.
 pub struct CallSession {
+    pub title: String,
     pub url: String,
     pub handle: matrix_sdk::widget::WidgetDriverHandle,
 }
@@ -338,11 +339,12 @@ impl Account {
             .generate_webview_url(&r, ClientProperties::new("dev.accord.Accord", None, Some("dark".into())))
             .await
             .map_err(Error::other)?;
+        let title = r.cached_display_name().map(|n| n.to_string()).unwrap_or_else(|| "Accord Call".into());
         let (driver, handle) = WidgetDriver::new(settings);
         tokio::spawn(async move {
             let _ = driver.run(r, TrustedCall).await;
         });
-        Ok(CallSession { url: url.to_string(), handle })
+        Ok(CallSession { title, url: url.to_string(), handle })
     }
 }
 
@@ -358,11 +360,12 @@ impl Account {
             .generate_webview_url(&r, ClientProperties::new("dev.accord.Accord", None, Some("dark".into())))
             .await
             .map_err(Error::other)?;
+        let title = widget.name.clone();
         let (driver, handle) = WidgetDriver::new(settings);
         let provider = AskPerson { name: widget.name.clone(), ask };
         tokio::spawn(async move {
             let _ = driver.run(r, provider).await;
         });
-        Ok(CallSession { url: url.to_string(), handle })
+        Ok(CallSession { title, url: url.to_string(), handle })
     }
 }

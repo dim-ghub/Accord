@@ -37,15 +37,27 @@ public class CallActivity extends Activity {
     /** The call screen closed: stop the widget driver. */
     static native void nativeCallEnded(long id);
 
-    /** Open session `id`, loading `url`: a call (foreground service, picture-in-picture) or
+    /** Open session `id`, loading `url`: a call (foreground service, Telecom, picture-in-picture) or
      *  another room widget. */
-    public static void start(Activity from, long id, String url, boolean call) {
+    public static void start(Activity from, long id, String url, String title, boolean call) {
         Intent i = new Intent(from, CallActivity.class);
         i.putExtra("id", id);
         i.putExtra("url", url);
+        i.putExtra("title", title);
         i.putExtra("call", call);
         if (!call) i.addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
         from.startActivity(i);
+    }
+
+    /** Close the call screen when disconnected externally (e.g. Bluetooth / Android Telecom). */
+    public static void closeSession(long id) {
+        CallActivity a;
+        synchronized (sOpen) {
+            a = sOpen.get(id);
+        }
+        if (a != null) {
+            a.runOnUiThread(a::finish);
+        }
     }
 
     /** A message from the widget driver to Element Call (called from Rust, any thread). */
@@ -89,10 +101,14 @@ public class CallActivity extends Activity {
         mId = getIntent().getLongExtra("id", 0);
         mCall = getIntent().getBooleanExtra("call", true);
         String url = getIntent().getStringExtra("url");
+        String title = getIntent().getStringExtra("title");
         synchronized (sOpen) {
             sOpen.put(mId, this);
         }
-        if (mCall) CallService.start(this);
+        if (mCall) {
+            CallService.start(this, title);
+            AccordConnectionService.startCall(this, mId, title);
+        }
         mWebView = new WebView(this);
         WebSettings s = mWebView.getSettings();
         s.setJavaScriptEnabled(true);
@@ -167,7 +183,10 @@ public class CallActivity extends Activity {
             mWebView.destroy();
             mWebView = null;
         }
-        if (mCall) CallService.stop(this);
+        if (mCall) {
+            AccordConnectionService.endCall(mId);
+            CallService.stop(this);
+        }
         try {
             nativeCallEnded(mId);
         } catch (UnsatisfiedLinkError ignored) {

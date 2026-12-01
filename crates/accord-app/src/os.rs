@@ -483,14 +483,16 @@ async fn run_session(session: accord_core::CallSession, call: bool) -> Result<()
             let act = jni::activity(env)?;
             let class = jni::find_app_class(env, "dev.accord.CallActivity")?;
             let url = env.new_string(&session.url).map_err(|e| e.to_string())?;
+            let title = env.new_string(&session.title).map_err(|e| e.to_string())?;
             env.call_static_method(
                 &class,
                 ::jni::jni_str!("start"),
-                ::jni::jni_sig!("(Landroid/app/Activity;JLjava/lang/String;Z)V"),
+                ::jni::jni_sig!("(Landroid/app/Activity;JLjava/lang/String;Ljava/lang/String;Z)V"),
                 &[
                     ::jni::objects::JValue::Object(&act),
                     ::jni::objects::JValue::Long(id),
                     ::jni::objects::JValue::Object(&url),
+                    ::jni::objects::JValue::Object(&title),
                     ::jni::objects::JValue::Bool(call),
                 ],
             )

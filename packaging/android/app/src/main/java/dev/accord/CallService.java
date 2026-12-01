@@ -13,8 +13,10 @@ import android.os.IBinder;
 public class CallService extends Service {
     private static final int ID = 2;
 
-    public static void start(Context ctx) {
-        ctx.startForegroundService(new Intent(ctx, CallService.class));
+    public static void start(Context ctx, String title) {
+        Intent i = new Intent(ctx, CallService.class);
+        if (title != null && !title.isEmpty()) i.putExtra("title", title);
+        ctx.startForegroundService(i);
     }
 
     public static void stop(Context ctx) {
@@ -24,13 +26,15 @@ public class CallService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         AndroidNotifier.ensureChannels(this);
+        String title = intent != null ? intent.getStringExtra("title") : null;
+        String text = (title != null && !title.isEmpty()) ? ("In call: " + title) : "In a call";
         Intent open = new Intent(this, CallActivity.class);
         open.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_NEW_TASK);
         PendingIntent tap = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE);
         Notification n = new Notification.Builder(this, AndroidNotifier.CH_BACKGROUND)
                 .setSmallIcon(android.R.drawable.stat_sys_phone_call)
                 .setContentTitle("Accord")
-                .setContentText("In a call")
+                .setContentText(text)
                 .setCategory(Notification.CATEGORY_CALL)
                 .setContentIntent(tap)
                 .setOngoing(true)

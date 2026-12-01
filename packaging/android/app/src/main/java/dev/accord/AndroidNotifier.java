@@ -184,7 +184,7 @@ public final class AndroidNotifier {
                         .setFullScreenIntent(tap, true)
                         .setTimeoutAfter(60_000);
             } else if (n.optBoolean("silent")) {
-                b.setSilent(true);
+                b.setChannelId(CH_BACKGROUND).setOnlyAlertOnce(true);
             }
             NotificationManager nm = ctx.getSystemService(NotificationManager.class);
             if (nm != null) nm.notify(tag, id, b.build());
