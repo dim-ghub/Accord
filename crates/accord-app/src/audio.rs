@@ -152,6 +152,72 @@ pub fn encode_voice(samples: &[f32]) -> Result<Vec<u8>, String> {
     Ok(w.into_inner())
 }
 
+// ---- devices and processing ---------------------------------------------------------------
+
+/// Microphone and speaker chosen in Settings (`None`: the system's default).
+static INPUT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn set_input_device(name: Option<String>) {
+    if let Ok(mut i) = INPUT.lock() {
+        *i = name;
+    }
+}
+
+/// The microphones the system offers, by name.
+pub fn input_names() -> Vec<String> {
+    rodio::microphone::available_inputs().map(|v| v.iter().map(|i| i.to_string()).collect()).unwrap_or_default()
+}
+
+/// The speakers / headphones the system offers, by name.
+pub fn output_names() -> Vec<String> {
+    use rodio::cpal::traits::{DeviceTrait, HostTrait};
+    rodio::cpal::default_host()
+        .output_devices()
+        .map(|d| d.filter_map(|d| d.description().ok().map(|d| d.name().to_owned())).collect())
+        .unwrap_or_default()
+}
+
+fn output_device(name: &str) -> Option<rodio::cpal::Device> {
+    use rodio::cpal::traits::{DeviceTrait, HostTrait};
+    rodio::cpal::default_host()
+        .output_devices()
+        .ok()?
+        .find(|d| d.description().ok().is_some_and(|x| x.name() == name))
+}
+
+/// Voice-message clean-up: a noise gate (quiet stretches below twice the noise floor are
+/// softened) and automatic gain (peak brought to about −1 dBFS, at most ×8). 48 kHz mono.
+pub fn process_voice(samples: &[f32], noise_suppression: bool, auto_gain: bool) -> Vec<f32> {
+    let mut out = samples.to_vec();
+    const FRAME: usize = 480; // 10 ms
+    if noise_suppression && out.len() >= FRAME * 10 {
+        let rms: Vec<f32> = out
+            .chunks(FRAME)
+            .map(|c| (c.iter().map(|x| x * x).sum::<f32>() / c.len() as f32).sqrt())
+            .collect();
+        let mut sorted = rms.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let floor = sorted[sorted.len() / 10].max(1e-4);
+        for (chunk, level) in out.chunks_mut(FRAME).zip(rms) {
+            if level < floor * 2. {
+                for x in chunk.iter_mut() {
+                    *x *= 0.15;
+                }
+            }
+        }
+    }
+    if auto_gain {
+        let peak = out.iter().fold(0f32, |m, x| m.max(x.abs()));
+        if peak > 1e-4 {
+            let gain = (0.89 / peak).min(8.);
+            for x in out.iter_mut() {
+                *x = (*x * gain).clamp(-1., 1.);
+            }
+        }
+    }
+    out
+}
+
 // ---- playback -------------------------------------------------------------------------------
 
 /// The speaker: one clip at a time, identified by a key (the message).
@@ -159,6 +225,8 @@ pub fn encode_voice(samples: &[f32]) -> Result<Vec<u8>, String> {
 pub struct AudioOut {
     sink: Option<rodio::MixerDeviceSink>,
     player: Option<rodio::Player>,
+    /// The speaker chosen in Settings (`None`: the default one).
+    output: Option<String>,
     /// The message playing (or paused).
     pub current: Option<String>,
     duration: Duration,
@@ -193,9 +261,27 @@ pub fn speed_label(s: f32) -> String {
 }
 
 impl AudioOut {
+    /// Play through `name` from now on (`None`: the system's default).
+    pub fn set_output(&mut self, name: Option<String>) {
+        if self.output != name {
+            self.stop();
+            self.sink = None;
+            self.output = name;
+        }
+    }
+
     fn ensure_sink(&mut self) -> Result<&rodio::MixerDeviceSink, String> {
         if self.sink.is_none() {
-            let mut sink = rodio::DeviceSinkBuilder::open_default_sink().map_err(|e| e.to_string())?;
+            let chosen = self
+                .output
+                .as_deref()
+                .and_then(output_device)
+                .and_then(|d| rodio::DeviceSinkBuilder::from_device(d).ok())
+                .and_then(|b| b.open_stream().ok());
+            let mut sink = match chosen {
+                Some(s) => s,
+                None => rodio::DeviceSinkBuilder::open_default_sink().map_err(|e| e.to_string())?,
+            };
             sink.log_on_drop(false);
             self.sink = Some(sink);
         }
@@ -327,9 +413,17 @@ impl Recorder {
         let level = Arc::new(AtomicU32::new(0));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let (s, l, pz) = (stop.clone(), level.clone(), paused.clone());
+        let wanted = INPUT.lock().ok().and_then(|i| i.clone());
         let thread = std::thread::spawn(move || {
-            let mic = rodio::microphone::MicrophoneBuilder::new()
-                .default_device()
+            let builder = rodio::microphone::MicrophoneBuilder::new();
+            // The microphone chosen in Settings, else the default one.
+            let chosen = wanted
+                .and_then(|w| rodio::microphone::available_inputs().ok()?.into_iter().find(|i| i.to_string() == w))
+                .and_then(|i| builder.device(i).ok());
+            let mic = match chosen {
+                Some(b) => Ok(b),
+                None => builder.default_device(),
+            }
                 .and_then(|b| b.default_config())
                 .map_err(|e| e.to_string())
                 .and_then(|b| b.open_stream().map_err(|e| e.to_string()));
@@ -424,6 +518,20 @@ impl Drop for Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_processing() {
+        // Quiet hiss, then speech at a low level.
+        let mut s: Vec<f32> = (0..4800).map(|i| if i % 2 == 0 { 0.002 } else { -0.002 }).collect();
+        s.extend((0..4800).map(|i| (i as f32 * 0.05).sin() * 0.2));
+        let out = process_voice(&s, true, true);
+        let peak = out.iter().fold(0f32, |m, x| m.max(x.abs()));
+        assert!((peak - 0.89).abs() < 0.02, "normalised: {peak}");
+        // The hiss is gated relative to the speech.
+        let hiss = out[..4800].iter().fold(0f32, |m, x| m.max(x.abs()));
+        assert!(hiss < 0.02, "gated: {hiss}");
+        assert_eq!(process_voice(&s, false, false), s);
+    }
 
     #[test]
     fn speeds_cycle() {

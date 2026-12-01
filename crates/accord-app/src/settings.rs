@@ -38,6 +38,7 @@ enum Section {
     Connections,
     Security,
     Notifications,
+    Voice,
     Appearance,
     Chat,
     Shortcuts,
@@ -75,6 +76,10 @@ pub struct SettingsView {
     account: Option<AccountId>,
     data: AccountData,
     notice: Option<String>,
+    /// Voice & video: microphones and speakers (loaded off the UI thread), and the running
+    /// microphone test.
+    audio_devices: Option<(Vec<String>, Vec<String>)>,
+    mic_test: Option<crate::audio::Recorder>,
     /// A recovery key to show once (set up / reset).
     show_key: Option<String>,
     label: Entity<InputState>,
@@ -128,6 +133,8 @@ impl SettingsView {
             account,
             data: AccountData::default(),
             notice: None,
+            audio_devices: None,
+            mic_test: None,
             show_key: None,
             label: input(cx, window),
             display_name: input(cx, window),
@@ -749,6 +756,144 @@ impl SettingsView {
             });
         })
         .detach();
+    }
+
+    /// List the microphones and speakers (cpal can be slow, so off the UI thread).
+    fn load_audio_devices(&mut self, cx: &mut Context<Self>) {
+        let task = cx
+            .background_executor()
+            .spawn(async { (crate::audio::input_names(), crate::audio::output_names()) });
+        cx.spawn(async move |this, cx| {
+            let devices = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.audio_devices = Some(devices);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn voice_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.audio_devices.is_none() {
+            self.audio_devices = Some((Vec::new(), Vec::new()));
+            self.load_audio_devices(cx);
+        }
+        let prefs = Prefs::get(cx).clone();
+        let (inputs, outputs) = self.audio_devices.clone().unwrap_or_default();
+        let device_list = |id: &'static str, names: Vec<String>, chosen: Option<String>, input: bool, cx: &mut Context<Self>| {
+            let mut rows: Vec<Seg> = Vec::new();
+            for (i, name) in std::iter::once(None).chain(names.into_iter().map(Some)).enumerate() {
+                let selected = chosen == name;
+                let label = name.clone().unwrap_or_else(|| tr("System default").to_string());
+                let value = name.clone();
+                rows.push(
+                    Row::new(SharedString::from(format!("{id}-{i}")), label)
+                        .icon(if selected { "radio_button_checked" } else { "radio_button_unchecked" })
+                        .on_click(handler(cx, move |_, window, cx| {
+                            let v = value.clone();
+                            if input {
+                                crate::audio::set_input_device(v.clone());
+                                Prefs::update(window, cx, |p| p.audio_input = v);
+                            } else {
+                                cx.global_mut::<crate::audio::AudioOut>().set_output(v.clone());
+                                Prefs::update(window, cx, |p| p.audio_output = v);
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            rows
+        };
+        let mic_rows = device_list("mic", inputs, prefs.audio_input.clone(), true, cx);
+        let out_rows = device_list("spk", outputs, prefs.audio_output.clone(), false, cx);
+        // Microphone test: a live level meter.
+        let testing = self.mic_test.is_some();
+        let level = self.mic_test.as_ref().map(|r| r.level()).unwrap_or(0.);
+        let meter = div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(div().flex_1().child(
+                LinearProgress::new("mic-level", tr("Microphone level")).value(Some(level.sqrt().clamp(0., 1.))),
+            ))
+            .child(
+                MaterialButton::new("mic-test")
+                    .variant(ButtonVariant::Tonal)
+                    .icon(sym(if testing { "stop" } else { "mic" }))
+                    .child(tr(if testing { "Stop" } else { "Test microphone" }))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.mic_test.take().is_none() {
+                            match crate::audio::Recorder::start() {
+                                Ok(r) => {
+                                    this.mic_test = Some(r);
+                                    // Redraw the meter while testing.
+                                    cx.spawn(async move |this, cx| loop {
+                                        cx.background_executor().timer(std::time::Duration::from_millis(80)).await;
+                                        let going = this
+                                            .update(cx, |this, cx| {
+                                                cx.notify();
+                                                this.mic_test.is_some()
+                                            })
+                                            .unwrap_or(false);
+                                        if !going {
+                                            break;
+                                        }
+                                    })
+                                    .detach();
+                                }
+                                Err(e) => this.notice = Some(format!("Couldn't open the microphone: {e}")),
+                            }
+                        }
+                        cx.notify();
+                    })),
+            );
+        let (ns, agc) = (prefs.noise_suppression, prefs.auto_gain);
+        page()
+            .child(group(Some("Microphone"), {
+                let mut v = mic_rows;
+                v.push(card("mic-meter", meter.into_any_element()));
+                v
+            }))
+            .child(group(Some("Speaker"), out_rows))
+            .child(group(
+                Some("Voice messages"),
+                vec![
+                    switch_row(
+                        "v-ns",
+                        "Noise suppression",
+                        Some("Soften background noise between words"),
+                        ns,
+                        handler(cx, move |_, window, cx| {
+                            Prefs::update(window, cx, |p| p.noise_suppression = !ns);
+                            cx.notify();
+                        }),
+                    ),
+                    switch_row(
+                        "v-agc",
+                        "Automatic gain",
+                        Some("Even out the volume of what you record"),
+                        agc,
+                        handler(cx, move |_, window, cx| {
+                            Prefs::update(window, cx, |p| p.auto_gain = !agc);
+                            cx.notify();
+                        }),
+                    ),
+                    Row::new("v-aec", "Echo cancellation")
+                        .icon("graphic_eq")
+                        .desc("Always on in calls: Element Call cancels echo, noise and level itself")
+                        .plain(),
+                ],
+            ))
+            .child(
+                div().flex().justify_end().px(px(16.)).child(
+                    MaterialButton::new("audio-refresh")
+                        .variant(ButtonVariant::Text)
+                        .icon(sym("refresh"))
+                        .child(tr("Refresh devices"))
+                        .on_click(cx.listener(|this, _, _, cx| this.load_audio_devices(cx))),
+                ),
+            )
+            .into_any_element()
     }
 
     /// App lock: PIN (hashed in the secret store), timeout and biometrics. App-wide.
@@ -1854,6 +1999,13 @@ const NAV: [(&str, &[NavEntry]); 3] = [
                 "sounds do not disturb keywords mentions",
             ),
             (
+                Section::Voice,
+                "mic",
+                "Voice & video",
+                "Microphone, speaker and voice messages",
+                "microphone speaker headphones audio device level noise gain echo",
+            ),
+            (
                 Section::Appearance,
                 "palette",
                 "Appearance",
@@ -2144,6 +2296,7 @@ impl Render for SettingsView {
             Section::Connections => self.connections_section(cx),
             Section::Security => self.security_section(cx),
             Section::Notifications => self.notifications_section(cx),
+            Section::Voice => self.voice_section(cx),
             Section::Appearance => self.appearance_section(cx),
             Section::Chat => self.chat_section(cx),
             Section::Shortcuts => self.shortcuts_section(),

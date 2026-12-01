@@ -272,12 +272,15 @@ impl ChatView {
     /// Stop, encode and send the recording.
     pub(super) fn send_recording(&mut self, cx: &mut Context<Self>) {
         let Some(rec) = self.recording.take() else { return };
+        let p = crate::prefs::Prefs::get(cx);
+        let processing = (p.noise_suppression, p.auto_gain);
         let src = self.send_target();
         let Some(tl) = self.sources[src].timeline.clone() else { return };
         let tx = self.notice_tx.clone();
         self.rt.spawn(async move {
             let encoded = tokio::task::spawn_blocking(move || {
                 let samples = rec.finish()?;
+                let samples = crate::audio::process_voice(&samples, processing.0, processing.1);
                 if samples.len() < 48_000 / 2 {
                     return Err("too short".to_owned());
                 }

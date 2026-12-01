@@ -105,6 +105,9 @@ impl Boot {
         gpui_kit_material::theme::init_component_theme(self.prefs.scheme(dark), self.prefs.text_scale, cx);
         cx.set_global(self.prefs.clone());
         cx.set_global(audio::AudioOut::default());
+        // The microphone and speaker chosen in Settings.
+        audio::set_input_device(self.prefs.audio_input.clone());
+        cx.global_mut::<audio::AudioOut>().set_output(self.prefs.audio_output.clone());
         if let Some(r) = self.reminders.take() {
             cx.set_global(r);
         }

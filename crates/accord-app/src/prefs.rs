@@ -52,6 +52,12 @@ pub struct Prefs {
     pub lock_timeout_secs: u64,
     /// Android: offer fingerprint / face unlock on the lock screen.
     pub lock_biometric: bool,
+    /// Microphone and speaker by name (`None`: the system's default).
+    pub audio_input: Option<String>,
+    pub audio_output: Option<String>,
+    /// Voice messages: soften background noise, and even out the volume.
+    pub noise_suppression: bool,
+    pub auto_gain: bool,
     #[serde(skip)]
     pub file: Option<PathBuf>,
 }
@@ -77,6 +83,10 @@ impl Default for Prefs {
             app_lock: false,
             lock_timeout_secs: 60,
             lock_biometric: true,
+            audio_input: None,
+            audio_output: None,
+            noise_suppression: true,
+            auto_gain: true,
             file: None,
         }
     }
