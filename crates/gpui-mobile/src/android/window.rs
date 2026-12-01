@@ -1094,9 +1094,8 @@ impl PlatformWindow for AndroidPlatformWindow {
     }
 
     fn mouse_position(&self) -> gpui::Point<gpui::Pixels> {
-        // Android is primarily touch-based; return a default position.
-        // Touch events are delivered through the input callback.
-        gpui::Point::default()
+        // Android is touch-only: keep the virtual pointer off-screen so hover styles never trigger.
+        gpui::point(gpui::px(-10_000.0), gpui::px(-10_000.0))
     }
 
     fn modifiers(&self) -> Modifiers {
@@ -1404,6 +1403,12 @@ impl PlatformWindow for AndroidPlatformWindow {
                                             modifiers: gpui::Modifiers::none(),
                                             click_count: 1,
                                         }));
+                                        // Move virtual pointer off-screen immediately so touch never leaves hover highlights.
+                                        let _ = guard(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                                            position: gpui::point(gpui::px(-10_000.0), gpui::px(-10_000.0)),
+                                            pressed_button: None,
+                                            modifiers: gpui::Modifiers::none(),
+                                        }));
                                         drop(guard);
                                         if let Some(w) = win_lp.upgrade() {
                                             w.request_frame();
@@ -1517,6 +1522,14 @@ impl PlatformWindow for AndroidPlatformWindow {
                 }
                 if matches!(phase, gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled) {
                     active_touches.remove(&touch.id);
+                    if active_touches.is_empty() {
+                        // Move virtual pointer off-screen on finger lift so hover highlights never stick on touch.
+                        cb.lock()(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                            position: gpui::point(gpui::px(-10_000.0), gpui::px(-10_000.0)),
+                            pressed_button: None,
+                            modifiers: gpui::Modifiers::none(),
+                        }));
+                    }
                 }
             });
         }

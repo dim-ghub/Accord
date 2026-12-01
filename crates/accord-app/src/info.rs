@@ -233,7 +233,7 @@ impl RoomInfoView {
             .rounded_br(r(corners[2]))
             .rounded_bl(r(corners[3]))
             .cursor_pointer()
-            .hover(|d| d.bg(c(SURFACE_HIER)))
+            .when(!crate::theme::IS_MOBILE, |d| d.hover(|d| d.bg(c(SURFACE_HIER))))
             .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                 // Desktop: the same user card as in the conversation, beside the click. Phones
                 // (full-screen panel): the person page here.

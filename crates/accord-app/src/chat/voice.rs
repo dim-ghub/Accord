@@ -73,7 +73,7 @@ impl ChatView {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .hover(|s| s.opacity(0.9))
+            .when(!crate::theme::IS_MOBILE, |d| d.hover(|s| s.opacity(0.9)))
             .on_click(
                 cx.listener(move |this, _, _, cx| this.toggle_audio(k1.clone(), s1.clone(), r1.clone(), None, cx)),
             )

@@ -56,6 +56,12 @@ enum PanelItem {
     Bottom,
 }
 
+/// Mobile long-press bottom drawer for a space icon or a room/channel row.
+enum AppSheet {
+    Space(SpaceEntry),
+    Room(RoomSummary),
+}
+
 /// An incoming call, ringing.
 struct Ringing {
     room: RoomKey,
@@ -222,6 +228,8 @@ pub struct AppView {
     panel_hover: bool,
     /// Room waiting for the leave confirmation.
     confirm_leave: Option<RoomSummary>,
+    /// Mobile long-press bottom drawer for spaces and rooms/channels.
+    app_sheet: Option<(AppSheet, std::time::Instant)>,
     filter: RoomFilter,
     /// The room list's filter menu is open.
     filter_open: bool,
@@ -799,6 +807,7 @@ impl AppView {
             room_hover: None,
             panel_hover: false,
             confirm_leave: None,
+            app_sheet: None,
             filter: RoomFilter::All,
             filter_open: false,
             focus,
@@ -2102,6 +2111,7 @@ impl AppView {
             || self.bridge_prompt.is_some()
             || self.status_prompt.is_some()
             || self.confirm_leave.is_some()
+            || self.app_sheet.is_some()
             || self.verify_open
             || self.mobile_panel != MobilePanel::Start
     }
@@ -2131,7 +2141,8 @@ impl AppView {
             true
         } else if self.chat.as_ref().is_some_and(|c| c.update(cx, |c, cx| c.close_action_sheet(cx))) {
             true
-        } else if self.confirm_leave.take().is_some()
+        } else if self.app_sheet.take().is_some()
+            || self.confirm_leave.take().is_some()
             || self.bridge_prompt.take().is_some()
             || self.status_prompt.take().is_some()
             || self.quick.take().is_some()
@@ -2172,6 +2183,7 @@ impl AppView {
             || self.verify_open
             || self.quick.is_some()
             || self.confirm_leave.is_some()
+            || self.app_sheet.is_some()
             || self.bridge_prompt.is_some()
         {
             self.swipe_dx = 0.0;
@@ -2849,13 +2861,15 @@ impl AppView {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                let now = if *hovered { Some(hover_id.clone()) } else { None };
-                if *hovered || this.rail_hover.as_ref() == Some(&hover_id) {
-                    this.rail_hover = now;
-                    cx.notify();
-                }
-            }))
+            .when(!crate::theme::IS_MOBILE && !crate::theme::is_compact(window), |d| {
+                d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    let now = if *hovered { Some(hover_id.clone()) } else { None };
+                    if *hovered || this.rail_hover.as_ref() == Some(&hover_id) {
+                        this.rail_hover = now;
+                        cx.notify();
+                    }
+                }))
+            })
             .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
         let button = match (image, shape_roles) {
             // A space's own picture: a circle that eases to a rounded square.
@@ -3048,13 +3062,28 @@ impl AppView {
                 window,
                 cx,
             );
-            // Right-click: the space's own actions.
-            rail = rail.child(
-                div()
-                    .relative()
-                    .child(MaterialContextMenu::new(SharedString::from(format!("space-menu-{}", s.key)), menu))
-                    .child(button),
-            );
+            // Right-click (desktop) → context menu; long-press (mobile) → bottom drawer.
+            if crate::theme::is_compact(window) || crate::theme::IS_MOBILE {
+                let space_entry = s.clone();
+                rail = rail.child(
+                    div()
+                        .id(SharedString::from(format!("space-hold-{}", s.key)))
+                        .relative()
+                        .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, _, _, cx| {
+                            this.app_sheet = Some((AppSheet::Space(space_entry.clone()), std::time::Instant::now()));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .child(button),
+                );
+            } else {
+                rail = rail.child(
+                    div()
+                        .relative()
+                        .child(MaterialContextMenu::new(SharedString::from(format!("space-menu-{}", s.key)), menu))
+                        .child(button),
+                );
+            }
         }
 
         rail.child(div().flex_1()).child(self.rail_button(
@@ -3173,14 +3202,16 @@ impl AppView {
             .rounded_br(radius(corners[2]))
             .rounded_bl(radius(corners[3]))
             .cursor_pointer()
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered {
-                    this.room_hover = Some(hover_key.clone());
-                } else if this.room_hover.as_ref() == Some(&hover_key) {
-                    this.room_hover = None;
-                }
-                cx.notify();
-            }))
+            .when(!crate::theme::IS_MOBILE && !crate::theme::is_compact(window), |d| {
+                d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.room_hover = Some(hover_key.clone());
+                    } else if this.room_hover.as_ref() == Some(&hover_key) {
+                        this.room_hover = None;
+                    }
+                    cx.notify();
+                }))
+            })
             .on_click(cx.listener(move |this, _, window, cx| this.open_room(key.clone(), window, cx)))
             .child(leading)
             .child(
@@ -3202,12 +3233,27 @@ impl AppView {
             )
             .when_some(trailing, |d, (t, mention)| d.child(count_pill(t, mention)));
 
-        // Right-click: Material context menu (it plays its own reveal motion).
-        let menu = self.room_menu(r, cx);
-        div()
-            .relative()
-            .child(MaterialContextMenu::new(SharedString::from(format!("room-menu-{}", r.key)), menu))
-            .child(row)
+        // Right-click (desktop) → Material context menu; long-press (mobile) → bottom drawer.
+        if crate::theme::is_compact(window) || crate::theme::IS_MOBILE {
+            let room_summary = r.clone();
+            div()
+                .id(SharedString::from(format!("room-hold-{}", r.key)))
+                .relative()
+                .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, _, _, cx| {
+                    this.app_sheet = Some((AppSheet::Room(room_summary.clone()), std::time::Instant::now()));
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .child(row)
+                .into_any_element()
+        } else {
+            let menu = self.room_menu(r, cx);
+            div()
+                .relative()
+                .child(MaterialContextMenu::new(SharedString::from(format!("room-menu-{}", r.key)), menu))
+                .child(row)
+                .into_any_element()
+        }
     }
 
     /// An invitation: who or what it is, with Accept and Decline.
@@ -3432,6 +3478,355 @@ impl AppView {
                     },
                 ))
         }
+    }
+
+    /// Mobile Lampcord / Material 3 Expressive bottom drawer for space icons and room/channel rows.
+    fn render_app_sheet(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use accord_core::RoomNotificationMode as Mode;
+        let (sheet, opened_at) = self.app_sheet.as_ref()?;
+
+        let raw_t = (opened_at.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+        let t = if raw_t < 1.0 {
+            window.request_animation_frame();
+            1.0 - (1.0 - raw_t).powi(3)
+        } else {
+            1.0
+        };
+        let scrim_a = ((0.45 * t).clamp(0.0, 1.0) * 255.0) as u32;
+        let slide_y = (1.0 - t) * 320.0;
+        let inset = crate::os::safe_area();
+
+        type SheetAction = (
+            &'static str,
+            &'static str,
+            SharedString,
+            bool,
+            Box<dyn Fn(&mut AppView, &mut Window, &mut Context<AppView>)>,
+        );
+        let mut actions: Vec<SheetAction> = Vec::new();
+        let (header_avatar, header_title, header_sub, notify_bar): (
+            AnyElement,
+            String,
+            Option<String>,
+            Option<AnyElement>,
+        ) = match sheet {
+            AppSheet::Space(s) => {
+                let image = self.avatars.update(cx, |a, cx| a.get(s.key.account, s.avatar_url.as_deref(), cx));
+                let av = avatar_or_image(image, s.key.room.as_str(), &s.name, 40.).into_any_element();
+                let k1 = s.key.clone();
+                actions.push((
+                    "as-space-read",
+                    "done_all",
+                    tr("Mark all as read"),
+                    false,
+                    Box::new(move |this, _, _| {
+                        let rooms = this.mgr.inbox().snapshot(&InboxFilter { space: Some(k1.clone()), ..Default::default() });
+                        for r in rooms.into_iter().filter(|r| r.has_unread()) {
+                            run_room_action(&this.mgr, &this.rt, r.key, RoomAction::MarkRead);
+                        }
+                    }),
+                ));
+                let k2 = s.key.clone();
+                actions.push((
+                    "as-space-info",
+                    "info",
+                    tr("Space details"),
+                    false,
+                    Box::new(move |this, window, cx| {
+                        this.select_server(Server::Space(k2.clone()), cx);
+                        this.on_chat_event(&ChatEvent::ToggleInfo(k2.clone()), window, cx);
+                    }),
+                ));
+                let link = format!(
+                    "https://matrix.to/#/{}",
+                    s.canonical_alias.clone().unwrap_or_else(|| s.key.room.to_string())
+                );
+                actions.push((
+                    "as-space-link",
+                    "link",
+                    tr("Copy link"),
+                    false,
+                    Box::new(move |this, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()));
+                        this.toast = Some("Link copied".into());
+                    }),
+                ));
+                let k3 = s.key.clone();
+                actions.push((
+                    "as-space-leave",
+                    "logout",
+                    tr("Leave space"),
+                    true,
+                    Box::new(move |this, _, cx| {
+                        if let Some(summary) = this.mgr.inbox().get(&k3) {
+                            this.confirm_leave = Some(summary);
+                            cx.notify();
+                        }
+                    }),
+                ));
+                (av, s.name.clone(), Some("Space".into()), None)
+            }
+            AppSheet::Room(r) => {
+                let image = self.avatars.update(cx, |a, cx| a.get(r.key.account, r.avatar_url.as_deref(), cx));
+                let av = avatar_or_image(image, r.key.room.as_str(), &r.name, 40.).into_any_element();
+                let key = r.key.clone();
+                let (unread, favourite, low) = (r.has_unread(), r.is_favourite, r.is_low_priority);
+                let beeper = self
+                    .accounts
+                    .iter()
+                    .any(|a| a.meta.id == r.key.account && a.meta.kind == AccountKind::Beeper);
+                let archived = r.is_archived;
+                let mode = r.notification_mode;
+
+                // Quick notification mode pill bar.
+                let modes: &[(&str, &str, &str, Option<Mode>)] = &[
+                    ("as-n-def", "notifications", "Default", None),
+                    ("as-n-all", "notifications_active", "All", Some(Mode::AllMessages)),
+                    ("as-n-men", "alternate_email", "Mentions", Some(Mode::MentionsAndKeywordsOnly)),
+                    ("as-n-mut", "notifications_off", "Mute", Some(Mode::Mute)),
+                ];
+                let mut pills = div().w_full().flex().items_center().gap(px(6.));
+                for &(id, ic, label, m) in modes {
+                    let active = mode == m;
+                    let k = key.clone();
+                    pills = pills.child(
+                        div()
+                            .id(id)
+                            .flex_1()
+                            .py(px(10.))
+                            .px(px(6.))
+                            .rounded(px(16.))
+                            .bg(c(if active { PRIMARY_CONT } else { SURFACE_HI }))
+                            .text_color(c(if active { ON_PRIMARY_CONT } else { ON }))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(4.))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                run_room_action(&this.mgr, &this.rt, k.clone(), RoomAction::Notify(m));
+                                this.app_sheet = None;
+                                cx.notify();
+                            }))
+                            .child(icon(ic, 20., if active { ON_PRIMARY_CONT } else { ON_VAR }))
+                            .child(typo(div(), TypeRole::LabelSmall).child(tr(label))),
+                    );
+                }
+
+                let k = key.clone();
+                actions.push((
+                    "as-room-read",
+                    if unread { "mark_chat_read" } else { "mark_chat_unread" },
+                    tr(if unread { "Mark as read" } else { "Mark as unread" }),
+                    false,
+                    Box::new(move |this, _, _| {
+                        run_room_action(
+                            &this.mgr,
+                            &this.rt,
+                            k.clone(),
+                            if unread { RoomAction::MarkRead } else { RoomAction::MarkUnread },
+                        );
+                    }),
+                ));
+                let k = key.clone();
+                actions.push((
+                    "as-room-fav",
+                    "star",
+                    tr(if favourite { "Remove from favourites" } else { "Favourite" }),
+                    false,
+                    Box::new(move |this, _, _| {
+                        run_room_action(&this.mgr, &this.rt, k.clone(), RoomAction::Favourite(!favourite));
+                    }),
+                ));
+                let k = key.clone();
+                actions.push((
+                    "as-room-low",
+                    "low_priority",
+                    tr(if low { "Remove from low priority" } else { "Low priority" }),
+                    false,
+                    Box::new(move |this, _, _| {
+                        run_room_action(&this.mgr, &this.rt, k.clone(), RoomAction::LowPriority(!low));
+                    }),
+                ));
+                if beeper {
+                    let k = key.clone();
+                    actions.push((
+                        "as-room-arch",
+                        if archived { "unarchive" } else { "archive" },
+                        tr(if archived { "Unarchive" } else { "Archive" }),
+                        false,
+                        Box::new(move |this, _, _| {
+                            run_room_action(&this.mgr, &this.rt, k.clone(), RoomAction::Archive(!archived));
+                        }),
+                    ));
+                }
+                if let Some(at) = cx.global::<crate::reminders::Reminders>().at(&key) {
+                    let k = key.clone();
+                    actions.push((
+                        "as-room-unrem",
+                        "alarm_off",
+                        SharedString::from(format!("Cancel reminder ({})", crate::reminders::describe(at))),
+                        false,
+                        Box::new(move |_, _, cx| cx.global_mut::<crate::reminders::Reminders>().cancel(&k)),
+                    ));
+                } else if let Some((preset_label, at)) = crate::reminders::presets(chrono::Local::now()).into_iter().next() {
+                    let k = key.clone();
+                    let rname = r.name.clone();
+                    actions.push((
+                        "as-room-rem",
+                        "alarm",
+                        SharedString::from(format!("Remind me: {preset_label}")),
+                        false,
+                        Box::new(move |this, _, cx| {
+                            cx.global_mut::<crate::reminders::Reminders>().set(k.clone(), at, rname.clone());
+                            this.toast = Some(format!("Reminder set ({preset_label})"));
+                        }),
+                    ));
+                }
+                if let Server::Space(space) = &self.server {
+                    if r.parent_spaces.contains(&space.room) {
+                        let space = space.clone();
+                        let child = key.clone();
+                        actions.push((
+                            "as-room-rmspace",
+                            "playlist_remove",
+                            tr("Remove from space"),
+                            false,
+                            Box::new(move |this, _, _| {
+                                let (mgr, space, child) = (this.mgr.clone(), space.clone(), child.clone());
+                                this.rt.spawn(async move {
+                                    if let Ok(a) = mgr.account(&space.account) {
+                                        let _ = a.remove_from_space(&space.room, &child.room).await;
+                                    }
+                                });
+                            }),
+                        ));
+                    }
+                }
+                let link = format!(
+                    "https://matrix.to/#/{}",
+                    r.canonical_alias.clone().unwrap_or_else(|| r.key.room.to_string())
+                );
+                actions.push((
+                    "as-room-link",
+                    "link",
+                    tr("Copy link"),
+                    false,
+                    Box::new(move |this, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()));
+                        this.toast = Some("Link copied".into());
+                    }),
+                ));
+                let summary = r.clone();
+                actions.push((
+                    "as-room-leave",
+                    "logout",
+                    tr("Leave"),
+                    true,
+                    Box::new(move |this, _, cx| {
+                        this.confirm_leave = Some(summary.clone());
+                        cx.notify();
+                    }),
+                ));
+                let sub = if r.is_dm { Some("Direct message".into()) } else { Some("Room".into()) };
+                (av, r.name.clone(), sub, Some(pills.into_any_element()))
+            }
+        };
+
+        let n_actions = actions.len();
+        let mut action_list = div().w_full().flex().flex_col().gap(px(2.));
+        for (i, (id, ic, label, danger, handler)) in actions.into_iter().enumerate() {
+            let first = i == 0;
+            let last = i + 1 == n_actions;
+            let top_r = if first { px(20.) } else { px(6.) };
+            let bot_r = if last { px(20.) } else { px(6.) };
+            let fg = if danger { DANGER } else { ON };
+            let ic_fg = if danger { DANGER } else { ON_VAR };
+            action_list = action_list.child(
+                div()
+                    .id(id)
+                    .w_full()
+                    .px(px(16.))
+                    .py(px(14.))
+                    .bg(c(SURFACE_HI))
+                    .rounded_tl(top_r)
+                    .rounded_tr(top_r)
+                    .rounded_bl(bot_r)
+                    .rounded_br(bot_r)
+                    .flex()
+                    .items_center()
+                    .gap(px(14.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.app_sheet = None;
+                        handler(this, window, cx);
+                        cx.notify();
+                    }))
+                    .child(icon(ic, 22., ic_fg))
+                    .child(typo(div().text_color(c(fg)), TypeRole::BodyLarge).child(label)),
+            );
+        }
+
+        Some(
+            div()
+                .id("app-sheet-scrim")
+                .absolute()
+                .inset_0()
+                .bg(gpui::rgba(scrim_a))
+                .flex()
+                .flex_col()
+                .justify_end()
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.app_sheet = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("app-sheet-card")
+                        .w_full()
+                        .relative()
+                        .top(px(slide_y))
+                        .pt(px(12.))
+                        .pb(px(inset.bottom + 20.))
+                        .px(px(16.))
+                        .rounded_t(px(28.))
+                        .bg(c(ColorRole::SURFACE_CONTAINER_LOW))
+                        .shadow(gpui_kit_material::tokens::elevation::level3())
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .justify_center()
+                                .child(div().w(px(36.)).h(px(4.)).rounded_full().bg(c(ColorRole::OUTLINE_VARIANT))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(12.))
+                                .px(px(4.))
+                                .child(header_avatar)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .child(typo(div().truncate(), TypeRole::TitleMedium).child(header_title))
+                                        .when_some(header_sub, |d, s| {
+                                            d.child(typo(div().text_color(c(ON_VAR)), TypeRole::BodySmall).child(s))
+                                        }),
+                                ),
+                        )
+                        .children(notify_bar)
+                        .child(action_list),
+                )
+                .into_any_element(),
+        )
     }
 
     /// A titled M3 Expressive segmented group: rows 2 px apart, outer corners rounded.
@@ -3811,10 +4206,12 @@ impl AppView {
             .rounded(px(20.))
             .cursor_pointer()
             .bg(mix(c(SURFACE_HIER).opacity(0.), c(SURFACE_HIER), identity_hover))
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                this.panel_hover = *hovered;
-                cx.notify();
-            }))
+            .when(!crate::theme::IS_MOBILE && !crate::theme::is_compact(window), |d| {
+                d.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.panel_hover = *hovered;
+                    cx.notify();
+                }))
+            })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.switcher_open = !this.switcher_open;
                 cx.notify();
@@ -4807,6 +5204,7 @@ impl Render for AppView {
             })
             .children(self.render_ringing(cx))
             .children(self.render_active_call_bar(cx))
+            .children(self.render_app_sheet(window, cx))
             .when(self.is_offline(), |d| {
                 // Offline: say so, and that what you write will go out later.
                 d.child(

@@ -297,6 +297,9 @@ pub trait Accessible: gpui::StatefulInteractiveElement + Styled + Sized {
 
 impl<E: gpui::StatefulInteractiveElement + Styled> Accessible for E {}
 
+/// True on mobile touch builds (Android), where hover highlights/effects are disabled.
+pub const IS_MOBILE: bool = cfg!(target_os = "android");
+
 /// Phone-sized windows show one pane at a time.
 pub fn is_compact(window: &gpui::Window) -> bool {
     window.viewport_size().width < px(640.)

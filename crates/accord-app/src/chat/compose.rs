@@ -982,7 +982,7 @@ impl ChatView {
                     .gap(px(10.))
                     .cursor_pointer()
                     .when(selected, |d| d.bg(c(SELECTED)))
-                    .hover(|d| d.bg(c(SELECTED)))
+                    .when(!crate::theme::IS_MOBILE, |d| d.hover(|d| d.bg(c(SELECTED))))
                     .on_click(cx.listener(move |this, _, window, cx| this.accept_suggestion(i, window, cx)))
                     .when(!s.glyph.is_empty(), |d| d.child(div().text_size(px(20.)).child(s.glyph.clone())))
                     .child(typo(div(), TypeRole::BodyLarge).child(s.label.clone()))
@@ -1123,7 +1123,7 @@ impl ChatView {
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .hover(|d| d.bg(c(SELECTED)))
+                                .when(!crate::theme::IS_MOBILE, |d| d.hover(|d| d.bg(c(SELECTED))))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.pick_custom(pick.clone(), stickers, window, cx)
                                 }))
@@ -1172,7 +1172,7 @@ impl ChatView {
                         .justify_center()
                         .text_size(px(24.))
                         .cursor_pointer()
-                        .hover(|d| d.bg(c(SELECTED)))
+                        .when(!crate::theme::IS_MOBILE, |d| d.hover(|d| d.bg(c(SELECTED))))
                         .on_click(cx.listener(move |this, _, window, cx| this.pick_emoji(pick.clone(), window, cx)))
                         .child(e),
                 );
@@ -1202,7 +1202,7 @@ impl ChatView {
                             .justify_center()
                             .cursor_pointer()
                             .when(selected, |d| d.bg(c(ColorRole::SECONDARY_CONTAINER)))
-                            .hover(|d| d.bg(c(SELECTED)))
+                            .when(!crate::theme::IS_MOBILE, |d| d.hover(|d| d.bg(c(SELECTED))))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.emoji_group = i;
                                 this.emoji_query.update(cx, |s, cx| s.set_value("", window, cx));
@@ -1231,7 +1231,7 @@ impl ChatView {
             .justify_center()
             .text_size(px(20.))
             .cursor_pointer()
-            .hover(|d| d.bg(c(SELECTED)))
+            .when(!crate::theme::IS_MOBILE, |d| d.hover(|d| d.bg(c(SELECTED))))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.emoji_tone = TONES[(tone_ix + 1) % TONES.len()].0;
                 cx.notify();

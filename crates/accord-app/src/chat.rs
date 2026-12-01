@@ -1522,7 +1522,7 @@ impl ChatView {
                     .map(|d| shaped(d, self.body_shape.0))
                     .bg(c(if self.body_shape.1 { PRIMARY_CONT } else { SURFACE_HI }))
                     .cursor_pointer()
-                    .hover(|s| s.bg(c(SURFACE_HIER)))
+                    .when(!crate::theme::IS_MOBILE, |d| d.hover(|s| s.bg(c(SURFACE_HIER))))
                     .on_click(cx.listener(move |this, _, _, cx| match &kind {
                         Some(k) => this.open_doc(name.clone(), source.clone(), room.clone(), k.clone(), cx),
                         None => this.save_file(name.clone(), source.clone(), room.clone()),
@@ -1552,7 +1552,7 @@ impl ChatView {
                             .accessible(gpui::Role::Button, "Save")
                             .p(px(4.))
                             .rounded_full()
-                            .hover(|s| s.bg(c(SURFACE_HIER)))
+                            .when(!crate::theme::IS_MOBILE, |d| d.hover(|s| s.bg(c(SURFACE_HIER))))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.save_file(save_name.clone(), save_source.clone(), save_room.clone());
@@ -1602,7 +1602,7 @@ impl ChatView {
                     .cursor_pointer()
                     .when(mine, |d| d.bg(c(PRIMARY_CONT)).border_color(hex(0x6C5DD3)))
                     .when(!mine, |d| {
-                        d.bg(c(SURFACE_HIER)).border_color(hex(0x343A46)).hover(|s| s.border_color(c(OUTLINE)))
+                        d.bg(c(SURFACE_HIER)).border_color(hex(0x343A46)).when(!crate::theme::IS_MOBILE, |d| d.hover(|s| s.border_color(c(OUTLINE))))
                     })
                     .on_click(cx.listener(move |this, _, _, _| this.toggle_reaction(src, &item, &k)))
                     .child(key.clone())
@@ -1889,7 +1889,7 @@ impl ChatView {
                         .justify_center()
                         .text_size(px(22.))
                         .cursor_pointer()
-                        .hover(|s| s.bg(c(SELECTED)))
+                        .when(!crate::theme::IS_MOBILE, |d| d.hover(|s| s.bg(c(SELECTED))))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.toggle_reaction(src, &evc, r);
                             this.react_open = None;
@@ -2086,7 +2086,7 @@ impl ChatView {
                     .items_center()
                     .gap(px(6.))
                     .cursor_pointer()
-                    .hover(|d| d.bg(c(SELECTED)))
+                    .when(!crate::theme::IS_MOBILE, |d| d.hover(|d| d.bg(c(SELECTED))))
                     .on_click(
                         cx.listener(move |_, _, _, cx| cx.emit(ChatEvent::OpenThread(room2.clone(), root.clone()))),
                     )
@@ -2214,7 +2214,7 @@ impl ChatView {
                                         .text_size(px(13.))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(name_color)
-                                        .hover(|s| s.underline())
+                                        .when(!crate::theme::IS_MOBILE, |d| d.hover(|s| s.underline()))
                                         .child(name.clone()),
                                     cx,
                                 ),
@@ -2246,14 +2246,16 @@ impl ChatView {
         let row = div()
             .id(group.clone())
             .group(group)
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered {
-                    this.hovered = Some(hover_key.clone());
-                } else if this.hovered.as_ref() == Some(&hover_key) {
-                    this.hovered = None;
-                }
-                cx.notify();
-            }))
+            .when(!crate::theme::IS_MOBILE, |d| {
+                d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.hovered = Some(hover_key.clone());
+                    } else if this.hovered.as_ref() == Some(&hover_key) {
+                        this.hovered = None;
+                    }
+                    cx.notify();
+                }))
+            })
             .relative()
             .w_full()
             .flex()
@@ -2660,14 +2662,16 @@ impl ChatView {
             .justify_center()
             .cursor_pointer()
             .bg(state_layer(base, c(ink), hover))
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered {
-                    this.bar_hover = Some(hover_id.clone());
-                } else if this.bar_hover.as_ref() == Some(&hover_id) {
-                    this.bar_hover = None;
-                }
-                cx.notify();
-            }))
+            .when(!crate::theme::IS_MOBILE, |d| {
+                d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.bar_hover = Some(hover_id.clone());
+                    } else if this.bar_hover.as_ref() == Some(&hover_id) {
+                        this.bar_hover = None;
+                    }
+                    cx.notify();
+                }))
+            })
             .child(icon(icon_name, 22., ink))
     }
 
@@ -3069,7 +3073,7 @@ impl Render for ChatView {
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .hover(|s| s.bg(c(SELECTED)))
+                        .when(!crate::theme::IS_MOBILE, |d| d.hover(|s| s.bg(c(SELECTED))))
                         .on_click(cx.listener(|this, _, window, cx| this.cancel_compose_mode(window, cx)))
                         .child(icon("close", 14., ON_VAR)),
                 );
@@ -3302,7 +3306,7 @@ impl Render for ChatView {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .hover(|s| s.opacity(0.92))
+            .when(!crate::theme::IS_MOBILE, |d| d.hover(|s| s.opacity(0.92)))
             .active(|s| s.rounded(px(12.)))
             .on_click(cx.listener(|this, _, window, cx| {
                 if this.recording.is_some() {
