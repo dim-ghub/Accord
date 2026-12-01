@@ -55,8 +55,6 @@ struct AccountData {
     status: Option<EncryptionStatus>,
     devices: Vec<DeviceInfo>,
     keywords: Vec<String>,
-    dm_mode: Option<accord_core::RoomNotificationMode>,
-    group_mode: Option<accord_core::RoomNotificationMode>,
     manage_url: Option<String>,
     ignored: Vec<String>,
     /// Beeper: each network's bridge and its logins.
@@ -67,6 +65,8 @@ struct AccountData {
     ignore_unknown_invites: bool,
     /// Subscribed Mjolnir / Draupnir moderation policy lists.
     policy_lists: Vec<accord_core::ModerationPolicyList>,
+    /// Granular Matrix push rules snapshot.
+    push_rules: accord_core::PushRuleSnapshot,
 }
 
 pub struct SettingsView {
@@ -212,8 +212,6 @@ impl SettingsView {
                 status: a.encryption_status().await.ok(),
                 devices: a.devices().await.unwrap_or_default(),
                 keywords: a.keywords().await,
-                dm_mode: Some(a.default_notification_mode(true).await),
-                group_mode: Some(a.default_notification_mode(false).await),
                 manage_url: a.account_management_url().await,
                 bridges: if a.meta().kind == accord_store::AccountKind::Beeper {
                     Some(a.bridge_states().await.unwrap_or_default())
@@ -224,6 +222,7 @@ impl SettingsView {
                 status_msg: a.own_status_message().await,
                 ignore_unknown_invites: a.ignore_unknown_invites().await,
                 policy_lists: a.moderation_policy_lists().await,
+                push_rules: a.push_rules().await,
             })
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -1416,18 +1415,18 @@ impl SettingsView {
     }
 
     fn notifications_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        use accord_core::RoomNotificationMode as Mode;
+        use accord_core::{PushRuleToggle, RoomNotificationMode as Mode};
         let dnd = self.mgr.notifications().do_not_disturb();
         let sounds = Prefs::get(cx).notification_sounds;
         let this = cx.entity().downgrade();
-        let mode_group = |id: &'static str, one_to_one: bool, current: Option<Mode>| {
+        let mode_group = |id: &'static str, encrypted: bool, one_to_one: bool, current: Mode| {
             let this = this.clone();
             ConnectedButtonGroup::new(id, "Default")
                 .options([("all", tr("All messages")), ("mentions", tr("Mentions")), ("mute", tr("Off"))])
                 .selected(match current {
-                    Some(Mode::MentionsAndKeywordsOnly) => "mentions",
-                    Some(Mode::Mute) => "mute",
-                    _ => "all",
+                    Mode::MentionsAndKeywordsOnly => "mentions",
+                    Mode::Mute => "mute",
+                    Mode::AllMessages => "all",
                 })
                 .full_width()
                 .on_change(move |v, window, cx| {
@@ -1438,11 +1437,32 @@ impl SettingsView {
                     };
                     let _ = this.update(cx, |this, cx| {
                         this.act("Updated", window, cx, move |a| {
-                            Box::pin(async move { a.set_default_notification_mode(one_to_one, m).await })
+                            Box::pin(async move { a.set_room_push_default(encrypted, one_to_one, m).await })
                         });
                     });
                 })
                 .into_any_element()
+        };
+        let rule_switch = |id: &'static str,
+                           title: &'static str,
+                           desc: &'static str,
+                           on: bool,
+                           toggle: PushRuleToggle| {
+            let this = this.clone();
+            switch_row(
+                id,
+                title,
+                Some(desc),
+                on,
+                Rc::new(move |window, cx| {
+                    let next = !on;
+                    let _ = this.update(cx, |this, cx| {
+                        this.act("Push rule updated", window, cx, move |a| {
+                            Box::pin(async move { a.set_push_rule_toggle(toggle, next).await })
+                        });
+                    });
+                }),
+            )
         };
         let mut chips = div().flex().flex_wrap().gap(px(8.));
         for k in &self.data.keywords {
@@ -1528,15 +1548,67 @@ impl SettingsView {
                 vec![
                     choice_card(
                         "n-dm-card",
-                        "Direct messages",
-                        "What notifies you in one-to-one chats",
-                        mode_group("n-dm", true, self.data.dm_mode),
+                        "Direct messages (unencrypted)",
+                        "What notifies you in unencrypted one-to-one chats",
+                        mode_group("n-dm", false, true, self.data.push_rules.dm_unencrypted),
+                    ),
+                    choice_card(
+                        "n-dm-enc-card",
+                        "Direct messages (encrypted)",
+                        "What notifies you in encrypted one-to-one chats",
+                        mode_group("n-dm-enc", true, true, self.data.push_rules.dm_encrypted),
                     ),
                     choice_card(
                         "n-group-card",
-                        "Group rooms",
-                        "What notifies you in rooms with more people",
-                        mode_group("n-group", false, self.data.group_mode),
+                        "Group rooms (unencrypted)",
+                        "What notifies you in unencrypted group rooms",
+                        mode_group("n-group", false, false, self.data.push_rules.group_unencrypted),
+                    ),
+                    choice_card(
+                        "n-group-enc-card",
+                        "Group rooms (encrypted)",
+                        "What notifies you in encrypted group rooms",
+                        mode_group("n-group-enc", true, false, self.data.push_rules.group_encrypted),
+                    ),
+                ],
+            ))
+            .child(group(
+                Some("Push rules"),
+                vec![
+                    rule_switch(
+                        "n-rule-room",
+                        "@room notifications",
+                        "Notify when someone mentions the entire room",
+                        self.data.push_rules.room_mentions,
+                        PushRuleToggle::RoomMentions,
+                    ),
+                    rule_switch(
+                        "n-rule-invite",
+                        "Room invitations",
+                        "Notify when you're invited to a new room",
+                        self.data.push_rules.invites,
+                        PushRuleToggle::Invites,
+                    ),
+                    rule_switch(
+                        "n-rule-call",
+                        "Incoming calls",
+                        "Notify on voice and video calls",
+                        self.data.push_rules.calls,
+                        PushRuleToggle::Calls,
+                    ),
+                    rule_switch(
+                        "n-rule-tombstone",
+                        "Room upgrades",
+                        "Notify when a room is upgraded to a new version",
+                        self.data.push_rules.room_upgrades,
+                        PushRuleToggle::RoomUpgrades,
+                    ),
+                    rule_switch(
+                        "n-rule-bots",
+                        "Mute bot & notice messages",
+                        "Suppress notifications for m.notice messages from bots",
+                        self.data.push_rules.suppress_bots,
+                        PushRuleToggle::SuppressBots,
                     ),
                 ],
             ))

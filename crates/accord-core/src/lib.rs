@@ -61,7 +61,10 @@ pub use rooms::{
     message_body as rooms_message_body, Membership, MessagePreview, RoomKey, RoomNotificationMode, RoomSummary,
 };
 pub use runtime::Backend;
-pub use settings::{normalize_status, policy_matches_glob, DeviceInfo, ModerationPolicyList, PresenceInfo};
+pub use settings::{
+    normalize_status, policy_matches_glob, DeviceInfo, ModerationPolicyList, PresenceInfo, PushRuleSnapshot,
+    PushRuleToggle,
+};
 pub use spaces::SpaceEntry;
 pub use timeline::{
     escape_html, html_to_plain, osm_tile_url, parse_geo_uri, LiveBeacon, PollSummary, RoomTimeline, SearchHit,

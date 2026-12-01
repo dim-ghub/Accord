@@ -249,6 +249,70 @@ impl Account {
         Ok(())
     }
 
+    /// Snapshot of all standard Matrix push rule categories for Settings -> Notifications.
+    pub async fn push_rules(&self) -> PushRuleSnapshot {
+        use matrix_sdk::{
+            notification_settings::{IsEncrypted, IsOneToOne},
+            ruma::push::{PredefinedOverrideRuleId, PredefinedUnderrideRuleId, RuleKind},
+        };
+        let s = self.client.notification_settings().await;
+        let is_on = |kind: RuleKind, id: &str, default: bool| {
+            let s = s.clone();
+            let id = id.to_owned();
+            async move { s.is_push_rule_enabled(kind, &id).await.unwrap_or(default) }
+        };
+        PushRuleSnapshot {
+            dm_unencrypted: s.get_default_room_notification_mode(IsEncrypted::No, IsOneToOne::Yes).await.into(),
+            dm_encrypted: s.get_default_room_notification_mode(IsEncrypted::Yes, IsOneToOne::Yes).await.into(),
+            group_unencrypted: s.get_default_room_notification_mode(IsEncrypted::No, IsOneToOne::No).await.into(),
+            group_encrypted: s.get_default_room_notification_mode(IsEncrypted::Yes, IsOneToOne::No).await.into(),
+            room_mentions: is_on(RuleKind::Override, PredefinedOverrideRuleId::IsRoomMention.as_str(), true).await,
+            invites: is_on(RuleKind::Override, PredefinedOverrideRuleId::InviteForMe.as_str(), true).await,
+            calls: is_on(RuleKind::Underride, PredefinedUnderrideRuleId::Call.as_str(), true).await,
+            room_upgrades: is_on(RuleKind::Override, PredefinedOverrideRuleId::Tombstone.as_str(), false).await,
+            suppress_bots: is_on(RuleKind::Override, PredefinedOverrideRuleId::SuppressNotices.as_str(), true).await,
+        }
+    }
+
+    /// Set the default notification mode for a specific room category (encrypted vs unencrypted, DM vs group).
+    pub async fn set_room_push_default(
+        &self,
+        encrypted: bool,
+        one_to_one: bool,
+        mode: RoomNotificationMode,
+    ) -> Result<()> {
+        use matrix_sdk::notification_settings::{IsEncrypted, IsOneToOne, RoomNotificationMode as M};
+        let m = match mode {
+            RoomNotificationMode::AllMessages => M::AllMessages,
+            RoomNotificationMode::MentionsAndKeywordsOnly => M::MentionsAndKeywordsOnly,
+            RoomNotificationMode::Mute => M::Mute,
+        };
+        self.client
+            .notification_settings()
+            .await
+            .set_default_room_notification_mode(IsEncrypted::from(encrypted), IsOneToOne::from(one_to_one), m)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))
+    }
+
+    /// Enable or disable a standard Matrix push rule toggle.
+    pub async fn set_push_rule_toggle(&self, toggle: PushRuleToggle, enabled: bool) -> Result<()> {
+        use matrix_sdk::ruma::push::{PredefinedOverrideRuleId, PredefinedUnderrideRuleId, RuleKind};
+        let (kind, id) = match toggle {
+            PushRuleToggle::RoomMentions => (RuleKind::Override, PredefinedOverrideRuleId::IsRoomMention.as_str()),
+            PushRuleToggle::Invites => (RuleKind::Override, PredefinedOverrideRuleId::InviteForMe.as_str()),
+            PushRuleToggle::Calls => (RuleKind::Underride, PredefinedUnderrideRuleId::Call.as_str()),
+            PushRuleToggle::RoomUpgrades => (RuleKind::Override, PredefinedOverrideRuleId::Tombstone.as_str()),
+            PushRuleToggle::SuppressBots => (RuleKind::Override, PredefinedOverrideRuleId::SuppressNotices.as_str()),
+        };
+        self.client
+            .notification_settings()
+            .await
+            .set_push_rule_enabled(kind, id, enabled)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))
+    }
+
     /// People this account ignores.
     pub fn ignored_users(&self) -> Vec<String> {
         self.client.subscribe_to_ignore_user_list_changes().get().iter().map(|u| u.to_string()).collect()
@@ -378,6 +442,46 @@ impl Account {
             .await?;
         Ok(())
     }
+}
+
+/// Granular Matrix push rule toggles for an account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushRuleSnapshot {
+    pub dm_unencrypted: RoomNotificationMode,
+    pub dm_encrypted: RoomNotificationMode,
+    pub group_unencrypted: RoomNotificationMode,
+    pub group_encrypted: RoomNotificationMode,
+    pub room_mentions: bool,
+    pub invites: bool,
+    pub calls: bool,
+    pub room_upgrades: bool,
+    pub suppress_bots: bool,
+}
+
+impl Default for PushRuleSnapshot {
+    fn default() -> Self {
+        Self {
+            dm_unencrypted: RoomNotificationMode::AllMessages,
+            dm_encrypted: RoomNotificationMode::AllMessages,
+            group_unencrypted: RoomNotificationMode::AllMessages,
+            group_encrypted: RoomNotificationMode::AllMessages,
+            room_mentions: true,
+            invites: true,
+            calls: true,
+            room_upgrades: false,
+            suppress_bots: true,
+        }
+    }
+}
+
+/// Standard Matrix push rule switches exposed in Settings -> Notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushRuleToggle {
+    RoomMentions,
+    Invites,
+    Calls,
+    RoomUpgrades,
+    SuppressBots,
 }
 
 /// A subscribed Mjolnir / Draupnir moderation policy list room.
