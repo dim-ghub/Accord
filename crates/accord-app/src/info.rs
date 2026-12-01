@@ -692,6 +692,40 @@ impl RoomInfoView {
                 }),
         );
 
+        // Guest access (`m.room.guest_access`).
+        let guest_allow = s.guest_access;
+        let this3 = this.clone();
+        col = col.child(heading("Guest access")).child(if can {
+            ConnectedButtonGroup::new("guest-access", "Guest access")
+                .options([("forbidden", tr("Forbidden")), ("can_join", tr("Allow guests"))])
+                .selected(if guest_allow { "can_join" } else { "forbidden" })
+                .full_width()
+                .on_change(move |v, window, cx| {
+                    let allow = v.as_ref() == "can_join";
+                    let _ = this3.update(cx, |this, cx| {
+                        this.act("Updated guest access", window, cx, move |a, k| {
+                            Box::pin(async move { a.set_guest_access(&k.room, allow).await })
+                        });
+                    });
+                })
+                .into_any_element()
+        } else {
+            typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium)
+                .child(if guest_allow { tr("Guests can join this room.") } else { tr("Guest access is disabled.") })
+                .into_any_element()
+        });
+
+        // Federation status (set at room creation time per Matrix spec).
+        col = col.child(heading("Federation")).child(
+            typo(div().flex().items_center().gap(px(8.)).text_color(c(ON_VAR)), TypeRole::BodyMedium)
+                .child(icon(if s.federated { "public" } else { "domain_disabled" }, 18., if s.federated { PRIMARY } else { ON_VAR }))
+                .child(if s.federated {
+                    tr("Federated — users on other Matrix servers can join.")
+                } else {
+                    tr("Not federated — restricted to users on this server.")
+                }),
+        );
+
         // Encryption (one way).
         col = col.child(heading("Encryption")).child(if s.encrypted {
             typo(div().flex().items_center().gap(px(8.)), TypeRole::BodyMedium)

@@ -410,6 +410,10 @@ pub struct RoomSettings {
     /// "shared", "invited", "joined" or "world_readable".
     pub history: String,
     pub encrypted: bool,
+    /// Whether guest users can join (`m.room.guest_access`).
+    pub guest_access: bool,
+    /// Whether the room federates with other Matrix servers (`m.room.create` `m.federate`).
+    pub federated: bool,
     pub canonical_alias: Option<String>,
     /// Listed in the server's public room directory.
     pub published: bool,
@@ -418,15 +422,18 @@ pub struct RoomSettings {
 
 impl Account {
     pub async fn room_settings(&self, room: &RoomId) -> Result<RoomSettings> {
-        use matrix_sdk::ruma::api::client::room::Visibility;
+        use matrix_sdk::ruma::{api::client::room::Visibility, events::room::guest_access::GuestAccess};
         let r = self.room(room)?;
         let published = matches!(r.privacy_settings().get_room_visibility().await, Ok(Visibility::Public));
+        let federated = r.create_content().map(|c| c.federate).unwrap_or(true);
         Ok(RoomSettings {
             name: r.name().unwrap_or_default(),
             topic: r.topic().unwrap_or_default(),
             join_rule: r.join_rule().map(|j| j.as_str().to_owned()).unwrap_or_else(|| "invite".into()),
             history: r.history_visibility_or_default().to_string(),
             encrypted: r.encryption_state().is_encrypted(),
+            guest_access: matches!(r.guest_access(), GuestAccess::CanJoin),
+            federated,
             canonical_alias: r.canonical_alias().map(|a| a.to_string()),
             published,
             room_version: r.version().map(|v| v.to_string()),
@@ -455,6 +462,14 @@ impl Account {
             _ => HistoryVisibility::Shared,
         };
         self.room(room)?.privacy_settings().update_room_history_visibility(v).await?;
+        Ok(())
+    }
+
+    /// Allow or forbid guest access (`m.room.guest_access`).
+    pub async fn set_guest_access(&self, room: &RoomId, allow: bool) -> Result<()> {
+        use matrix_sdk::ruma::events::room::guest_access::{GuestAccess, RoomGuestAccessEventContent};
+        let access = if allow { GuestAccess::CanJoin } else { GuestAccess::Forbidden };
+        self.room(room)?.send_state_event(RoomGuestAccessEventContent::new(access)).await?;
         Ok(())
     }
 
