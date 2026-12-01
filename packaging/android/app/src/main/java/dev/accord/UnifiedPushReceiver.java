@@ -15,6 +15,8 @@ public class UnifiedPushReceiver extends BroadcastReceiver {
     static native boolean nativeOnUnregistered(String token);
     /** A push for an account: the Matrix gateway's JSON. */
     static native boolean nativeOnMessage(String token, byte[] message);
+    /** Same, but returns once the notification is posted (≤ 8 s). */
+    static native boolean nativeHandleMessage(String token, byte[] message);
 
     @Override
     public void onReceive(Context ctx, Intent intent) {
@@ -28,12 +30,20 @@ public class UnifiedPushReceiver extends BroadcastReceiver {
                     if (endpoint == null) return;
                     // Kept for the next start too: Rust registers the pusher from it.
                     UnifiedPush.saveEndpoint(ctx, token, endpoint);
-                    nativeOnEndpoint(token, endpoint);
+                    try {
+                        nativeOnEndpoint(token, endpoint);
+                    } catch (UnsatisfiedLinkError e) {
+                        // Not running: registered from the saved endpoint at the next start.
+                    }
                     break;
                 }
                 case UnifiedPush.ACTION_UNREGISTERED:
                     UnifiedPush.saveEndpoint(ctx, token, "");
-                    nativeOnUnregistered(token);
+                    try {
+                        nativeOnUnregistered(token);
+                    } catch (UnsatisfiedLinkError e) {
+                        // Not running.
+                    }
                     break;
                 case UnifiedPush.ACTION_REGISTRATION_FAILED:
                     Log.w(TAG, "registration failed: " + intent.getStringExtra("reason"));
@@ -45,7 +55,13 @@ public class UnifiedPushReceiver extends BroadcastReceiver {
                         if (m != null) bytes = m.getBytes(java.nio.charset.StandardCharsets.UTF_8);
                     }
                     UnifiedPush.acknowledge(ctx, token, intent.getStringExtra("id"));
-                    if (bytes != null) nativeOnMessage(token, bytes);
+                    if (bytes == null) break;
+                    final byte[] message = bytes;
+                    // Not running: start the backend without the UI, then fetch, decrypt and
+                    // notify on a worker thread while the receiver keeps the process alive.
+                    if (Headless.ensureStarted(ctx)) {
+                        Headless.runAsync(this, () -> nativeHandleMessage(token, message));
+                    }
                     break;
                 }
                 default:

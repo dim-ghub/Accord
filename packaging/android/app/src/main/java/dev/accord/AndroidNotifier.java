@@ -50,6 +50,8 @@ public final class AndroidNotifier {
 
     /** Called by Rust when the user acts on a notification; false when nothing handled it. */
     static native boolean nativeOnAction(String json);
+    /** Same, but returns once the reply is sent / the room is marked read (≤ 8 s). */
+    static native boolean nativeHandleAction(String json);
 
     /** Create the notification channels (idempotent). */
     public static void ensureChannels(Context ctx) {

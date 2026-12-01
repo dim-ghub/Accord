@@ -13,6 +13,8 @@ const NOTIFIER: &str = "dev.accord.AndroidNotifier";
 
 /// Where `nativeOnAction` sends what the user did, once the backend is running.
 static RESPONSES: OnceLock<ResponseSender> = OnceLock::new();
+/// For handling an action synchronously (the receiver waits so the process stays alive).
+static BACKEND: OnceLock<(Arc<AccountManager>, tokio::runtime::Handle)> = OnceLock::new();
 
 /// Post or remove a notification on Android.
 fn run(cmd: &SinkCommand) -> Result<(), String> {
@@ -48,8 +50,15 @@ fn run(cmd: &SinkCommand) -> Result<(), String> {
     })
 }
 
-/// Ask for the notification permission and create the channels.
-fn request_permission() -> Result<(), String> {
+/// Ask for the notification permission (Android 13+) and create the channels. Needs the
+/// activity, so only the UI calls it.
+pub fn request_permission() {
+    if let Err(e) = request_permission_inner() {
+        tracing::warn!("notification permission: {e}");
+    }
+}
+
+fn request_permission_inner() -> Result<(), String> {
     gjni::with_env(|env| {
         let act = gjni::activity(env)?;
         let class = gjni::find_app_class(env, NOTIFIER)?;
@@ -84,14 +93,23 @@ fn drain_pending() -> Vec<String> {
     .unwrap_or_default()
 }
 
-/// Install the Android notification sink on `mgr` and start routing user actions.
+/// Install the Android notification sink on `mgr` and start routing user actions. Once per
+/// process (a push may have installed it before the UI started).
 pub fn install(mgr: &Arc<AccountManager>, backend: &accord_core::Backend) {
+    static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if INSTALLED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     let (sink, mut commands) = ChannelSink::new();
     mgr.set_notification_sink(Arc::new(sink));
     backend.spawn(async move {
         while let Some(cmd) = commands.recv().await {
-            if let Err(e) = run(&cmd) {
-                tracing::warn!("android notification: {e}");
+            // The Android context is swapped (headless → activity) once; never let a JNI
+            // hiccup end this loop.
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&cmd))) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!("android notification: {e}"),
+                Err(_) => tracing::warn!("android notification: JNI call panicked"),
             }
         }
     });
@@ -103,11 +121,38 @@ pub fn install(mgr: &Arc<AccountManager>, backend: &accord_core::Backend) {
         }
     }
     let _ = RESPONSES.set(tx);
+    let _ = BACKEND.set((mgr.clone(), backend.handle()));
     backend.spawn(accord_notify::pump_responses(mgr.clone(), rx));
+}
 
-    if let Err(e) = request_permission() {
-        tracing::warn!("notification permission: {e}");
+/// `AndroidNotifier.nativeHandleAction(String json)`: like `nativeOnAction` but waits (≤ 8 s)
+/// until the reply is sent or the room marked read. Called on a worker thread under
+/// `goAsync()` when a push started the app in the background.
+///
+/// # Safety
+/// Called by the JVM with a valid `json` string reference.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_accord_AndroidNotifier_nativeHandleAction(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    json: *mut std::ffi::c_void,
+) -> u8 {
+    let Some((mgr, rt)) = BACKEND.get() else { return 0 };
+    let raw = json as jni::sys::jobject;
+    let text = gjni::with_env(|env| {
+        let obj = unsafe { JObject::from_raw(env, raw) };
+        Ok(gjni::get_string(env, &obj))
+    })
+    .unwrap_or_default();
+    let Some(resp) = accord_notify::parse_android_action(&text) else { return 1 };
+    let mgr = mgr.clone();
+    let res = rt.block_on(async move {
+        tokio::time::timeout(std::time::Duration::from_secs(8), mgr.handle_notification_response(resp)).await
+    });
+    if !matches!(res, Ok(Ok(()))) {
+        tracing::warn!("notification action didn't complete");
     }
+    1
 }
 
 /// `AndroidNotifier.nativeOnAction(String json)`: a tap, reply, "Mark as read" or swipe-away.

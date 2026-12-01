@@ -5,9 +5,11 @@
 mod notify;
 #[cfg(target_os = "android")]
 mod push;
+#[cfg(target_os = "android")]
+mod headless;
 
 #[cfg(target_os = "android")]
-mod android {
+pub(crate) mod android {
     use std::{cell::RefCell, rc::Rc, sync::Arc};
 
     use accord_core::Paths;
@@ -17,7 +19,10 @@ mod android {
     use gpui_mobile::android::jni;
     use tracing_subscriber::prelude::*;
 
-    fn logging() {
+    /// A backend started without the UI (a push woke the app); the UI takes it over.
+    pub(crate) static PENDING_BOOT: std::sync::Mutex<Option<accord_app::Boot>> = std::sync::Mutex::new(None);
+
+    pub(crate) fn logging() {
         // GPUI's platform logs through `log`; Accord through `tracing`. Both go to logcat.
         android_logger::init_once(
             android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("accord"),
@@ -35,7 +40,11 @@ mod android {
     }
 
     fn start(app: &AndroidApp) -> anyhow::Result<accord_app::Boot> {
-        let paths = paths(app)?;
+        start_with(paths(app)?)
+    }
+
+    /// Start the backend with the app's private folders (`files/accord`, `cache/accord`).
+    pub(crate) fn start_with(paths: Paths) -> anyhow::Result<accord_app::Boot> {
         // Demo data, for trying the app (and screenshots) without an account:
         // `adb shell touch /data/data/dev.accord.Accord/files/accord/demo` (debug builds).
         let demo = paths.data.join("demo").exists();
@@ -57,7 +66,10 @@ mod android {
             log::error!("the Android platform didn't start");
             return;
         };
-        let boot = match start(&app) {
+        crate::headless::mark_started();
+        // A push may already have started the backend in this process; take it over.
+        let headless = PENDING_BOOT.lock().ok().and_then(|mut b| b.take());
+        let boot = match headless.map(Ok).unwrap_or_else(|| start(&app)) {
             Ok(b) => Rc::new(RefCell::new(b)),
             Err(e) => {
                 log::error!("Accord couldn't start: {e:#}");
@@ -69,6 +81,7 @@ mod android {
             crate::notify::install(&b.mgr, &b.backend);
             crate::push::install(&b.mgr, &b.backend);
         }
+        crate::notify::request_permission();
         let b = boot.clone();
         // Blocks, driving the Android event loop; the callback runs once a window surface exists.
         Application::with_platform(platform.into_rc()).with_assets(accord_app::assets()).run(move |cx: &mut App| {

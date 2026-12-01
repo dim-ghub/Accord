@@ -24,7 +24,23 @@ public class NotificationActionReceiver extends BroadcastReceiver {
                 if (text == null || text.toString().trim().isEmpty()) return;
                 a.put("text", text.toString());
             }
-            AndroidNotifier.deliver(ctx, a.toString());
+            final String action = a.toString();
+            String kind = a.optString("action");
+            boolean needsBackend = "reply".equals(kind) || "read".equals(kind);
+            boolean running = false;
+            try {
+                running = AndroidNotifier.nativeOnAction(action);
+            } catch (UnsatisfiedLinkError e) {
+                // Not loaded in this process.
+            }
+            if (running) return;
+            if (needsBackend && Headless.ensureStarted(ctx)) {
+                // The app isn't open: start the backend and finish the reply / read receipt
+                // before letting the process go.
+                Headless.runAsync(this, () -> AndroidNotifier.nativeHandleAction(action));
+            } else {
+                AndroidNotifier.deliver(ctx, action);
+            }
         } catch (JSONException e) {
             Log.w("AccordNotifier", "bad notification action", e);
         }

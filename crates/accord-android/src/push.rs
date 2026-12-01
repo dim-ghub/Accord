@@ -96,6 +96,9 @@ fn ensure_account(state: &'static State, id: AccountId, label: String) {
 
 /// Start UnifiedPush for every signed-in account, now and whenever one comes online.
 pub fn install(mgr: &Arc<AccountManager>, backend: &accord_core::Backend) {
+    if STATE.get().is_some() {
+        return; // Already running (a push started the backend before the UI).
+    }
     let state = STATE.get_or_init(|| State {
         mgr: mgr.clone(),
         rt: backend.handle(),
@@ -180,6 +183,52 @@ pub unsafe extern "C" fn Java_dev_accord_UnifiedPushReceiver_nativeOnUnregistere
         }
     });
     1
+}
+
+/// Fetch, decrypt and show a pushed event, waiting at most `wait` for it (the receiver keeps
+/// the process alive that long).
+fn handle_message(token: String, bytes: Vec<u8>, wait: std::time::Duration) -> bool {
+    let Some(state) = STATE.get() else { return false };
+    let account = AccountId::from_str(&token).ok();
+    let payload = match PushPayload::parse(&bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!("unreadable push: {e}");
+            return true;
+        }
+    };
+    let res = state.rt.block_on(async move { tokio::time::timeout(wait, state.mgr.handle_push(account, &payload)).await });
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!("push handling failed: {e}"),
+        Err(_) => tracing::warn!("push handling timed out"),
+    }
+    true
+}
+
+/// `UnifiedPushReceiver.nativeHandleMessage(token, bytes)`: like `nativeOnMessage` but blocks
+/// until the notification is posted (≤ 8 s). Called on a worker thread under `goAsync()`.
+///
+/// # Safety
+/// Called by the JVM with valid string and byte array references.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_accord_UnifiedPushReceiver_nativeHandleMessage(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    token: *mut std::ffi::c_void,
+    message: *mut std::ffi::c_void,
+) -> u8 {
+    if STATE.get().is_none() {
+        return 0;
+    }
+    let token = jstring(token);
+    let raw = message as jni::sys::jobject;
+    let bytes = gjni::with_env(|env| {
+        let arr = unsafe { jni::objects::JByteArray::from_raw(env, raw as jni::sys::jbyteArray) };
+        env.convert_byte_array(&arr).map_err(|e| e.to_string())
+    })
+    .unwrap_or_default();
+    u8::from(handle_message(token, bytes, std::time::Duration::from_secs(8)))
 }
 
 /// `UnifiedPushReceiver.nativeOnMessage(token, bytes)`: fetch, decrypt and show the event.

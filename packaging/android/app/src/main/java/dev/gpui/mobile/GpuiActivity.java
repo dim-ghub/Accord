@@ -77,6 +77,10 @@ public class GpuiActivity extends GpuiInputActivity {
         // Keep the splash screen visible until the native side signals readiness.
         splash.setKeepOnScreenCondition(() -> !isNativeReady());
 
+        // If a push started Accord's backend in the background, hand its Android context back
+        // before NativeActivity sets the activity's (it must not be set twice).
+        dev.accord.Headless.onActivityStarting();
+
         // Route volume keys to the MUSIC stream so they control media volume
         // rather than the ringer/notification volume.
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
