@@ -97,9 +97,79 @@ pub(super) fn emoji_matches(query: &str, group: emojis::Group, tone: emojis::Ski
 
 /// The word being typed at the end of `text`, if it starts with `@`, `#` or `:`.
 fn trailing_token(text: &str) -> Option<&str> {
+    // A command name being typed: the whole composer is "/abc" (not "//", a literal slash).
+    if text.starts_with('/') && !text.starts_with("//") && !text.contains(char::is_whitespace) {
+        return Some(text);
+    }
     let start = text.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
     let tok = &text[start..];
     (tok.len() >= 2 && tok.starts_with(['@', '#', ':'])).then_some(tok)
+}
+
+/// Slash commands: name, arguments, what it does (autocomplete and /help).
+pub(super) const COMMANDS: &[(&str, &str, &str)] = &[
+    ("me", "<action>", "Send an action (emote)"),
+    ("shrug", "[text]", "Append ¯\\_(ツ)_/¯"),
+    ("tableflip", "[text]", "Append (╯°□°)╯︵ ┻━┻"),
+    ("unflip", "[text]", "Append ┬──┬ ノ( ゜-゜ノ)"),
+    ("lenny", "[text]", "Append ( ͡° ͜ʖ ͡°)"),
+    ("spoiler", "<text>", "Send text hidden behind a spoiler"),
+    ("plain", "<text>", "Send text without Markdown"),
+    ("html", "<markup>", "Send raw HTML"),
+    ("join", "<#alias or link>", "Join a room"),
+    ("invite", "<@user>", "Invite someone to this room"),
+    ("kick", "<@user> [reason]", "Remove someone from this room"),
+    ("ban", "<@user> [reason]", "Ban someone from this room"),
+    ("unban", "<@user>", "Lift a ban"),
+    ("op", "<@user> [level]", "Set someone's power level (default 50)"),
+    ("deop", "<@user>", "Reset someone's power level to 0"),
+    ("topic", "[text]", "Set the room topic"),
+    ("roomname", "<name>", "Set the room name"),
+    ("nick", "<name>", "Set your display name"),
+    ("myroomnick", "<name>", "Set your name in this room"),
+    ("myroomavatar", "[reset]", "Set your picture in this room"),
+    ("leave", "", "Leave this room"),
+    ("ignore", "<@user>", "Hide someone's messages"),
+    ("unignore", "<@user>", "Stop ignoring someone"),
+    ("help", "", "List the commands"),
+];
+
+/// Commands whose name starts with `prefix` (without the slash).
+pub(super) fn matching_commands(prefix: &str) -> impl Iterator<Item = &'static (&'static str, &'static str, &'static str)> {
+    let prefix = prefix.to_lowercase();
+    COMMANDS.iter().filter(move |(name, _, _)| name.starts_with(&prefix))
+}
+
+/// "@user:server rest of it" → the user ID and the (optional) rest.
+pub(super) fn split_user_arg(arg: &str) -> Option<(String, Option<String>)> {
+    let arg = arg.trim();
+    let (user, rest) = match arg.split_once(char::is_whitespace) {
+        Some((u, r)) => (u, Some(r.trim().to_owned()).filter(|r| !r.is_empty())),
+        None => (arg, None),
+    };
+    (user.starts_with('@') && user.contains(':') && user.len() > 3).then(|| (user.to_owned(), rest))
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    #[test]
+    fn user_args() {
+        assert_eq!(split_user_arg("@a:b.c"), Some(("@a:b.c".into(), None)));
+        assert_eq!(split_user_arg("  @a:b.c   being rude "), Some(("@a:b.c".into(), Some("being rude".into()))));
+        assert_eq!(split_user_arg("alice"), None);
+        assert_eq!(split_user_arg(""), None);
+    }
+
+    #[test]
+    fn command_tokens() {
+        assert_eq!(trailing_token("/ki"), Some("/ki"));
+        assert_eq!(trailing_token("//x"), None);
+        assert_eq!(trailing_token("/kick @a"), Some("@a"));
+        assert_eq!(matching_commands("de").map(|c| c.0).collect::<Vec<_>>(), ["deop"]);
+        assert!(matching_commands("").count() == COMMANDS.len());
+    }
 }
 
 impl ChatView {
@@ -145,6 +215,15 @@ impl ChatView {
         };
         let q = tok[1..].to_lowercase();
         self.suggestions = match tok.as_bytes()[0] {
+            b'/' => matching_commands(&q)
+                .take(8)
+                .map(|(name, args, what)| Suggestion {
+                    label: if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") },
+                    detail: (*what).to_owned(),
+                    glyph: String::new(),
+                    insert: format!("/{name} "),
+                })
+                .collect(),
             b'@' => {
                 let mut out: Vec<Suggestion> = self
                     .members
@@ -273,15 +352,66 @@ impl ChatView {
             "unflip" => Box::pin(say(format!("{arg} ┬──┬ ノ( ゜-゜ノ)").trim().to_owned())),
             "lenny" => Box::pin(say(format!("{arg} ( ͡° ͜ʖ ͡°)").trim().to_owned())),
             "plain" if !arg.is_empty() => {
-                // Escape Markdown so the text goes out exactly as typed.
-                let escaped: String = arg
-                    .chars()
-                    .flat_map(|ch| {
-                        let esc = matches!(ch, '*' | '_' | '`' | '[' | ']' | '#' | '>' | '~' | '\\');
-                        esc.then_some('\\').into_iter().chain(std::iter::once(ch))
-                    })
-                    .collect();
-                Box::pin(say(escaped))
+                // Exactly as typed: no Markdown at all.
+                let tl = timeline.clone();
+                Box::pin(async move {
+                    match tl {
+                        Some(tl) => tl.send_plain(&arg).await,
+                        None => Ok(()),
+                    }
+                })
+            }
+            "html" if !arg.is_empty() => {
+                let tl = timeline.clone();
+                Box::pin(async move {
+                    match tl {
+                        Some(tl) => tl.send_html(&arg, &accord_core::html_to_plain(&arg)).await,
+                        None => Ok(()),
+                    }
+                })
+            }
+            "spoiler" if !arg.is_empty() => {
+                let tl = timeline.clone();
+                Box::pin(async move {
+                    match tl {
+                        Some(tl) => tl.send_spoiler(&arg).await,
+                        None => Ok(()),
+                    }
+                })
+            }
+            "kick" | "ban" | "unban" | "op" | "deop" => {
+                let Some((user, rest)) = split_user_arg(&arg) else {
+                    let usage = COMMANDS.iter().find(|c| c.0 == cmd).map(|c| c.1).unwrap_or("<@user>");
+                    notice(self, &format!("Usage: /{cmd} {usage}"));
+                    cx.notify();
+                    return true;
+                };
+                match cmd.as_str() {
+                    "kick" => Box::pin(async move {
+                        mgr.account(&key.account)?.kick(&key.room, &user, rest.as_deref()).await
+                    }),
+                    "ban" => Box::pin(async move {
+                        mgr.account(&key.account)?.ban(&key.room, &user, rest.as_deref()).await
+                    }),
+                    "unban" => Box::pin(async move { mgr.account(&key.account)?.unban(&key.room, &user).await }),
+                    "deop" => {
+                        Box::pin(async move { mgr.account(&key.account)?.set_power_level(&key.room, &user, 0).await })
+                    }
+                    _ => {
+                        let level = match rest.as_deref().map(str::parse::<i64>) {
+                            None => 50,
+                            Some(Ok(l)) => l,
+                            Some(Err(_)) => {
+                                notice(self, "Usage: /op <@user> [level], where level is a number like 50 or 100");
+                                cx.notify();
+                                return true;
+                            }
+                        };
+                        Box::pin(async move {
+                            mgr.account(&key.account)?.set_power_level(&key.room, &user, level).await
+                        })
+                    }
+                }
             }
             "join" if !arg.is_empty() => Box::pin(async move {
                 let a = mgr.account(&key.account)?;
@@ -347,11 +477,8 @@ impl ChatView {
                 Box::pin(async move { mgr.account(&key.account)?.unignore_user(&arg).await })
             }
             "help" => {
-                notice(
-                    self,
-                    "Commands: /me, /shrug, /tableflip, /unflip, /lenny, /plain, /join, /invite, /nick, /myroomnick, /myroomavatar, /topic, \
-                     /roomname, /leave, /ignore, /unignore. Start with // to send a slash.",
-                );
+                let list: Vec<String> = COMMANDS.iter().map(|(n, _, _)| format!("/{n}")).collect();
+                notice(self, &format!("Commands: {}. Start with // to send a slash.", list.join(", ")));
                 self.input.update(cx, |s, cx| s.set_value("", window, cx));
                 cx.notify();
                 return true;

@@ -60,7 +60,7 @@ pub use rooms::{
 pub use runtime::Backend;
 pub use settings::{DeviceInfo, PresenceInfo};
 pub use spaces::SpaceEntry;
-pub use timeline::{PollSummary, RoomTimeline, SearchHit, UrlPreview};
+pub use timeline::{escape_html, html_to_plain, PollSummary, RoomTimeline, SearchHit, UrlPreview};
 
 pub use accord_store::{self as store, AccountId, AccountKind, AccountMeta, NotificationOverride, Paths};
 /// Re-exported so the UI can use SDK types (timeline items, verification flows) directly.

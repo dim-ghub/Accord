@@ -16,6 +16,54 @@ use futures_util::FutureExt;
 
 use crate::{account::Account, rooms::RoomKey, Error, Result};
 
+/// Escape text for inclusion in HTML.
+pub fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A plain-text rendering of simple HTML: tags dropped (`<br>` and block ends become line
+/// breaks) and the common entities decoded. Used as the body of `/html` messages.
+pub fn html_to_plain(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let Some(gt) = rest[lt..].find('>') else {
+            out.push_str(&rest[lt..]);
+            rest = "";
+            break;
+        };
+        let tag = rest[lt + 1..lt + gt].trim().to_ascii_lowercase();
+        let name = tag.trim_start_matches('/').split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
+        if matches!(name, "br" | "p" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+            && (name == "br" || tag.starts_with('/'))
+        {
+            out.push('\n');
+        }
+        rest = &rest[lt + gt + 1..];
+    }
+    out.push_str(rest);
+    let out = out
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&");
+    out.trim().to_owned()
+}
+
 /// One poll in a room's history (see [`RoomTimeline::polls`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PollSummary {
@@ -71,6 +119,24 @@ impl RoomTimeline {
             Ok(())
         }
         .boxed()
+    }
+
+    /// Send text exactly as typed (no Markdown).
+    pub async fn send_plain(&self, text: &str) -> Result<()> {
+        self.inner.send(RoomMessageEventContent::text_plain(text).into()).await?;
+        Ok(())
+    }
+
+    /// Send raw HTML (`/html`), with `plain` as the body for clients without HTML.
+    pub async fn send_html(&self, html: &str, plain: &str) -> Result<()> {
+        self.inner.send(RoomMessageEventContent::text_html(plain, html).into()).await?;
+        Ok(())
+    }
+
+    /// Send text hidden behind a spoiler (`data-mx-spoiler`).
+    pub async fn send_spoiler(&self, text: &str) -> Result<()> {
+        let html = format!("<span data-mx-spoiler>{}</span>", escape_html(text));
+        self.send_html(&html, &format!("[Spoiler] {text}")).await
     }
 
     pub fn send_emote<'a>(&'a self, markdown: &'a str) -> futures_util::future::BoxFuture<'a, Result<()>> {
@@ -493,6 +559,24 @@ impl Account {
             site: s("og:site_name"),
             image: s("og:image").filter(|i| i.starts_with("mxc://")),
         })
+    }
+}
+
+#[cfg(test)]
+mod html_tests {
+    use super::{escape_html, html_to_plain};
+
+    #[test]
+    fn escapes() {
+        assert_eq!(escape_html("<b>&'\""), "&lt;b&gt;&amp;&#39;&quot;");
+    }
+
+    #[test]
+    fn strips_tags() {
+        assert_eq!(html_to_plain("<b>Hi</b> &amp; <i>bye</i>"), "Hi & bye");
+        assert_eq!(html_to_plain("<p>one</p><p>two</p>"), "one\ntwo");
+        assert_eq!(html_to_plain("a<br/>b"), "a\nb");
+        assert_eq!(html_to_plain("1 < 2"), "1 < 2");
     }
 }
 
