@@ -16,6 +16,9 @@ crate-type = ["cdylib", "rlib"]
 accord-app = { path = "../accord-app" }
 accord-core = { path = "../accord-core" }
 accord-store = { path = "../accord-store" }
+accord-notify = { path = "../accord-notify" }
+jni = "0.22"
+tokio.workspace = true
 gpui-kit = "0.11"
 gpui_mobile = { package = "gpui-pre-mobile", path = "../gpui-mobile", default-features = false, features = ["url_launcher"] }
 android-activity = { version = "0.6", features = ["native-activity"] }

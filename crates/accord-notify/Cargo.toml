@@ -10,6 +10,7 @@ rust-version.workspace = true
 accord-core = { path = "../accord-core" }
 tokio.workspace = true
 tracing.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(all(target_os = "linux", not(target_os = "android")))'.dependencies]
 notify-rust = { version = "4.19", default-features = false, features = ["z"] }

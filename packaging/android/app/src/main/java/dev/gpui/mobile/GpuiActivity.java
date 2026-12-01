@@ -82,6 +82,7 @@ public class GpuiActivity extends GpuiInputActivity {
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
 
         super.onCreate(savedInstanceState);
+        handleNotificationIntent(getIntent());
 
         if (Build.VERSION.SDK_INT >= 34) {
             mBackCallback = new OnBackAnimationCallback() {
@@ -213,10 +214,21 @@ public class GpuiActivity extends GpuiInputActivity {
      * receives the new intent. We update the activity's intent and
      * notify the Rust side via JNI.
      */
+    /** A tapped Accord notification: hand "open this room" to Rust (or queue it until ready). */
+    private void handleNotificationIntent(Intent intent) {
+        if (intent == null) return;
+        String action = intent.getStringExtra(dev.accord.AndroidNotifier.EXTRA_ACTION);
+        if (action != null) {
+            intent.removeExtra(dev.accord.AndroidNotifier.EXTRA_ACTION);
+            dev.accord.AndroidNotifier.deliver(this, action);
+        }
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        handleNotificationIntent(intent);
 
         Uri data = intent.getData();
         if (data != null) {

@@ -100,14 +100,17 @@ version = "0.1.0"
 dependencies = [
  "accord-app",
  "accord-core",
+ "accord-notify",
  "accord-store",
  "android-activity",
  "android_logger",
  "anyhow",
  "gpui-kit",
  "gpui-pre-mobile",
+ "jni 0.22.4",
  "log",
  "paranoid-android",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]
@@ -200,6 +203,7 @@ version = "0.1.0"
 dependencies = [
  "accord-core",
  "notify-rust",
+ "serde_json",
  "tokio",
  "tracing",
  "zbus 6.5.0",

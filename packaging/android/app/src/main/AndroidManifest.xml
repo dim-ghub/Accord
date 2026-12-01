@@ -46,6 +46,11 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- Inline Reply, Mark as read and swipe-away on message notifications. -->
+        <receiver
+            android:name="dev.accord.NotificationActionReceiver"
+            android:exported="false" />
+
         <!-- Storage Access Framework picker for attachments. -->
         <activity
             android:name="dev.gpui.mobile.GpuiPathPicker"

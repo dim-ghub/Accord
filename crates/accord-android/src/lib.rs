@@ -2,6 +2,9 @@
 //! activity is created; it runs GPUI on the Android platform until the activity finishes.
 
 #[cfg(target_os = "android")]
+mod notify;
+
+#[cfg(target_os = "android")]
 mod android {
     use std::{cell::RefCell, rc::Rc, sync::Arc};
 
@@ -59,6 +62,10 @@ mod android {
                 return;
             }
         };
+        {
+            let b = boot.borrow();
+            crate::notify::install(&b.mgr, &b.backend);
+        }
         let b = boot.clone();
         // Blocks, driving the Android event loop; the callback runs once a window surface exists.
         Application::with_platform(platform.into_rc()).with_assets(accord_app::assets()).run(move |cx: &mut App| {
