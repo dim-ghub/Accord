@@ -9,6 +9,9 @@
     <!-- Staying alive in the background while verifying (KeepAliveService). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- Scanning QR codes (device verification, signing in a new device). -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <!-- Voice messages. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 

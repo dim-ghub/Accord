@@ -19,6 +19,7 @@ mod info;
 mod login;
 pub mod applock;
 pub mod os;
+pub mod qr_scan;
 mod prefs;
 mod reminders;
 mod richtext;

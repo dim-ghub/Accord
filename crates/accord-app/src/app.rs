@@ -151,6 +151,8 @@ enum VerifyStage {
     Qr(Vec<u8>),
     /// The other device scanned our code; does it say so?
     Scanned,
+    /// The other device shows a code: scan it (or compare emojis).
+    ScanOffer,
     Compare(Vec<SasEmoji>),
     Finished(String),
 }
@@ -163,6 +165,24 @@ struct VerifyPrompt {
     want_sas: Option<oneshot::Sender<()>>,
     /// Cancels the in-flight verification request.
     cancel: Option<oneshot::Sender<()>>,
+    /// The other device shows a code we can scan: scanned codes go here.
+    scan: Option<mpsc::UnboundedSender<Vec<u8>>>,
+}
+
+/// What a scanned QR code is for.
+enum ScanTarget {
+    /// Device verification: the code goes to the verification flow.
+    Verify(mpsc::UnboundedSender<Vec<u8>>),
+}
+
+/// The camera QR scanner (Android): its viewfinder and whether a frame is being decoded.
+struct Scanner {
+    camera: crate::qr_scan::Camera,
+    seen: u64,
+    image: Option<Arc<gpui::RenderImage>>,
+    decoding: bool,
+    target: ScanTarget,
+    error: Option<String>,
 }
 
 enum VerifyMsg {
@@ -171,6 +191,8 @@ enum VerifyMsg {
     Ask(Vec<SasEmoji>, oneshot::Sender<bool>),
     Qr(Vec<u8>, oneshot::Sender<()>),
     Scanned(oneshot::Sender<bool>),
+    /// We can scan the other device's code (and, if no QR is shown, switch to emojis).
+    OfferScan(mpsc::UnboundedSender<Vec<u8>>, Option<oneshot::Sender<()>>),
     Dismiss,
 }
 
@@ -245,6 +267,8 @@ pub struct AppView {
     status_prompt: Option<(AccountId, Entity<gpui_kit::component::input::InputState>)>,
     /// App lock: whether the lock screen is up, its PIN field and error, and when the window
     /// last went to the background.
+    /// The camera QR scanner, while open.
+    scanner: Option<Scanner>,
     locked: bool,
     lock_pin: Entity<gpui_kit::component::input::InputState>,
     lock_error: Option<String>,
@@ -619,13 +643,14 @@ impl AppView {
                                     answer: Some(accept),
                                     want_sas: None,
                                     cancel: None,
+                                    scan: None,
                                 });
                                 t.verify_open = true;
                             }
                             VerifyMsg::Stage(label, stage, cancel) => {
                                 // Phones: stay alive while switching to the other app to verify.
                                 crate::os::keep_alive(!matches!(stage, VerifyStage::Finished(_)));
-                                t.verify = Some(VerifyPrompt { label, stage, answer: None, want_sas: None, cancel });
+                                t.verify = Some(VerifyPrompt { label, stage, answer: None, want_sas: None, cancel, scan: None });
                                 t.verify_open = true;
                             }
                             VerifyMsg::Ask(emojis, tx) => {
@@ -636,13 +661,14 @@ impl AppView {
                                     answer: Some(tx),
                                     want_sas: None,
                                     cancel: None,
+                                    scan: None,
                                 });
                                 t.verify_open = true;
                             }
                             VerifyMsg::Qr(bytes, sas) => {
-                                let (label, cancel) = match t.verify.as_mut() {
-                                    Some(v) => (v.label.clone(), v.cancel.take()),
-                                    None => (String::new(), None),
+                                let (label, cancel, scan) = match t.verify.as_mut() {
+                                    Some(v) => (v.label.clone(), v.cancel.take(), v.scan.take()),
+                                    None => (String::new(), None, None),
                                 };
                                 t.verify = Some(VerifyPrompt {
                                     label,
@@ -650,7 +676,20 @@ impl AppView {
                                     answer: None,
                                     want_sas: Some(sas),
                                     cancel,
+                                    scan,
                                 });
+                                t.verify_open = true;
+                            }
+                            VerifyMsg::OfferScan(codes, sas) => {
+                                if let Some(v) = t.verify.as_mut() {
+                                    v.scan = Some(codes);
+                                    if v.want_sas.is_none() {
+                                        v.want_sas = sas;
+                                    }
+                                    if matches!(v.stage, VerifyStage::Starting | VerifyStage::Waiting) {
+                                        v.stage = VerifyStage::ScanOffer;
+                                    }
+                                }
                                 t.verify_open = true;
                             }
                             VerifyMsg::Scanned(tx) => {
@@ -661,6 +700,7 @@ impl AppView {
                                     answer: Some(tx),
                                     want_sas: None,
                                     cancel: None,
+                                    scan: None,
                                 });
                                 t.verify_open = true;
                             }
@@ -742,6 +782,7 @@ impl AppView {
             ringing: None,
             bridge_prompt: None,
             status_prompt: None,
+            scanner: None,
             locked: false,
             lock_pin: cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx).masked(true)),
             lock_error: None,
@@ -784,6 +825,124 @@ impl AppView {
         let active: Vec<&AccountSummary> =
             self.accounts.iter().filter(|a| !matches!(a.state, AccountState::Disabled | AccountState::NeedsReauth { .. })).collect();
         !active.is_empty() && active.iter().all(|a| matches!(a.state, AccountState::Offline))
+    }
+
+    // ---- QR scanner ---------------------------------------------------------------------------
+
+    fn scan_for_verification(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(codes) = self.verify.as_ref().and_then(|v| v.scan.clone()) else { return };
+        self.open_scanner(ScanTarget::Verify(codes), window, cx);
+    }
+
+    fn open_scanner(&mut self, target: ScanTarget, window: &mut Window, cx: &mut Context<Self>) {
+        match crate::qr_scan::Camera::start() {
+            Ok(Some(camera)) => {
+                self.scanner =
+                    Some(Scanner { camera, seen: 0, image: None, decoding: false, target, error: None });
+                window.request_animation_frame();
+            }
+            Ok(None) => self.toast = Some("Allow camera access, then try again".into()),
+            Err(e) => self.toast = Some(e),
+        }
+        cx.notify();
+    }
+
+    fn close_scanner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(s) = self.scanner.take() {
+            if let Some(img) = s.image {
+                let _ = window.drop_image(img);
+            }
+        }
+        cx.notify();
+    }
+
+    /// A code was read: hand it to whoever asked.
+    fn scanned(&mut self, code: Vec<u8>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.scanner.as_ref() else { return };
+        match &s.target {
+            ScanTarget::Verify(tx) => {
+                let _ = tx.unbounded_send(code);
+                if let Some(v) = &mut self.verify {
+                    v.stage = VerifyStage::Starting;
+                }
+            }
+        }
+        self.close_scanner(window, cx);
+    }
+
+    fn render_scanner(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let s = self.scanner.as_mut()?;
+        if let Some(e) = s.camera.error() {
+            s.error = Some(e);
+        }
+        if let Some(frame) = s.camera.frame_since(s.seen) {
+            s.seen = frame.number;
+            // Viewfinder: the greyscale frame, upright.
+            if let Some((w, h, px)) = crate::qr_scan::luma_to_bgra(frame.width, frame.height, &frame.luma, frame.rotation) {
+                if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, px) {
+                    let new = Arc::new(gpui::RenderImage::new(smallvec::smallvec![image::Frame::new(buf)]));
+                    if let Some(old) = s.image.replace(new) {
+                        let _ = window.drop_image(old);
+                    }
+                }
+            }
+            // One decode at a time, off the UI thread.
+            if !s.decoding {
+                s.decoding = true;
+                let task = cx
+                    .background_executor()
+                    .spawn(async move { crate::qr_scan::decode(frame.width, frame.height, &frame.luma) });
+                cx.spawn_in(window, async move |this, cx| {
+                    let code = task.await;
+                    let _ = this.update_in(cx, |t, window, cx| {
+                        if let Some(s) = t.scanner.as_mut() {
+                            s.decoding = false;
+                        }
+                        if let Some(code) = code {
+                            t.scanned(code, window, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        window.request_animation_frame();
+        let s = self.scanner.as_ref()?;
+        let view: AnyElement = match (&s.image, &s.error) {
+            (_, Some(e)) => typo(div().text_color(gpui::white()), TypeRole::BodyLarge).child(e.clone()).into_any_element(),
+            (Some(img), None) => gpui::img(gpui::ImageSource::Render(img.clone()))
+                .max_w_full()
+                .max_h(gpui::relative(0.7))
+                .object_fit(gpui::ObjectFit::Contain)
+                .into_any_element(),
+            (None, None) => LoadingIndicator::new("scanner-loading", "Starting the camera").into_any_element(),
+        };
+        Some(
+            gpui::deferred(
+                div()
+                    .id("qr-scanner")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .bg(gpui::black())
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(16.))
+                    .p(px(24.))
+                    .child(typo(div().text_color(gpui::white()), TypeRole::TitleMedium).child(tr("Point the camera at the QR code")))
+                    .child(view)
+                    .child(
+                        MaterialButton::new("scanner-cancel")
+                            .variant(ButtonVariant::Tonal)
+                            .child(tr("Cancel"))
+                            .on_click(cx.listener(|this, _, window, cx| this.close_scanner(window, cx))),
+                    ),
+            )
+            .with_priority(90)
+            .into_any_element(),
+        )
     }
 
     // ---- app lock ---------------------------------------------------------------------------
@@ -2148,7 +2307,10 @@ impl AppView {
                     let (ask, qr_tx, scan_tx) = (tx.clone(), tx.clone(), tx.clone());
                     // Resolves when the person picks emojis over the QR code; never if no code shows.
                     let (pick_tx, pick_rx) = oneshot::channel::<()>();
-                    let mut pick_tx = Some(pick_tx);
+                    let pick = Arc::new(std::sync::Mutex::new(Some(pick_tx)));
+                    let pick2 = pick.clone();
+                    let offer_tx = tx.clone();
+                    let (codes_tx, codes_rx) = mpsc::unbounded::<Vec<u8>>();
                     a.run_verification_with_qr(
                         r,
                         move |emojis| {
@@ -2160,7 +2322,7 @@ impl AppView {
                             }
                         },
                         move |bytes| {
-                            if let Some(p) = pick_tx.take() {
+                            if let Some(p) = pick.lock().ok().and_then(|mut p| p.take()) {
                                 let _ = qr_tx.unbounded_send(VerifyMsg::Qr(bytes, p));
                             }
                         },
@@ -2182,6 +2344,11 @@ impl AppView {
                                 std::future::pending::<()>().await
                             }
                         },
+                        move || {
+                            let sas = pick2.lock().ok().and_then(|mut p| p.take());
+                            let _ = offer_tx.unbounded_send(VerifyMsg::OfferScan(codes_tx.clone(), sas));
+                        },
+                        codes_rx,
                     )
                     .await
                 }
@@ -3655,6 +3822,15 @@ impl AppView {
                 })
                 .supporting_text(tr("Scan this code with the other device, or compare emojis instead."))
                 .content(div().flex().justify_center().py(px(8.)).child(crate::login::qr_image(bytes)))
+                .when(v.scan.is_some(), |d| {
+                    d.action(
+                        MaterialButton::new("v-scan-theirs")
+                            .variant(ButtonVariant::Tonal)
+                            .icon(sym("qr_code_scanner"))
+                            .child(tr("Scan theirs"))
+                            .on_click(cx.listener(|this, _, window, cx| this.scan_for_verification(window, cx))),
+                    )
+                })
                 .action(
                     MaterialButton::new("v-cancel-qr")
                         .variant(ButtonVariant::Text)
@@ -3674,6 +3850,37 @@ impl AppView {
                             }
                             cx.notify();
                         })),
+                ),
+            VerifyStage::ScanOffer => dialog
+                .width(520.)
+                .headline(format!("Device verification · {}", v.label))
+                .supporting_text(tr("Scan the QR code shown on the other device, or compare emojis instead."))
+                .action(
+                    MaterialButton::new("v-cancel-scan")
+                        .variant(ButtonVariant::Text)
+                        .child(tr("Cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_verify(cx))),
+                )
+                .action(
+                    MaterialButton::new("v-sas-scan")
+                        .variant(ButtonVariant::Text)
+                        .child(tr("Compare emojis"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(v) = &mut this.verify {
+                                if let Some(tx) = v.want_sas.take() {
+                                    let _ = tx.send(());
+                                }
+                                v.stage = VerifyStage::Starting;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .action(
+                    MaterialButton::new("v-scan-open")
+                        .variant(ButtonVariant::Filled)
+                        .icon(sym("qr_code_scanner"))
+                        .child(tr("Scan QR code"))
+                        .on_click(cx.listener(|this, _, window, cx| this.scan_for_verification(window, cx))),
                 ),
             VerifyStage::Scanned => dialog
                 .width(480.)
@@ -4300,6 +4507,7 @@ impl Render for AppView {
                     ),
                 )
             })
+            .children(self.render_scanner(window, cx))
             .when(self.locked, |d| d.child(self.render_lock(cx)))
             .when_some(self.toast.clone(), |d, t| {
                 // Top centre; dismisses itself after the short duration (or with its close button).

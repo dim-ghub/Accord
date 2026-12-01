@@ -47,6 +47,11 @@ public class MediaPickerActivity extends Activity {
         String mode = getIntent().getStringExtra("mode");
         try {
             Intent i;
+            if (("photo".equals(mode) || "video".equals(mode)) && !QrScanner.ensurePermission(this)) {
+                // Declaring CAMERA (for the QR scanner) means camera intents need it granted too.
+                finish();
+                return;
+            }
             if ("photo".equals(mode) || "video".equals(mode)) {
                 boolean video = "video".equals(mode);
                 ContentValues v = new ContentValues();

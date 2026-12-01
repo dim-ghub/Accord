@@ -42,7 +42,7 @@ pub use beeper::{BridgeStatus, RemoteLogin};
 pub use calls::{widget_url, Widget};
 pub use config::{BackendConfig, OAuthClientConfig, SyncPreference};
 pub use emotes::{html_with_emotes, Emote, EmotePack};
-pub use encryption::{EncryptionStatus, IdentityWarning, RecoveryStatus, SasEmoji, VerificationOutcome};
+pub use encryption::{EncryptionStatus, CAN_SCAN_QR, IdentityWarning, RecoveryStatus, SasEmoji, VerificationOutcome};
 pub use error::{Error, Result};
 pub use inbox::{AccountUnread, InboxFilter, NetworkSummary, RoomRead, UnifiedInbox, UnreadTotals};
 pub use links::{consent_uri, parse_matrix_link, MatrixLink};
