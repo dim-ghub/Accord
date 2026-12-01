@@ -243,6 +243,12 @@ pub struct AppView {
     bridge_prompt: Option<(String, bool, Entity<gpui_kit::component::input::InputState>)>,
     /// "Set status" dialog from the user panel: the account and the message being typed.
     status_prompt: Option<(AccountId, Entity<gpui_kit::component::input::InputState>)>,
+    /// App lock: whether the lock screen is up, its PIN field and error, and when the window
+    /// last went to the background.
+    locked: bool,
+    lock_pin: Entity<gpui_kit::component::input::InputState>,
+    lock_error: Option<String>,
+    hidden_since: Option<std::time::Instant>,
     /// Each account's custom status message (fetched once, updated when you change it).
     own_status: std::collections::HashMap<AccountId, Option<String>>,
     pending_open: Option<RoomKey>,
@@ -341,6 +347,36 @@ impl AppView {
                     cx.stop_propagation();
                 }
             });
+        })
+        .detach();
+
+        // App lock: biometric results, Enter in the PIN field, and locking after the timeout.
+        let mut unlock_rx = crate::os::subscribe_unlocks();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(ok) = unlock_rx.next().await {
+                let alive = this.update_in(cx, |t, window, cx| {
+                    if ok {
+                        t.unlock(window, cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                let away = this.hidden_since.take().map(|t| t.elapsed()).unwrap_or_default();
+                let p = crate::prefs::Prefs::get(cx);
+                // `away` is zero on the very first activation (nothing to re-lock yet).
+                if !this.locked && away > Duration::ZERO && crate::applock::should_lock(p.app_lock, p.lock_timeout_secs, away)
+                {
+                    this.lock(window, cx);
+                }
+            } else if this.hidden_since.is_none() {
+                this.hidden_since = Some(std::time::Instant::now());
+            }
         })
         .detach();
 
@@ -666,6 +702,10 @@ impl AppView {
             ringing: None,
             bridge_prompt: None,
             status_prompt: None,
+            locked: false,
+            lock_pin: cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx).masked(true)),
+            lock_error: None,
+            hidden_since: None,
             own_status: Default::default(),
             pending_open: None,
             mobile_panel: MobilePanel::Start,
@@ -680,7 +720,114 @@ impl AppView {
             demo,
         };
         this.refresh(cx);
+        // Enter in the lock screen's PIN field unlocks.
+        cx.subscribe_in(&this.lock_pin, window, |this, _, ev: &gpui_kit::component::input::InputEvent, window, cx| {
+            if matches!(ev, gpui_kit::component::input::InputEvent::PressEnter { .. }) {
+                this.try_pin(window, cx);
+            }
+        })
+        .detach();
+        if crate::prefs::Prefs::get(cx).app_lock && !demo {
+            this.lock(window, cx);
+        }
         this
+    }
+
+    // ---- app lock ---------------------------------------------------------------------------
+
+    /// Show the lock screen (if a PIN is set) and offer biometrics.
+    fn lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::applock::has_pin(self.mgr.config().secrets.as_ref()) {
+            return;
+        }
+        self.locked = true;
+        self.lock_error = None;
+        self.lock_pin.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        if crate::prefs::Prefs::get(cx).lock_biometric {
+            crate::os::request_biometric_unlock();
+        }
+        cx.notify();
+    }
+
+    fn unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.locked = false;
+        self.lock_error = None;
+        self.lock_pin.update(cx, |s, cx| s.set_value("", window, cx));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn try_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.locked {
+            return;
+        }
+        let pin = self.lock_pin.read(cx).value().trim().to_owned();
+        if crate::applock::verify(self.mgr.config().secrets.as_ref(), &pin) {
+            self.unlock(window, cx);
+        } else {
+            self.lock_error = Some(tr("Wrong PIN").to_string());
+            self.lock_pin.update(cx, |s, cx| s.set_value("", window, cx));
+            cx.notify();
+        }
+    }
+
+    fn render_lock(&self, cx: &mut Context<Self>) -> AnyElement {
+        let biometric = crate::prefs::Prefs::get(cx).lock_biometric && crate::os::biometrics_available();
+        gpui::deferred(
+            div()
+                .id("app-lock")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(c(ColorRole::SURFACE))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(16.))
+                .p(px(24.))
+                .child(icon("lock", 48., PRIMARY))
+                .child(typo(div(), TypeRole::HeadlineSmall).child(tr("Accord is locked")))
+                .child(
+                    typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium).child(tr("Enter your PIN to continue")),
+                )
+                .child(
+                    div().w(px(280.)).child(
+                        TextField::new("app-lock-pin", &self.lock_pin)
+                            .outlined()
+                            .label(tr("PIN"))
+                            .w_full()
+                            .when_some(self.lock_error.clone(), |f, e| f.error(true).supporting_text(e)),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .when(biometric, |d| {
+                            d.child(
+                                MaterialButton::new("app-lock-bio")
+                                    .variant(ButtonVariant::Tonal)
+                                    .icon(sym("fingerprint"))
+                                    .child(tr("Use biometrics"))
+                                    .on_click(|_, _, _| {
+                                        crate::os::request_biometric_unlock();
+                                    }),
+                            )
+                        })
+                        .child(
+                            MaterialButton::new("app-lock-go")
+                                .variant(ButtonVariant::Filled)
+                                .child(tr("Unlock"))
+                                .on_click(cx.listener(|this, _, window, cx| this.try_pin(window, cx))),
+                        ),
+                ),
+        )
+        .with_priority(100)
+        .into_any_element()
     }
 
     // ---- data ----------------------------------------------------------------------------
@@ -4076,6 +4223,7 @@ impl Render for AppView {
                 )
             })
             .children(self.render_ringing(cx))
+            .when(self.locked, |d| d.child(self.render_lock(cx)))
             .when_some(self.toast.clone(), |d, t| {
                 // Top centre; dismisses itself after the short duration (or with its close button).
                 let this = cx.entity().downgrade();

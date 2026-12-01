@@ -79,6 +79,9 @@ pub struct SettingsView {
     display_name: Entity<InputState>,
     status_msg: Entity<InputState>,
     recovery: Entity<InputState>,
+    /// App lock: a new PIN and its confirmation.
+    lock_pin: Entity<InputState>,
+    lock_pin2: Entity<InputState>,
     passphrase: Entity<InputState>,
     keyword: Entity<InputState>,
     password: Entity<InputState>,
@@ -128,6 +131,8 @@ impl SettingsView {
             display_name: input(cx, window),
             status_msg: input(cx, window),
             recovery: input(cx, window),
+            lock_pin: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            lock_pin2: cx.new(|cx| InputState::new(window, cx).masked(true)),
             passphrase: cx.new(|cx| InputState::new(window, cx).masked(true)),
             keyword: input(cx, window),
             password: cx.new(|cx| InputState::new(window, cx).masked(true)),
@@ -744,8 +749,105 @@ impl SettingsView {
         .detach();
     }
 
+    /// App lock: PIN (hashed in the secret store), timeout and biometrics. App-wide.
+    fn app_lock_group(&self, cx: &mut Context<Self>) -> AnyElement {
+        let prefs = Prefs::get(cx).clone();
+        let has_pin = crate::applock::has_pin(self.mgr.config().secrets.as_ref());
+        let on = prefs.app_lock && has_pin;
+        let pin_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(div().flex_1().child(
+                        TextField::new("lock-pin", &self.lock_pin).outlined().label(tr("New PIN (4–12 digits)")).w_full(),
+                    ))
+                    .child(div().flex_1().child(
+                        TextField::new("lock-pin2", &self.lock_pin2).outlined().label(tr("Repeat PIN")).w_full(),
+                    )),
+            )
+            .child(div().flex().justify_end().child(
+                MaterialButton::new("lock-set").variant(ButtonVariant::Tonal).child(tr(if on { "Change PIN" } else { "Turn on" })).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        let pin = this.lock_pin.read(cx).value().trim().to_owned();
+                        let again = this.lock_pin2.read(cx).value().trim().to_owned();
+                        this.notice = Some(if !crate::applock::valid_pin(&pin) {
+                            "A PIN is 4 to 12 digits".into()
+                        } else if pin != again {
+                            "The PINs don't match".into()
+                        } else {
+                            match crate::applock::set_pin(this.mgr.config().secrets.as_ref(), &pin) {
+                                Ok(()) => {
+                                    Prefs::update(window, cx, |p| p.app_lock = true);
+                                    "App lock is on".into()
+                                }
+                                Err(e) => format!("Couldn't save the PIN: {e}"),
+                            }
+                        });
+                        this.lock_pin.update(cx, |s, cx| s.set_value("", window, cx));
+                        this.lock_pin2.update(cx, |s, cx| s.set_value("", window, cx));
+                        cx.notify();
+                    }),
+                ),
+            ));
+        let mut segs: Vec<Seg> = Vec::new();
+        if on {
+            segs.push(switch_row(
+                "lock-on",
+                "Lock Accord",
+                Some("Ask for your PIN when you come back to Accord"),
+                true,
+                handler(cx, |this, window, cx| {
+                    let _ = crate::applock::clear_pin(this.mgr.config().secrets.as_ref());
+                    Prefs::update(window, cx, |p| p.app_lock = false);
+                    this.notice = Some("App lock is off".into());
+                    cx.notify();
+                }),
+            ));
+            let this = cx.entity().downgrade();
+            let selected = crate::applock::TIMEOUTS
+                .iter()
+                .find(|(s, _)| *s == prefs.lock_timeout_secs)
+                .map(|(s, _)| s.to_string())
+                .unwrap_or_else(|| "60".into());
+            let timeouts = ConnectedButtonGroup::new("lock-timeout", "Lock after")
+                .options(crate::applock::TIMEOUTS.iter().map(|(s, l)| (SharedString::from(s.to_string()), tr(l))))
+                .selected(SharedString::from(selected))
+                .full_width()
+                .on_change(move |v, window, cx| {
+                    let secs = v.parse::<u64>().unwrap_or(60);
+                    Prefs::update(window, cx, |p| p.lock_timeout_secs = secs);
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                });
+            segs.push(choice_card(
+                "lock-timeout-card",
+                "Lock after",
+                "How long Accord can be in the background",
+                timeouts.into_any_element(),
+            ));
+            if crate::os::biometrics_available() {
+                let bio = prefs.lock_biometric;
+                segs.push(switch_row(
+                    "lock-bio",
+                    "Unlock with biometrics",
+                    Some("Fingerprint, face or your screen lock"),
+                    bio,
+                    handler(cx, move |_, window, cx| {
+                        Prefs::update(window, cx, |p| p.lock_biometric = !bio);
+                        cx.notify();
+                    }),
+                ));
+            }
+        }
+        segs.push(card("lock-pin-card", pin_card.into_any_element()));
+        group(Some("App lock"), segs)
+    }
+
     fn security_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut p = page().children(self.account_picker(cx));
+        let mut p = page().child(self.app_lock_group(cx)).children(self.account_picker(cx));
         if let Some(s) = &self.data.status {
             let line = |id: &'static str, ok: bool, yes: &'static str, no: &'static str| {
                 Row::new(id, if ok { yes } else { no })

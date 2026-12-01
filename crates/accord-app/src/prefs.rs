@@ -45,6 +45,13 @@ pub struct Prefs {
     pub notification_sounds: bool,
     /// Desktop: closing the window minimises to the tray instead of quitting.
     pub close_to_tray: bool,
+    /// Ask for the PIN (or biometrics) when opening Accord. The PIN hash lives in the
+    /// secret store (see `applock`).
+    pub app_lock: bool,
+    /// How long Accord may be in the background before it locks again (0 = immediately).
+    pub lock_timeout_secs: u64,
+    /// Android: offer fingerprint / face unlock on the lock screen.
+    pub lock_biometric: bool,
     #[serde(skip)]
     pub file: Option<PathBuf>,
 }
@@ -67,6 +74,9 @@ impl Default for Prefs {
             autoload_images: true,
             notification_sounds: true,
             close_to_tray: true,
+            app_lock: false,
+            lock_timeout_secs: 60,
+            lock_biometric: true,
             file: None,
         }
     }

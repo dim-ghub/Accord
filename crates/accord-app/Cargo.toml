@@ -37,6 +37,10 @@ anyhow = "1"
 eyeball = "0.8"
 eyeball-im = "0.9"
 futures = "0.3"
+# App lock PIN hashing.
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha2 = "0.10"
+rand = "0.9"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 directories = "6"
 

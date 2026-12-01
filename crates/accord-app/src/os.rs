@@ -238,6 +238,58 @@ pub fn subscribe_links() -> futures::channel::mpsc::UnboundedReceiver<accord_cor
     rx
 }
 
+static UNLOCKS: std::sync::Mutex<Option<futures::channel::mpsc::UnboundedSender<bool>>> = std::sync::Mutex::new(None);
+
+/// The biometric prompt's outcome (Android), for the lock screen.
+pub fn deliver_unlock(ok: bool) {
+    if let Some(tx) = UNLOCKS.lock().ok().and_then(|t| t.clone()) {
+        let _ = tx.unbounded_send(ok);
+    }
+}
+
+pub fn subscribe_unlocks() -> futures::channel::mpsc::UnboundedReceiver<bool> {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    if let Ok(mut slot) = UNLOCKS.lock() {
+        *slot = Some(tx);
+    }
+    rx
+}
+
+/// Android: call a static `AppLock` method taking the activity and returning a boolean.
+#[cfg(target_os = "android")]
+fn app_lock_call(name: &'static ::jni::strings::JNIStr) -> bool {
+    use gpui_mobile::android::jni;
+    jni::with_env(|env| {
+        let act = jni::activity(env)?;
+        let class = jni::find_app_class(env, "dev.accord.AppLock")?;
+        env.call_static_method(&class, name, ::jni::jni_sig!("(Landroid/app/Activity;)Z"), &[::jni::objects::JValue::Object(&act)])
+            .and_then(|v| v.z())
+            .map_err(|e| {
+                env.exception_clear();
+                e.to_string()
+            })
+    })
+    .inspect_err(|e| tracing::warn!("app lock: {e}"))
+    .unwrap_or(false)
+}
+
+/// Whether fingerprint / face (or the device's screen lock) can unlock Accord.
+pub fn biometrics_available() -> bool {
+    #[cfg(target_os = "android")]
+    return app_lock_call(::jni::jni_str!("available"));
+    #[allow(unreachable_code)]
+    false
+}
+
+/// Show the system's biometric prompt; the outcome arrives on [`subscribe_unlocks`].
+/// Returns `false` when there is no prompt to show.
+pub fn request_biometric_unlock() -> bool {
+    #[cfg(target_os = "android")]
+    return app_lock_call(::jni::jni_str!("authenticate"));
+    #[allow(unreachable_code)]
+    false
+}
+
 #[cfg(test)]
 mod share_tests {
     use super::SharePayload;

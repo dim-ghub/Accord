@@ -17,6 +17,7 @@ mod highlight;
 mod i18n;
 mod info;
 mod login;
+pub mod applock;
 pub mod os;
 mod prefs;
 mod reminders;

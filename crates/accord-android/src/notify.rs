@@ -225,3 +225,16 @@ pub unsafe extern "C" fn Java_dev_accord_LinkBridge_nativeOnLink(
     accord_app::os::deliver_link(&text);
     1
 }
+
+/// `AppLock.nativeOnUnlockResult(boolean ok)`: the biometric prompt's outcome.
+///
+/// # Safety
+/// Called by the JVM.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_accord_AppLock_nativeOnUnlockResult(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    ok: u8,
+) {
+    accord_app::os::deliver_unlock(ok != 0);
+}
