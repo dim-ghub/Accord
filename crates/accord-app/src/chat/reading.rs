@@ -501,6 +501,40 @@ impl ChatView {
         )
     }
 
+    /// Moderators: "N people want to join" under the header; click to review them in Room info.
+    pub(super) fn render_join_requests(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let n = self.knock_count;
+        if n == 0 || self.thread_root.is_some() {
+            return None;
+        }
+        let key = self.sources[0].key.clone();
+        Some(
+            div()
+                .id("join-requests-banner")
+                .accessible(gpui::Role::Button, "Review join requests")
+                .mx(px(12.))
+                .mt(px(6.))
+                .px(px(14.))
+                .py(px(8.))
+                .rounded(px(16.))
+                .bg(c(ColorRole::SECONDARY_CONTAINER))
+                .text_color(c(ColorRole::ON_SECONDARY_CONTAINER))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(ChatEvent::OpenJoinRequests(key.clone()))))
+                .child(icon("person_add", 18., ColorRole::ON_SECONDARY_CONTAINER))
+                .child(typo(div().flex_1().min_w(px(0.)).truncate(), TypeRole::BodyMedium).child(if n == 1 {
+                    "1 person wants to join".to_owned()
+                } else {
+                    format!("{n} people want to join")
+                }))
+                .child(typo(div(), TypeRole::LabelLarge).child(tr("Review")))
+                .into_any_element(),
+        )
+    }
+
     /// Full-size image viewer over the conversation; click or Escape closes it.
     pub(super) fn render_lightbox(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (image, name, source, room) = self.lightbox.clone()?;

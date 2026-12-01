@@ -1145,6 +1145,20 @@ impl AppView {
                 let compact = crate::theme::is_compact(window);
                 self.go_back(compact, window, cx);
             }
+            ChatEvent::OpenJoinRequests(key) => {
+                let compact = crate::theme::is_compact(window);
+                if !self.info.as_ref().is_some_and(|(v, _)| v.read(cx).room() == key) {
+                    self.open_info(key, window, cx);
+                }
+                if let Some((v, _)) = &self.info {
+                    v.update(cx, |v, cx| v.show_join_requests(cx));
+                }
+                if compact {
+                    self.set_mobile_panel(MobilePanel::End, window, cx);
+                } else {
+                    cx.notify();
+                }
+            }
             ChatEvent::ToggleInfo(key) => {
                 let compact = crate::theme::is_compact(window);
                 if compact && self.mobile_panel == MobilePanel::End {

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use accord_core::{AccountManager, MemberInfo, RoomKey, RoomPermissions, RoomSettings, RoomSummary};
+use accord_core::{AccountManager, KnockInfo, MemberInfo, RoomKey, RoomPermissions, RoomSettings, RoomSummary};
 use gpui::{div, prelude::*, px, AnyElement, Context, Entity, EventEmitter, SharedString, Window};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit_material::{
@@ -56,6 +56,10 @@ pub struct RoomInfoView {
     tab: Tab,
     members: Vec<MemberInfo>,
     banned: Vec<MemberInfo>,
+    /// Pending requests to join (knock rooms).
+    knocks: Vec<KnockInfo>,
+    /// Optional reason sent with a declined join request.
+    decline_reason: Entity<InputState>,
     perms: RoomPermissions,
     settings: Option<RoomSettings>,
     /// The level each action needs (see `Account::role_levels`).
@@ -111,6 +115,8 @@ impl RoomInfoView {
             tab: Tab::Members,
             members: Vec::new(),
             banned: Vec::new(),
+            knocks: Vec::new(),
+            decline_reason: cx.new(|cx| InputState::new(window, cx)),
             perms: RoomPermissions::default(),
             levels: Vec::new(),
             widgets: Vec::new(),
@@ -135,6 +141,13 @@ impl RoomInfoView {
         &self.summary.key
     }
 
+    /// Show the members tab, where pending join requests are listed first.
+    pub fn show_join_requests(&mut self, cx: &mut Context<Self>) {
+        self.tab = Tab::Members;
+        self.selected = None;
+        cx.notify();
+    }
+
     /// Fetch members, bans, permissions and settings.
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (mgr, key) = (self.mgr.clone(), self.summary.key.clone());
@@ -147,10 +160,11 @@ impl RoomInfoView {
                 a.room_settings(&key.room).await.ok(),
                 a.role_levels(&key.room).await.unwrap_or_default(),
                 a.widgets(&key.room).await.unwrap_or_default(),
+                a.knock_requests(&key.room).await.unwrap_or_default(),
             ))
         });
         cx.spawn_in(window, async move |this, cx| {
-            if let Some(Ok((members, banned, perms, settings, levels, widgets))) = task.await {
+            if let Some(Ok((members, banned, perms, settings, levels, widgets, knocks))) = task.await {
                 let _ = this.update_in(cx, |this, window, cx| {
                     if let Some(s) = &settings {
                         this.name.update(cx, |i, cx| i.set_value(s.name.clone(), window, cx));
@@ -162,6 +176,7 @@ impl RoomInfoView {
                     this.settings = settings;
                     this.levels = levels;
                     this.widgets = widgets;
+                    this.knocks = knocks;
                     cx.notify();
                 });
             }
@@ -300,6 +315,7 @@ impl RoomInfoView {
                         ),
                 )
             })
+            .children(self.render_knocks(cx))
             .child(
                 TextField::new("member-filter", &self.filter)
                     .outlined()
@@ -320,6 +336,109 @@ impl RoomInfoView {
                 )
             })
             .into_any_element()
+    }
+
+    /// Pending join requests with Approve / Decline (moderators only).
+    fn render_knocks(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.knocks.is_empty() || !(self.perms.invite || self.perms.kick) {
+            return None;
+        }
+        let rows = self.knocks.iter().map(|k| {
+            let image = self.avatars.update(cx, |a, cx| a.get(self.summary.key.account, k.avatar_url.as_deref(), cx));
+            let (ua, ud) = (k.user_id.clone(), k.user_id.clone());
+            let when = k
+                .timestamp
+                .and_then(|t| chrono::DateTime::from_timestamp_millis(t as i64))
+                .map(|d| d.with_timezone(&chrono::Local).format("%b %e, %H:%M").to_string());
+            div()
+                .id(SharedString::from(format!("knock-{}", k.user_id)))
+                .px(px(12.))
+                .py(px(8.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .rounded(px(16.))
+                .bg(c(SURFACE_HI))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(avatar_or_image(image, &k.user_id, k.name(), 36.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .child(typo(div().truncate(), TypeRole::BodyLarge).child(k.name().to_owned()))
+                                .child(
+                                    typo(div().truncate().text_color(c(ON_VAR)), TypeRole::BodySmall).child(
+                                        match &when {
+                                            Some(w) => format!("{} · {w}", k.user_id),
+                                            None => k.user_id.clone(),
+                                        },
+                                    ),
+                                ),
+                        ),
+                )
+                .when_some(k.reason.clone().filter(|r| !r.trim().is_empty()), |d, r| {
+                    d.child(typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium).child(format!("\u{201c}{r}\u{201d}")))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .when(self.perms.kick, |d| {
+                            d.child(
+                                MaterialButton::new(SharedString::from(format!("knock-decline-{ud}")))
+                                    .variant(ButtonVariant::Text)
+                                    .child(tr("Decline"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let u = ud.clone();
+                                        let reason = this.decline_reason.read(cx).value().trim().to_owned();
+                                        this.act("Request declined", window, cx, move |a, k| {
+                                            Box::pin(async move {
+                                                let reason = (!reason.is_empty()).then_some(reason);
+                                                a.decline_knock(&k.room, &u, reason.as_deref()).await
+                                            })
+                                        });
+                                    })),
+                            )
+                        })
+                        .when(self.perms.invite, |d| {
+                            d.child(
+                                MaterialButton::new(SharedString::from(format!("knock-approve-{ua}")))
+                                    .variant(ButtonVariant::Tonal)
+                                    .child(tr("Approve"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let u = ua.clone();
+                                        this.act("Request approved", window, cx, move |a, k| {
+                                            Box::pin(async move { a.approve_knock(&k.room, &u).await })
+                                        });
+                                    })),
+                            )
+                        }),
+                )
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(typo(div(), TypeRole::TitleSmall).child(format!("Join requests ({})", self.knocks.len())))
+                .when(self.perms.kick, |d| {
+                    d.child(
+                        TextField::new("knock-decline-reason", &self.decline_reason)
+                            .outlined()
+                            .label(tr("Reason for declining (optional)"))
+                            .w_full(),
+                    )
+                })
+                .children(rows)
+                .into_any_element(),
+        )
     }
 
     /// One person: profile, message, ignore, and (with permission) role, remove and ban.

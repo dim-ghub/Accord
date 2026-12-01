@@ -155,6 +155,8 @@ pub enum ChatEvent {
     Back,
     /// Open (or start) a DM with this person, from this account.
     MessageUser(accord_core::AccountId, String),
+    /// Moderators: open Room info on the pending join requests.
+    OpenJoinRequests(RoomKey),
 }
 
 impl gpui::EventEmitter<ChatEvent> for ChatView {}
@@ -259,6 +261,8 @@ pub struct ChatView {
     presence: Option<accord_core::PresenceInfo>,
     /// Pinned message IDs.
     pinned: Vec<String>,
+    /// Pending join requests in a knock room (only watched when you may approve them).
+    knock_count: usize,
     lightbox: Option<reading::Lightbox>,
     /// Runs of state events the person expanded.
     expanded_states: std::collections::HashSet<String>,
@@ -594,6 +598,40 @@ impl ChatView {
         })
         .detach();
 
+        // Moderators of a single (non-thread) room see a live "people want to join" banner.
+        if sources.len() == 1 && thread_root.is_none() {
+            let (kmgr, kkey) = (mgr.clone(), sources[0].key.clone());
+            let (ktx, mut krx) = mpsc::unbounded::<usize>();
+            rt.spawn(async move {
+                let Ok(account) = kmgr.account(&kkey.account) else { return };
+                let perms = account.permissions(&kkey.room).await.unwrap_or_default();
+                if !(perms.invite || perms.kick) {
+                    return;
+                }
+                let Ok(stream) = account.watch_knock_requests(&kkey.room).await else { return };
+                futures::pin_mut!(stream);
+                while let Some(list) = stream.next().await {
+                    if ktx.unbounded_send(list.len()).is_err() {
+                        break;
+                    }
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                while let Some(n) = krx.next().await {
+                    let alive = this.update(cx, |this, cx| {
+                        if this.knock_count != n {
+                            this.knock_count = n;
+                            cx.notify();
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
         Self {
             mgr,
             rt,
@@ -631,6 +669,7 @@ impl ChatView {
             identity_warnings: Vec::new(),
             presence: None,
             pinned: Vec::new(),
+            knock_count: 0,
             lightbox: None,
             expanded_states: Default::default(),
             thread_root,
@@ -2997,6 +3036,7 @@ impl Render for ChatView {
                 cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| this.send_files(paths.paths().to_vec(), cx)),
             )
             .child(header)
+            .children(self.render_join_requests(cx))
             .children(has_pinned.then(|| self.render_pinned(cx)).flatten())
             .child(body)
             .child(composer)

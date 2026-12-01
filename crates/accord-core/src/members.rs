@@ -39,6 +39,45 @@ impl MemberInfo {
     }
 }
 
+/// Someone asking to join a `knock` room, as moderators see it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnockInfo {
+    pub user_id: String,
+    pub display_name: Option<String>,
+    pub avatar_url: Option<String>,
+    /// Why they want to join, if they said.
+    pub reason: Option<String>,
+    /// When they asked (ms since the epoch), when known.
+    pub timestamp: Option<u64>,
+}
+
+impl KnockInfo {
+    pub fn name(&self) -> &str {
+        self.display_name.as_deref().unwrap_or(&self.user_id)
+    }
+}
+
+impl From<&matrix_sdk::room::knock_requests::KnockRequest> for KnockInfo {
+    fn from(k: &matrix_sdk::room::knock_requests::KnockRequest) -> Self {
+        Self {
+            user_id: k.member_info.user_id.to_string(),
+            display_name: k.member_info.display_name.clone(),
+            avatar_url: k.member_info.avatar_url.as_ref().map(|u| u.to_string()),
+            reason: k.member_info.reason.clone(),
+            timestamp: k.timestamp.map(u64::from),
+        }
+    }
+}
+
+/// Runs a closure when dropped (used to stop a background helper task with its stream).
+struct OnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)()
+    }
+}
+
 /// What the signed-in user may do in a room.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomPermissions {
@@ -152,6 +191,52 @@ impl Account {
             change_power_levels: me.can_send_state(StateEventType::RoomPowerLevels),
             pin: me.can_pin_or_unpin_event(),
         })
+    }
+
+    /// Pending requests to join (members whose membership is `knock`), oldest first.
+    pub async fn knock_requests(&self, room: &RoomId) -> Result<Vec<KnockInfo>> {
+        let r = self.room(room)?;
+        let list = r.members(RoomMemberships::KNOCK).await?;
+        let mut out: Vec<KnockInfo> = list
+            .iter()
+            .map(|m| KnockInfo {
+                user_id: m.user_id().to_string(),
+                display_name: m.display_name().map(ToOwned::to_owned),
+                avatar_url: m.avatar_url().map(|u| u.to_string()),
+                reason: m.event().reason().map(ToOwned::to_owned),
+                timestamp: m.event().timestamp().map(u64::from),
+            })
+            .collect();
+        out.sort_by_key(|k| k.timestamp.unwrap_or(0));
+        Ok(out)
+    }
+
+    /// Live pending join requests: the current list right away, then a new list whenever a
+    /// membership changes. The SDK's helper task stops when the stream is dropped.
+    pub async fn watch_knock_requests(
+        &self,
+        room: &RoomId,
+    ) -> Result<impl futures_util::Stream<Item = Vec<KnockInfo>> + Send + 'static> {
+        use futures_util::StreamExt;
+        let r = self.room(room)?;
+        let (stream, handle) = r.subscribe_to_knock_requests().await?;
+        let guard = OnDrop(move || handle.abort());
+        Ok(stream.map(move |list| {
+            let _keep = &guard;
+            list.iter().map(KnockInfo::from).collect()
+        }))
+    }
+
+    /// Let someone who knocked in (invites them).
+    pub async fn approve_knock(&self, room: &RoomId, user: &str) -> Result<()> {
+        self.room(room)?.invite_user_by_id(&parse_user(user)?).await?;
+        Ok(())
+    }
+
+    /// Turn down a request to join (kicks the knock), with an optional reason they will see.
+    pub async fn decline_knock(&self, room: &RoomId, user: &str, reason: Option<&str>) -> Result<()> {
+        self.room(room)?.kick_user(&parse_user(user)?, reason).await?;
+        Ok(())
     }
 
     pub async fn kick(&self, room: &RoomId, user: &str, reason: Option<&str>) -> Result<()> {
