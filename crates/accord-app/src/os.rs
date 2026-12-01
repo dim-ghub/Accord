@@ -398,6 +398,111 @@ pub fn subscribe_media() -> futures::channel::mpsc::UnboundedReceiver<Vec<std::p
     rx
 }
 
+/// Whether calls open inside Accord (Android: Element Call in a web view). Elsewhere they
+/// open in the browser.
+pub const IN_APP_CALLS: bool = cfg!(target_os = "android");
+
+struct CallBridge {
+    handle: std::sync::Arc<accord_core::matrix_sdk::widget::WidgetDriverHandle>,
+    ended: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+static CALLS: std::sync::Mutex<Option<std::collections::HashMap<i64, CallBridge>>> = std::sync::Mutex::new(None);
+static NEXT_CALL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+
+/// Join or start `key`'s call inside the app (Android). Returns an error to show, if any.
+pub async fn open_call(
+    mgr: std::sync::Arc<accord_core::AccountManager>,
+    key: accord_core::RoomKey,
+    video: bool,
+) -> Result<(), String> {
+    let session = mgr.account(&key.account).map_err(|e| e.to_string())?.start_element_call(&key.room, video).await
+        .map_err(|e| e.to_string())?;
+    let id = NEXT_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let handle = std::sync::Arc::new(session.handle);
+    let (ended_tx, mut ended_rx) = tokio::sync::oneshot::channel::<()>();
+    if let Ok(mut calls) = CALLS.lock() {
+        calls.get_or_insert_with(Default::default).insert(id, CallBridge { handle: handle.clone(), ended: Some(ended_tx) });
+    }
+    #[cfg(target_os = "android")]
+    {
+        use gpui_mobile::android::jni;
+        jni::with_env(|env| {
+            let act = jni::activity(env)?;
+            let class = jni::find_app_class(env, "dev.accord.CallActivity")?;
+            let url = env.new_string(&session.url).map_err(|e| e.to_string())?;
+            env.call_static_method(
+                &class,
+                ::jni::jni_str!("start"),
+                ::jni::jni_sig!("(Landroid/app/Activity;JLjava/lang/String;)V"),
+                &[::jni::objects::JValue::Object(&act), ::jni::objects::JValue::Long(id), ::jni::objects::JValue::Object(&url)],
+            )
+            .map_err(|e| {
+                env.exception_clear();
+                e.to_string()
+            })?;
+            Ok(())
+        })?;
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (&session.url, video);
+    // Driver → Element Call, until the call screen closes.
+    loop {
+        tokio::select! {
+            msg = handle.recv() => match msg {
+                Some(json) => to_widget(id, &json),
+                None => break,
+            },
+            _ = &mut ended_rx => break,
+        }
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(target_os = "android"), allow(unused_variables))]
+fn to_widget(id: i64, json: &str) {
+    #[cfg(target_os = "android")]
+    {
+        use gpui_mobile::android::jni;
+        let res = jni::with_env(|env| {
+            let class = jni::find_app_class(env, "dev.accord.CallActivity")?;
+            let msg = env.new_string(json).map_err(|e| e.to_string())?;
+            env.call_static_method(
+                &class,
+                ::jni::jni_str!("toWidget"),
+                ::jni::jni_sig!("(JLjava/lang/String;)V"),
+                &[::jni::objects::JValue::Long(id), ::jni::objects::JValue::Object(&msg)],
+            )
+            .map_err(|e| {
+                env.exception_clear();
+                e.to_string()
+            })?;
+            Ok(())
+        });
+        if let Err(e) = res {
+            tracing::warn!("call bridge: {e}");
+        }
+    }
+}
+
+/// A widget API message from Element Call (Android web view).
+pub fn call_from_widget(id: i64, json: String) {
+    let handle = CALLS.lock().ok().and_then(|c| c.as_ref()?.get(&id).map(|b| b.handle.clone()));
+    if let Some(h) = handle {
+        h.send(json);
+    }
+}
+
+/// The call screen closed: stop forwarding, which disconnects the widget driver.
+pub fn call_ended(id: i64) {
+    let bridge = CALLS.lock().ok().and_then(|mut c| c.as_mut()?.remove(&id));
+    if let Some(mut b) = bridge {
+        if let Some(tx) = b.ended.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 #[cfg(test)]
 mod share_tests {
     use super::SharePayload;

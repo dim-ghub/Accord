@@ -2555,7 +2555,14 @@ impl AppView {
                     .icon(sym("call"))
                     .child(tr("Join"))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Ok(a) = mgr.account(&room2.account) {
+                        if crate::os::IN_APP_CALLS {
+                            let (mgr, room) = (mgr.clone(), room2.clone());
+                            this.rt.spawn(async move {
+                                if let Err(e) = crate::os::open_call(mgr, room, true).await {
+                                    tracing::warn!("couldn't join the call: {e}");
+                                }
+                            });
+                        } else if let Ok(a) = mgr.account(&room2.account) {
                             cx.open_url(&a.call_link(&room2.room));
                         }
                         this.stop_ringing(cx);

@@ -2698,9 +2698,17 @@ impl Render for ChatView {
             .when(
                 self.thread_root.is_none() && !self.mgr.account(&self.summary.key.account).is_ok_and(|a| a.is_beeper()),
                 |d| {
-                    // Calls run in Element Call (in the browser): join one that's going, or start one.
+                    // Calls run in Element Call: inside the app on Android (with this account's
+                    // session), in the browser elsewhere. Join one that's going, or start one.
                     let open = cx.listener(|this, _, _, cx| {
-                        if let Ok(a) = this.mgr.account(&this.summary.key.account) {
+                        if crate::os::IN_APP_CALLS {
+                            let (mgr, key, tx) = (this.mgr.clone(), this.summary.key.clone(), this.notice_tx.clone());
+                            this.rt.spawn(async move {
+                                if let Err(e) = crate::os::open_call(mgr, key, false).await {
+                                    let _ = tx.unbounded_send(format!("Couldn't start the call: {e}"));
+                                }
+                            });
+                        } else if let Ok(a) = this.mgr.account(&this.summary.key.account) {
                             cx.open_url(&a.call_link(&this.summary.key.room));
                         }
                     });

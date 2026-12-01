@@ -232,3 +232,68 @@ mod tests {
         assert_eq!(u, "https://w.example/?room=%21a%3Ab.c&u=%40me%3Ab.c");
     }
 }
+
+/// Element Call, as embedded by Accord (widget mode).
+pub const ELEMENT_CALL_URL: &str = "https://call.element.io";
+
+/// A running in-app call: the URL the web view loads and the bridge to the widget driver,
+/// which answers Element Call's widget API with this account's session.
+pub struct CallSession {
+    pub url: String,
+    pub handle: matrix_sdk::widget::WidgetDriverHandle,
+}
+
+/// Element Call is ours to embed: grant it the capabilities it asks for.
+struct TrustedCall;
+
+impl matrix_sdk::widget::CapabilitiesProvider for TrustedCall {
+    async fn acquire_capabilities(&self, capabilities: matrix_sdk::widget::Capabilities) -> matrix_sdk::widget::Capabilities {
+        capabilities
+    }
+}
+
+impl Account {
+    /// Start (or join) the room's call in an embedded Element Call: returns the URL to load in a
+    /// web view and the handle its postMessage traffic goes through. The widget driver runs
+    /// until the web view disconnects (the handle is dropped).
+    pub async fn start_element_call(&self, room: &RoomId, video: bool) -> Result<CallSession> {
+        use matrix_sdk::widget::{
+            ClientProperties, EncryptionSystem, Intent, VirtualElementCallWidgetConfig,
+            VirtualElementCallWidgetProperties, WidgetDriver, WidgetSettings,
+        };
+        let r = self.room(room)?;
+        let joining = !self.call_participants(room).is_empty();
+        let dm = r.is_direct().await.unwrap_or(false);
+        let intent = match (joining, dm) {
+            (true, true) => Intent::JoinExistingDm,
+            (true, false) => Intent::JoinExisting,
+            (false, true) => Intent::StartCallDm,
+            (false, false) => Intent::StartCall,
+        };
+        let encrypted = r.latest_encryption_state().await.map(|s| s.is_encrypted()).unwrap_or(false);
+        let props = VirtualElementCallWidgetProperties {
+            element_call_url: ELEMENT_CALL_URL.to_owned(),
+            widget_id: uuid::Uuid::new_v4().to_string(),
+            // The web view is top level: Element Call talks to itself, and the bridge listens.
+            parent_url: Some(ELEMENT_CALL_URL.to_owned()),
+            encryption: if encrypted { EncryptionSystem::PerParticipantKeys } else { EncryptionSystem::Unencrypted },
+            ..Default::default()
+        };
+        let config = VirtualElementCallWidgetConfig {
+            intent: Some(intent),
+            controlled_audio_devices: Some(false),
+            ..Default::default()
+        };
+        let _ = video; // Element Call asks for the camera in its lobby.
+        let settings = WidgetSettings::new_virtual_element_call_widget(props, config).map_err(Error::other)?;
+        let url = settings
+            .generate_webview_url(&r, ClientProperties::new("dev.accord.Accord", None, Some("dark".into())))
+            .await
+            .map_err(Error::other)?;
+        let (driver, handle) = WidgetDriver::new(settings);
+        tokio::spawn(async move {
+            let _ = driver.run(r, TrustedCall).await;
+        });
+        Ok(CallSession { url: url.to_string(), handle })
+    }
+}

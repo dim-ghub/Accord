@@ -297,3 +297,36 @@ pub unsafe extern "C" fn Java_dev_accord_MediaPickerActivity_nativeOnMedia(
     accord_app::os::deliver_media(&text);
     1
 }
+
+/// `CallActivity.nativeFromWidget(long id, String json)`: Element Call → widget driver.
+///
+/// # Safety
+/// Called by the JVM with a valid `json` string reference.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_accord_CallActivity_nativeFromWidget(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    id: i64,
+    json: *mut std::ffi::c_void,
+) {
+    let raw = json as jni::sys::jobject;
+    let text = gjni::with_env(|env| {
+        let obj = unsafe { JObject::from_raw(env, raw) };
+        Ok(gjni::get_string(env, &obj))
+    })
+    .unwrap_or_default();
+    accord_app::os::call_from_widget(id, text);
+}
+
+/// `CallActivity.nativeCallEnded(long id)`: the call screen closed.
+///
+/// # Safety
+/// Called by the JVM.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_accord_CallActivity_nativeCallEnded(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    id: i64,
+) {
+    accord_app::os::call_ended(id);
+}

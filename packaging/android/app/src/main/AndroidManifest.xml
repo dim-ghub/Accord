@@ -12,8 +12,10 @@
     <!-- Scanning QR codes (device verification, signing in a new device). -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
-    <!-- Voice messages. -->
+    <!-- Voice messages and calls. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
 
     <!-- Find UnifiedPush distributors (package visibility, Android 11+). -->
     <queries>
@@ -88,6 +90,20 @@
             android:name="dev.accord.KeepAliveService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- In-app Element Call (widget mode), with picture-in-picture. -->
+        <activity
+            android:name="dev.accord.CallActivity"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:supportsPictureInPicture="true"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+        <service
+            android:name="dev.accord.CallService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
 
         <!-- Sends messages written while offline once the network is back. -->
         <service

@@ -39,7 +39,7 @@ mod tls;
 pub use account::{Account, AccountState, AccountSummary, MessageSendStatus, SyncMode};
 pub use auth::{loopback_redirect, IdentityProvider, LoginMethods, PendingLogin, QrLoginStep};
 pub use beeper::{BridgeStatus, RemoteLogin};
-pub use calls::{widget_url, Widget};
+pub use calls::{widget_url, CallSession, Widget, ELEMENT_CALL_URL};
 pub use config::{BackendConfig, OAuthClientConfig, SyncPreference};
 pub use emotes::{html_with_emotes, Emote, EmotePack};
 pub use encryption::{EncryptionStatus, LinkDeviceStep, CAN_SCAN_QR, IdentityWarning, RecoveryStatus, SasEmoji, VerificationOutcome};
