@@ -39,6 +39,8 @@ pub enum InfoEvent {
     Verify(RoomKey, String),
     /// Show this member's user card where they were clicked (desktop layout).
     UserCard(RoomKey, MemberInfo, gpui::Point<gpui::Pixels>),
+    /// Show the room's poll history (active / ended) in the conversation.
+    PollHistory(RoomKey),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -835,6 +837,18 @@ impl RoomInfoView {
                         });
                     });
                 }),
+        );
+
+        // Polls: the conversation shows them split into active and ended.
+        col = col.child(heading("Polls")).child(
+            ListItem::new("poll-history", tr("Poll history"))
+                .supporting("Active and ended polls in this room")
+                .leading(ListLeading::Icon(sym("ballot")))
+                .trailing(ListTrailing::Icon(sym("chevron_right")))
+                .density(ListDensity::Compact)
+                .segment(list_corners(0, 1))
+                .container(SURFACE_HI)
+                .on_click(cx.listener(|this, _, _, cx| cx.emit(InfoEvent::PollHistory(this.summary.key.clone())))),
         );
 
         // Widgets: no web view here, so they open in the browser.

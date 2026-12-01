@@ -1344,7 +1344,7 @@ impl AppView {
         let Some(summary) = self.mgr.inbox().get(key) else { return };
         let (mgr, rt, avatars) = (self.mgr.clone(), self.rt.clone(), self.avatars.clone());
         let view = cx.new(|cx| RoomInfoView::new(mgr, rt, avatars, summary, window, cx));
-        let sub = cx.subscribe(&view, |this, _, ev: &InfoEvent, cx| match ev {
+        let sub = cx.subscribe_in(&view, window, |this, _, ev: &InfoEvent, window, cx| match ev {
             InfoEvent::Close => {
                 this.info = None;
                 cx.notify();
@@ -1356,6 +1356,17 @@ impl AppView {
             InfoEvent::UserCard(key, member, pos) => {
                 if let Some(chat) = &this.chat {
                     chat.update(cx, |c, cx| c.show_member_card(key, member.clone(), *pos, cx));
+                }
+            }
+            InfoEvent::PollHistory(key) => {
+                if let Some(chat) = &this.chat {
+                    if chat.read(cx).room() == key {
+                        chat.update(cx, |c, cx| c.open_poll_history(cx));
+                    }
+                }
+                // Phones: the dialog lives in the conversation, so slide back to it.
+                if crate::theme::is_compact(window) {
+                    this.set_mobile_panel(MobilePanel::Center, window, cx);
                 }
             }
             InfoEvent::Message(key, user) => {

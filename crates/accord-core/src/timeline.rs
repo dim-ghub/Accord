@@ -16,6 +16,26 @@ use futures_util::FutureExt;
 
 use crate::{account::Account, rooms::RoomKey, Error, Result};
 
+/// One poll in a room's history (see [`RoomTimeline::polls`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollSummary {
+    pub event_id: String,
+    pub question: String,
+    pub sender: String,
+    pub own: bool,
+    /// When it was started (ms since the epoch).
+    pub timestamp: u64,
+    pub votes: usize,
+    pub ended: bool,
+}
+
+impl PollSummary {
+    /// Split into (active, ended), keeping order.
+    pub fn split(polls: Vec<PollSummary>) -> (Vec<PollSummary>, Vec<PollSummary>) {
+        polls.into_iter().partition(|p| !p.ended)
+    }
+}
+
 /// A live timeline for one room of one account. Cheap to clone.
 #[derive(Clone)]
 pub struct RoomTimeline {
@@ -268,12 +288,37 @@ impl RoomTimeline {
         Ok(())
     }
 
-    /// End a poll you started.
-    pub async fn end_poll(&self, poll_start: &str) -> Result<()> {
+    /// End a poll (`m.poll.end`). Allowed for its creator and for anyone who may remove
+    /// others' messages. `text` is the fallback shown by clients without poll support.
+    pub async fn end_poll(&self, poll_start: &str, text: Option<&str>) -> Result<()> {
         use matrix_sdk::ruma::events::poll::unstable_end::UnstablePollEndEventContent;
         let id = matrix_sdk::ruma::OwnedEventId::try_from(poll_start).map_err(|e| Error::Invalid(e.to_string()))?;
-        self.inner.send(UnstablePollEndEventContent::new("The poll has ended", id).into()).await?;
+        let text = text.filter(|t| !t.trim().is_empty()).unwrap_or("The poll has ended");
+        self.inner.send(UnstablePollEndEventContent::new(text, id).into()).await?;
         Ok(())
+    }
+
+    /// The polls among `items` (as loaded in a timeline), newest first.
+    pub fn polls<'a>(items: impl IntoIterator<Item = &'a Arc<TimelineItem>>) -> Vec<PollSummary> {
+        let mut out: Vec<PollSummary> = items
+            .into_iter()
+            .filter_map(|item| {
+                let ev = item.as_event()?;
+                let poll = ev.content().as_poll()?;
+                let r = poll.results();
+                Some(PollSummary {
+                    event_id: ev.event_id()?.to_string(),
+                    question: r.question.clone(),
+                    sender: ev.sender().to_string(),
+                    own: ev.is_own(),
+                    timestamp: u64::from(ev.timestamp().0),
+                    votes: r.votes.values().map(Vec::len).sum(),
+                    ended: r.end_time.is_some(),
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        out
     }
 
     /// Create a poll (single choice unless `max_selections` > 1).
@@ -448,5 +493,29 @@ impl Account {
             site: s("og:site_name"),
             image: s("og:image").filter(|i| i.starts_with("mxc://")),
         })
+    }
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::PollSummary;
+
+    fn poll(id: &str, ended: bool) -> PollSummary {
+        PollSummary {
+            event_id: id.into(),
+            question: "Q".into(),
+            sender: "@a:b".into(),
+            own: false,
+            timestamp: 0,
+            votes: 0,
+            ended,
+        }
+    }
+
+    #[test]
+    fn split_active_and_ended() {
+        let (active, ended) = PollSummary::split(vec![poll("1", false), poll("2", true), poll("3", false)]);
+        assert_eq!(active.iter().map(|p| p.event_id.as_str()).collect::<Vec<_>>(), ["1", "3"]);
+        assert_eq!(ended.iter().map(|p| p.event_id.as_str()).collect::<Vec<_>>(), ["2"]);
     }
 }

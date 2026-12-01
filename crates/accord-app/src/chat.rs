@@ -164,6 +164,11 @@ impl gpui::EventEmitter<ChatEvent> for ChatView {}
 impl ChatView {
     /// Something open inside the conversation that Escape (or Android's back) should close
     /// first: a reply or edit, a picker, suggestions, search, a viewer or a dialog.
+    /// The room this conversation is about (the first one for a merged chat).
+    pub fn room(&self) -> &RoomKey {
+        &self.summary.key
+    }
+
     pub fn has_transient(&self) -> bool {
         self.action_sheet.is_some()
             || self.reply_to.is_some()
@@ -263,6 +268,10 @@ pub struct ChatView {
     pinned: Vec<String>,
     /// Pending join requests in a knock room (only watched when you may approve them).
     knock_count: usize,
+    /// What you may do in this room (single-room chats; default elsewhere).
+    perms: accord_core::RoomPermissions,
+    /// Poll history dialog: `Some(false)` shows active polls, `Some(true)` ended ones.
+    poll_history: Option<bool>,
     lightbox: Option<reading::Lightbox>,
     /// Runs of state events the person expanded.
     expanded_states: std::collections::HashSet<String>,
@@ -601,28 +610,34 @@ impl ChatView {
         // Moderators of a single (non-thread) room see a live "people want to join" banner.
         if sources.len() == 1 && thread_root.is_none() {
             let (kmgr, kkey) = (mgr.clone(), sources[0].key.clone());
-            let (ktx, mut krx) = mpsc::unbounded::<usize>();
+            enum ModMsg {
+                Perms(accord_core::RoomPermissions),
+                Knocks(usize),
+            }
+            let (ktx, mut krx) = mpsc::unbounded::<ModMsg>();
             rt.spawn(async move {
                 let Ok(account) = kmgr.account(&kkey.account) else { return };
                 let perms = account.permissions(&kkey.room).await.unwrap_or_default();
+                let _ = ktx.unbounded_send(ModMsg::Perms(perms));
                 if !(perms.invite || perms.kick) {
                     return;
                 }
                 let Ok(stream) = account.watch_knock_requests(&kkey.room).await else { return };
                 futures::pin_mut!(stream);
                 while let Some(list) = stream.next().await {
-                    if ktx.unbounded_send(list.len()).is_err() {
+                    if ktx.unbounded_send(ModMsg::Knocks(list.len())).is_err() {
                         break;
                     }
                 }
             });
             cx.spawn(async move |this, cx| {
-                while let Some(n) = krx.next().await {
+                while let Some(msg) = krx.next().await {
                     let alive = this.update(cx, |this, cx| {
-                        if this.knock_count != n {
-                            this.knock_count = n;
-                            cx.notify();
+                        match msg {
+                            ModMsg::Perms(p) => this.perms = p,
+                            ModMsg::Knocks(n) => this.knock_count = n,
                         }
+                        cx.notify();
                     });
                     if alive.is_err() {
                         break;
@@ -670,6 +685,8 @@ impl ChatView {
             presence: None,
             pinned: Vec::new(),
             knock_count: 0,
+            perms: Default::default(),
+            poll_history: None,
             lightbox: None,
             expanded_states: Default::default(),
             thread_root,
@@ -820,6 +837,29 @@ impl ChatView {
                 let _ = a.mark_room_read(&key.room).await;
             }
         });
+    }
+
+    /// Polls can be ended by their creator, or by moderators who may remove others' messages.
+    fn can_end_poll(&self, own: bool) -> bool {
+        own || (self.sources.len() == 1 && self.perms.redact_others)
+    }
+
+    /// Send `m.poll.end` for the poll started by `start_id`.
+    fn end_poll(&mut self, src: usize, start_id: String, cx: &mut Context<Self>) {
+        let Some(tl) = self.sources.get(src).and_then(|s| s.timeline.clone()) else { return };
+        let tx = self.notice_tx.clone();
+        self.rt.spawn(async move {
+            if let Err(e) = tl.end_poll(&start_id, None).await {
+                let _ = tx.unbounded_send(format!("Couldn't end the poll: {e}"));
+            }
+        });
+        cx.notify();
+    }
+
+    /// Show the poll history dialog (active polls first).
+    pub fn open_poll_history(&mut self, cx: &mut Context<Self>) {
+        self.poll_history = Some(false);
+        cx.notify();
     }
 
     fn start_reply(&mut self, src: usize, item: &EventTimelineItem, window: &mut Window, cx: &mut Context<Self>) {
@@ -1553,6 +1593,18 @@ impl ChatView {
                     ));
                 }
             }
+            if let (Some(poll), Some(event_id)) = (ev.content().as_poll(), ev.event_id()) {
+                if poll.results().end_time.is_none() && self.can_end_poll(ev.is_own()) {
+                    let (sid, this) = (event_id.to_string(), this.clone());
+                    menu = menu.item(
+                        MaterialMenuItem::new(tr("End poll")).leading(icon("how_to_vote", 20., ON_VAR)).on_click(
+                            move |_, _, cx| {
+                                let _ = this.update(cx, |this, cx| this.end_poll(src, sid.clone(), cx));
+                            },
+                        ),
+                    );
+                }
+            }
             if ev.is_own() && ev.is_editable() {
                 let (evc, this) = (ev.clone(), this.clone());
                 menu = menu.item(MaterialMenuItem::new(tr("Edit")).leading(icon("edit", 20., ON_VAR)).on_click(
@@ -2091,6 +2143,18 @@ impl ChatView {
                 Box::new(move |this, window, cx| this.start_edit(src, &evc, window, cx)),
             ));
         }
+        if let (Some(poll), Some(event_id)) = (ev.content().as_poll(), ev.event_id()) {
+            if poll.results().end_time.is_none() && self.can_end_poll(ev.is_own()) {
+                let sid = event_id.to_string();
+                actions.push((
+                    "sheet-end-poll",
+                    "how_to_vote",
+                    tr("End poll"),
+                    false,
+                    Box::new(move |this, _, cx| this.end_poll(src, sid.clone(), cx)),
+                ));
+            }
+        }
         if let Some(text) = ev.content().as_message().map(|m| m.body().to_owned()) {
             actions.push((
                 "sheet-copy",
@@ -2601,7 +2665,7 @@ impl Render for ChatView {
             .child({
                 // More: shared files and exporting the conversation.
                 let this = cx.entity().downgrade();
-                let (t1, t2, t3) = (this.clone(), this.clone(), this);
+                let (t1, t2, t3, t4) = (this.clone(), this.clone(), this.clone(), this);
                 MenuPopup::new(
                     "chat-more",
                     IconButton::new("chat-more-btn", sym("more_vert"), "More"),
@@ -2615,6 +2679,13 @@ impl Render for ChatView {
                                 });
                             },
                         ))
+                        .item(
+                            MaterialMenuItem::new(tr("Poll history")).leading(icon("ballot", 20., ON_VAR)).on_click(
+                                move |_, _, cx| {
+                                    let _ = t4.update(cx, |this, cx| this.open_poll_history(cx));
+                                },
+                            ),
+                        )
                         .item(
                             MaterialMenuItem::new(tr("Export chat (HTML)"))
                                 .leading(icon("html", 20., ON_VAR))
@@ -3046,6 +3117,7 @@ impl Render for ChatView {
             .children(self.render_drafts(cx))
             .children(self.render_pinned_list(cx))
             .children(self.render_files(cx))
+            .children(self.render_poll_history(cx))
             .children(self.render_search(cx))
             .children(self.render_lightbox(cx))
             .children(self.render_video_viewer(window, cx))

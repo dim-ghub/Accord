@@ -202,20 +202,13 @@ impl ChatView {
                 .items_center()
                 .justify_between()
                 .child(typo(div().text_color(c(ON_VAR)), TypeRole::BodySmall).child(footer))
-                .when(own && !ended, |d| {
+                .when(self.can_end_poll(own) && !ended, |d| {
                     let sid = start_id.clone();
                     d.child(
                         gpui_kit_material::prelude::MaterialButton::new(SharedString::from(format!("end-{start_id}")))
                             .variant(gpui_kit_material::prelude::ButtonVariant::Text)
                             .child(tr("End poll"))
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                if let Some(tl) = this.sources[src].timeline.clone() {
-                                    let sid = sid.clone();
-                                    this.rt.spawn(async move {
-                                        let _ = tl.end_poll(&sid).await;
-                                    });
-                                }
-                            })),
+                            .on_click(cx.listener(move |this, _, _, cx| this.end_poll(src, sid.clone(), cx))),
                     )
                 }),
         );
@@ -1093,6 +1086,101 @@ impl ChatView {
                     move |_, cx| {
                         let _ = this.update(cx, |this, cx| {
                             this.files_open = false;
+                            cx.notify();
+                        });
+                    }
+                })
+                .into_any_element(),
+        )
+    }
+}
+
+impl ChatView {
+    /// Polls in the loaded history, split into Active and Ended; click one to jump to it.
+    pub(super) fn render_poll_history(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let show_ended = self.poll_history?;
+        use gpui_kit_material::prelude::*;
+        let mut all: Vec<(usize, accord_core::PollSummary)> = Vec::new();
+        for (ix, s) in self.sources.iter().enumerate() {
+            all.extend(accord_core::RoomTimeline::polls(s.items.iter()).into_iter().map(|p| (ix, p)));
+        }
+        all.sort_by(|a, b| b.1.timestamp.cmp(&a.1.timestamp));
+        let (active, ended): (Vec<_>, Vec<_>) = all.into_iter().partition(|(_, p)| !p.ended);
+        let (n_active, n_ended) = (active.len(), ended.len());
+        let shown = if show_ended { ended } else { active };
+        let n = shown.len();
+        let this = cx.entity().downgrade();
+        let tabs = ConnectedButtonGroup::new("poll-history-tabs", "Poll history")
+            .options([
+                ("active", SharedString::from(format!("Active ({n_active})"))),
+                ("ended", SharedString::from(format!("Ended ({n_ended})"))),
+            ])
+            .selected(if show_ended { "ended" } else { "active" })
+            .full_width()
+            .on_change(move |v, _, cx| {
+                let ended = v.as_ref() == "ended";
+                let _ = this.update(cx, |this, cx| {
+                    this.poll_history = Some(ended);
+                    cx.notify();
+                });
+            });
+        let mut list = div().id("poll-history-list").max_h(px(420.)).overflow_y_scroll().flex().flex_col().gap(px(2.));
+        for (i, (_, p)) in shown.into_iter().enumerate() {
+            let when = chrono::DateTime::from_timestamp_millis(p.timestamp as i64)
+                .map(|d| d.with_timezone(&chrono::Local).format("%e %b %Y").to_string())
+                .unwrap_or_default();
+            let votes = format!("{when} · {} vote{}", p.votes, if p.votes == 1 { "" } else { "s" });
+            let eid = p.event_id.clone();
+            let item = ListItem::new(SharedString::from(format!("poll-row-{i}")), p.question.clone())
+                .supporting(votes)
+                .leading(ListLeading::Icon(sym(if p.ended { "how_to_vote" } else { "ballot" })))
+                .density(ListDensity::Compact)
+                .segment(gpui_kit_material::tokens::shape::list_corners(i, n))
+                .container(SURFACE_HI)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.poll_history = None;
+                    if !this.jump_to_event(&eid, cx) {
+                        this.composer_notice = Some("That poll is further back than what is loaded.".into());
+                    }
+                    cx.notify();
+                }));
+            list = list.child(item);
+        }
+        let empty = if show_ended { "No ended polls in the loaded history." } else { "No active polls in the loaded history." };
+        let load_more = MaterialButton::new("poll-history-more")
+            .variant(ButtonVariant::Text)
+            .child(tr("Load older messages"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                for s in &this.sources {
+                    if let Some(tl) = s.timeline.clone() {
+                        this.rt.spawn(async move {
+                            let _ = tl.paginate_back(200).await;
+                        });
+                    }
+                }
+                cx.notify();
+            }));
+        Some(
+            MaterialDialog::new("poll-history-dialog")
+                .modal(true)
+                .width(520.)
+                .headline(tr("Poll history"))
+                .content(
+                    div()
+                        .px(px(24.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(tabs)
+                        .when(n == 0, |d| d.child(typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium).child(empty)))
+                        .child(list)
+                        .child(load_more),
+                )
+                .on_dismiss({
+                    let this = cx.entity().downgrade();
+                    move |_, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.poll_history = None;
                             cx.notify();
                         });
                     }
