@@ -238,3 +238,42 @@ pub unsafe extern "C" fn Java_dev_accord_AppLock_nativeOnUnlockResult(
 ) {
     accord_app::os::deliver_unlock(ok != 0);
 }
+
+/// `NetworkMonitor.nativeOnNetwork(boolean online)`: connectivity changed.
+///
+/// # Safety
+/// Called by the JVM.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_accord_NetworkMonitor_nativeOnNetwork(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    online: u8,
+) {
+    let online = online != 0;
+    accord_app::os::deliver_network(online);
+    if online {
+        if let Some((mgr, rt)) = BACKEND.get() {
+            let mgr = mgr.clone();
+            rt.spawn(async move { mgr.resume_send_queues().await });
+        }
+    }
+}
+
+/// `SendQueueJob.nativeFlush()`: back online after Accord was closed; resume the send queues
+/// and give them time to deliver.
+///
+/// # Safety
+/// Called by the JVM on a worker thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_accord_SendQueueJob_nativeFlush(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> u8 {
+    let Some((mgr, rt)) = BACKEND.get() else { return 0 };
+    let mgr = mgr.clone();
+    rt.block_on(async move {
+        mgr.resume_send_queues().await;
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+    });
+    1
+}

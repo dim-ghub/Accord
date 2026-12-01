@@ -380,6 +380,27 @@ impl AppView {
         })
         .detach();
 
+        // Network changes (Android's monitor): redraw the offline banner and queued messages.
+        let mut net_rx = crate::os::subscribe_network();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(online) = net_rx.next().await {
+                let alive = this.update(cx, |t, cx| {
+                    if online {
+                        let mgr = t.mgr.clone();
+                        t.rt.spawn(async move { mgr.resume_send_queues().await });
+                    }
+                    if let Some(chat) = &t.chat {
+                        chat.update(cx, |_, cx| cx.notify());
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         // matrix: / matrix.to links opened from other apps or the command line.
         let mut link_rx = crate::os::subscribe_links();
         cx.spawn_in(window, async move |this, cx| {
@@ -731,6 +752,19 @@ impl AppView {
             this.lock(window, cx);
         }
         this
+    }
+
+    /// No network (Android's monitor), or every signed-in account has lost its connection.
+    fn is_offline(&self) -> bool {
+        if self.demo {
+            return false;
+        }
+        if !crate::os::network_online() {
+            return true;
+        }
+        let active: Vec<&AccountSummary> =
+            self.accounts.iter().filter(|a| !matches!(a.state, AccountState::Disabled | AccountState::NeedsReauth { .. })).collect();
+        !active.is_empty() && active.iter().all(|a| matches!(a.state, AccountState::Offline))
     }
 
     // ---- app lock ---------------------------------------------------------------------------
@@ -4225,6 +4259,28 @@ impl Render for AppView {
                 )
             })
             .children(self.render_ringing(cx))
+            .when(self.is_offline(), |d| {
+                // Offline: say so, and that what you write will go out later.
+                d.child(
+                    div().absolute().bottom(px(88.)).left_0().right_0().flex().justify_center().child(
+                        div()
+                            .id("offline-banner")
+                            .px(px(16.))
+                            .py(px(8.))
+                            .rounded_full()
+                            .bg(c(ColorRole::INVERSE_SURFACE))
+                            .text_color(c(ColorRole::INVERSE_ON_SURFACE))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon("cloud_off", 18., ColorRole::INVERSE_ON_SURFACE))
+                            .child(
+                                typo(div(), TypeRole::BodyMedium)
+                                    .child(tr("You're offline. Messages will send when you're back online.")),
+                            ),
+                    ),
+                )
+            })
             .when(self.locked, |d| d.child(self.render_lock(cx)))
             .when_some(self.toast.clone(), |d, t| {
                 // Top centre; dismisses itself after the short duration (or with its close button).

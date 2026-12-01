@@ -164,6 +164,15 @@ impl gpui::EventEmitter<ChatEvent> for ChatView {}
 impl ChatView {
     /// Something open inside the conversation that Escape (or Android's back) should close
     /// first: a reply or edit, a picker, suggestions, search, a viewer or a dialog.
+    /// No network, or this conversation's account has lost its connection.
+    fn is_offline(&self) -> bool {
+        !crate::os::network_online()
+            || self
+                .mgr
+                .account(&self.summary.key.account)
+                .is_ok_and(|a| matches!(a.state(), accord_core::AccountState::Offline))
+    }
+
     /// The room this conversation is about (the first one for a merged chat).
     pub fn room(&self) -> &RoomKey {
         &self.summary.key
@@ -1944,6 +1953,35 @@ impl ChatView {
                                 }),
                         )
                 });
+        // Written while offline: it waits in the send queue; it can still be cancelled.
+        let queued = (failed.is_none()
+            && matches!(ev.send_state(), Some(accord_core::matrix_sdk_ui::timeline::EventSendState::NotSentYet { .. }))
+            && self.is_offline())
+        .then(|| {
+            let tl = self.sources[src].timeline.clone();
+            let id = ev.identifier();
+            let rt = self.rt.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .mt(px(2.))
+                .child(icon("schedule", 14., ON_VAR))
+                .child(typo(div().text_color(c(ON_VAR)), TypeRole::LabelMedium).child(tr("Waiting for connection")))
+                .child(
+                    MaterialButton::new(SharedString::from(format!("cancel-{key}")))
+                        .variant(ButtonVariant::Text)
+                        .child(tr("Cancel"))
+                        .on_click(move |_, _, _| {
+                            if let Some(tl) = tl.clone() {
+                                let id = id.clone();
+                                rt.spawn(async move {
+                                    let _ = tl.abort_send(&id).await;
+                                });
+                            }
+                        }),
+                )
+        });
         let receipts = self.receipts(ev, src);
         let receipts = self.render_receipts(&receipts, &key, cx);
         let column = div()
@@ -1998,6 +2036,7 @@ impl ChatView {
             .children(reactions)
             .children(thread)
             .children(failed)
+            .children(queued)
             .children(time_el)
             .children(receipts);
         let hover_key = key.clone();

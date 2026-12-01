@@ -271,6 +271,12 @@ impl Account {
     fn set_state(&self, s: AccountState) {
         if self.state.get() != s {
             debug!(account = %self.id, state = ?s, "account state");
+            // Online (again): resend what was queued while offline, including messages kept
+            // from an earlier run (the SDK's send queue pauses itself on network errors).
+            if s == AccountState::Syncing {
+                let client = self.client.clone();
+                tokio::spawn(async move { client.send_queue().set_enabled(true).await });
+            }
             self.state.set(s.clone());
             let _ = self.shared.events.send(BackendEvent::AccountStateChanged { account: self.id, state: s });
         }

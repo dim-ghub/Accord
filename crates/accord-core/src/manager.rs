@@ -406,6 +406,14 @@ impl AccountManager {
         Ok(())
     }
 
+    /// The device is online again: wake every account's send queue so queued messages go out
+    /// now instead of at the next sync error recovery.
+    pub async fn resume_send_queues(&self) {
+        for a in self.accounts() {
+            a.client().send_queue().set_enabled(true).await;
+        }
+    }
+
     /// Stop every account (on app exit). Sessions stay stored.
     pub async fn shutdown(&self) {
         for a in self.accounts() {

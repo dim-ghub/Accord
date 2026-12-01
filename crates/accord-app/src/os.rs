@@ -290,6 +290,56 @@ pub fn request_biometric_unlock() -> bool {
     false
 }
 
+static ONLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static NETWORK: std::sync::Mutex<Vec<futures::channel::mpsc::UnboundedSender<bool>>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether the device has a network connection (Android's monitor; always true elsewhere,
+/// where the accounts' sync state tells instead).
+pub fn network_online() -> bool {
+    ONLINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The platform's network monitor reports a change.
+pub fn deliver_network(online: bool) {
+    let prev = ONLINE.swap(online, std::sync::atomic::Ordering::Relaxed);
+    if prev != online {
+        if let Ok(mut subs) = NETWORK.lock() {
+            subs.retain(|tx| tx.unbounded_send(online).is_ok());
+        }
+    }
+}
+
+/// Network changes. On Android this starts the system's network monitor.
+pub fn subscribe_network() -> futures::channel::mpsc::UnboundedReceiver<bool> {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    if let Ok(mut subs) = NETWORK.lock() {
+        subs.push(tx);
+    }
+    #[cfg(target_os = "android")]
+    {
+        use gpui_mobile::android::jni;
+        let res = jni::with_env(|env| {
+            let ctx = jni::activity(env)?;
+            let class = jni::find_app_class(env, "dev.accord.NetworkMonitor")?;
+            env.call_static_method(
+                &class,
+                ::jni::jni_str!("start"),
+                ::jni::jni_sig!("(Landroid/content/Context;)V"),
+                &[::jni::objects::JValue::Object(&ctx)],
+            )
+            .map_err(|e| {
+                env.exception_clear();
+                e.to_string()
+            })?;
+            Ok(())
+        });
+        if let Err(e) = res {
+            tracing::warn!("network monitor: {e}");
+        }
+    }
+    rx
+}
+
 #[cfg(test)]
 mod share_tests {
     use super::SharePayload;

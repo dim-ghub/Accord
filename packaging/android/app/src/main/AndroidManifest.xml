@@ -79,6 +79,12 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- Sends messages written while offline once the network is back. -->
+        <service
+            android:name="dev.accord.SendQueueJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
         <!-- Inline Reply, Mark as read and swipe-away on message notifications. -->
         <receiver
             android:name="dev.accord.NotificationActionReceiver"
