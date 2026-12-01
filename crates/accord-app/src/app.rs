@@ -37,7 +37,7 @@ use crate::{
     theme::*,
 };
 
-#[derive(Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Server {
     Home,
     Bridge(String),
@@ -312,6 +312,9 @@ pub struct AppView {
     back_edge: i32,
     /// Live horizontal drag offset while swiping Settings (dp).
     swipe_dx: f32,
+    /// Pending startup restore of the last open space/bridge and room (cleared once restored or on manual nav).
+    restore_server: Option<Server>,
+    restore_room: Option<RoomKey>,
     demo: bool,
 }
 
@@ -319,12 +322,18 @@ impl AppView {
     pub fn new(mgr: Arc<AccountManager>, rt: Handle, demo: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        // Inbox changes → re-read (coalesced to ~10 fps).
+        // Inbox changes → re-read (coalesced to ~10 fps) and attempt pending startup restore.
         let mut sub = mgr.inbox().subscribe();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             while sub.next().await.is_some() {
                 cx.background_executor().timer(Duration::from_millis(100)).await;
-                if this.update(cx, |t, cx| t.refresh(cx)).is_err() {
+                if this
+                    .update_in(cx, |t, window, cx| {
+                        t.refresh(cx);
+                        t.try_restore(window, cx);
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -860,9 +869,20 @@ impl AppView {
             back_progress: 0.0,
             back_edge: 0,
             swipe_dx: 0.0,
+            restore_server: if demo {
+                None
+            } else {
+                crate::prefs::Prefs::get(cx).last_server.as_deref().and_then(decode_server)
+            },
+            restore_room: if demo {
+                None
+            } else {
+                crate::prefs::Prefs::get(cx).last_room.as_deref().and_then(decode_room_key)
+            },
             demo,
         };
         this.refresh(cx);
+        this.try_restore(window, cx);
         // Enter in the lock screen's PIN field unlocks.
         cx.subscribe_in(&this.lock_pin, window, |this, _, ev: &gpui_kit::component::input::InputEvent, window, cx| {
             if matches!(ev, gpui_kit::component::input::InputEvent::PressEnter { .. }) {
@@ -1307,15 +1327,60 @@ impl AppView {
     }
 
     fn select_server(&mut self, server: Server, cx: &mut Context<Self>) {
+        self.restore_server = None;
         if self.server != server {
             self.nav_gen += 1;
         }
         self.server = server;
         self.switcher_open = false;
+        if !self.demo {
+            let encoded = encode_server(&self.server);
+            let prefs = cx.global_mut::<crate::prefs::Prefs>();
+            if prefs.last_server.as_deref() != Some(encoded.as_str()) {
+                prefs.last_server = Some(encoded);
+                prefs.save();
+            }
+        }
         if let Server::Space(k) = &self.server {
             self.load_space_children(k.clone(), cx);
         }
         self.refresh(cx);
+    }
+
+    /// Restore the last open space/bridge and room from preferences as soon as they appear in the inbox.
+    fn try_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = self.restore_server.clone() {
+            let ready = match &target {
+                Server::Home => true,
+                Server::Bridge(proto) => self.bridges.iter().any(|b| &b.protocol == proto),
+                Server::Space(k) => self.spaces.iter().any(|s| &s.key == k),
+            };
+            if ready {
+                self.restore_server = None;
+                if self.server != target {
+                    self.server = target;
+                    if let Server::Space(k) = &self.server {
+                        self.load_space_children(k.clone(), cx);
+                    }
+                    self.refresh(cx);
+                }
+            }
+        }
+        if self.room.is_none() {
+            if let Some(key) = self.restore_room.clone() {
+                if self.mgr.inbox().get(&key).is_some() {
+                    self.restore_room = None;
+                    let compact = crate::theme::is_compact(window);
+                    self.open_room(key, window, cx);
+                    if compact {
+                        // Snap directly into the restored room on startup (no awkward slide-in).
+                        self.panel_spring.snap(0.0);
+                        self.mobile_panel = MobilePanel::Center;
+                        cx.notify();
+                    }
+                }
+            }
+        }
     }
 
     /// Fetch a space's hierarchy (sub-spaces and rooms not joined yet).
@@ -1429,6 +1494,7 @@ impl AppView {
     }
 
     fn open_room(&mut self, key: RoomKey, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_room = None;
         let compact = crate::theme::is_compact(window);
         if self.room.as_ref() == Some(&key) {
             if compact && self.mobile_panel != MobilePanel::Center {
@@ -1437,6 +1503,14 @@ impl AppView {
             return;
         }
         let Some(summary) = self.mgr.inbox().get(&key) else { return };
+        if !self.demo {
+            let encoded = encode_room_key(&key);
+            let prefs = cx.global_mut::<crate::prefs::Prefs>();
+            if prefs.last_room.as_deref() != Some(encoded.as_str()) {
+                prefs.last_room = Some(encoded);
+                prefs.save();
+            }
+        }
         let had_room = self.room.is_some();
         self.mgr.notifications().set_focused_room(Some(key.clone()));
         let (mgr, rt) = (self.mgr.clone(), self.rt.clone());
@@ -5391,4 +5465,58 @@ fn ringtone() -> crate::audio::Clip {
         crate::audio::Clip { samples: samples.into(), channels: 1, rate }
     })
     .clone()
+}
+
+fn encode_room_key(k: &RoomKey) -> String {
+    format!("{}|{}", k.account, k.room)
+}
+
+fn decode_room_key(s: &str) -> Option<RoomKey> {
+    let (acc, room) = s.split_once('|')?;
+    let account: AccountId = acc.parse().ok()?;
+    let room = accord_core::matrix_sdk::ruma::RoomId::parse(room).ok()?;
+    Some(RoomKey::new(account, room))
+}
+
+fn encode_server(s: &Server) -> String {
+    match s {
+        Server::Home => "home".into(),
+        Server::Bridge(p) => format!("bridge:{p}"),
+        Server::Space(k) => format!("space:{}", encode_room_key(k)),
+    }
+}
+
+fn decode_server(s: &str) -> Option<Server> {
+    if s == "home" {
+        Some(Server::Home)
+    } else if let Some(p) = s.strip_prefix("bridge:") {
+        (!p.is_empty()).then(|| Server::Bridge(p.to_owned()))
+    } else if let Some(rest) = s.strip_prefix("space:") {
+        decode_room_key(rest).map(Server::Space)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::{decode_room_key, decode_server, encode_room_key, encode_server, Server};
+    use accord_core::{AccountId, RoomKey};
+
+    #[test]
+    fn round_trips_last_server_and_room() {
+        let acc = AccountId::new();
+        let rid = accord_core::matrix_sdk::ruma::RoomId::parse("!abc:example.org").unwrap();
+        let key = RoomKey::new(acc, rid);
+        assert_eq!(decode_room_key(&encode_room_key(&key)), Some(key.clone()));
+        assert_eq!(decode_server(&encode_server(&Server::Home)), Some(Server::Home));
+        assert_eq!(
+            decode_server(&encode_server(&Server::Bridge("whatsapp".into()))),
+            Some(Server::Bridge("whatsapp".into()))
+        );
+        assert_eq!(
+            decode_server(&encode_server(&Server::Space(key.clone()))),
+            Some(Server::Space(key))
+        );
+    }
 }

@@ -58,6 +58,10 @@ pub struct Prefs {
     /// Voice messages: soften background noise, and even out the volume.
     pub noise_suppression: bool,
     pub auto_gain: bool,
+    /// Last selected rail view (`"home"`, `"bridge:<protocol>"`, or `"space:<account>:<room>"`).
+    pub last_server: Option<String>,
+    /// Last opened room (`"<account>:<room>"`).
+    pub last_room: Option<String>,
     #[serde(skip)]
     pub file: Option<PathBuf>,
 }
@@ -87,6 +91,8 @@ impl Default for Prefs {
             audio_output: None,
             noise_suppression: true,
             auto_gain: true,
+            last_server: None,
+            last_room: None,
             file: None,
         }
     }
