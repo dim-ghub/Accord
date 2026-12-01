@@ -105,6 +105,14 @@ mod desktop {
     }
 
     pub fn main() -> anyhow::Result<()> {
+        let mut raw_args = std::env::args().skip(1);
+        if raw_args.next().as_deref() == Some("--webview") {
+            let title = raw_args.next().unwrap_or_else(|| "Accord".into());
+            let url = raw_args.next().ok_or_else(|| anyhow::anyhow!("missing --webview url"))?;
+            let is_call = raw_args.next().as_deref() != Some("widget");
+            return accord_app::webview::run_subprocess(&title, &url, is_call);
+        }
+
         tracing_subscriber::fmt()
             .with_env_filter(
                 tracing_subscriber::EnvFilter::try_from_default_env()

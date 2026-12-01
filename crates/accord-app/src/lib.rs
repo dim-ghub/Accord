@@ -28,6 +28,8 @@ mod settings;
 mod theme;
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
 pub mod tray;
+#[cfg(not(target_os = "android"))]
+pub mod webview;
 
 /// Whether a desktop system tray icon is currently active (used by close-to-tray).
 #[cfg(all(target_os = "linux", not(target_os = "android")))]

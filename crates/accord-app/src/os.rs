@@ -398,19 +398,97 @@ pub fn subscribe_media() -> futures::channel::mpsc::UnboundedReceiver<Vec<std::p
     rx
 }
 
-/// Whether calls open inside Accord (Android: Element Call in a web view). Elsewhere they
-/// open in the browser.
-pub const IN_APP_CALLS: bool = cfg!(target_os = "android");
+/// Whether calls and room widgets open inside Accord (Android: WebView activity; desktop:
+/// embedded wry/WebKitGTK window driven by the same widget driver).
+pub const IN_APP_CALLS: bool = true;
+
+/// An active in-app Element Call, shown in the floating minimized call bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveCall {
+    pub id: i64,
+    pub room: accord_core::RoomKey,
+    pub title: String,
+}
+
+#[cfg(not(target_os = "android"))]
+enum WebViewCmd {
+    Show,
+    Close,
+}
 
 struct CallBridge {
     handle: std::sync::Arc<accord_core::matrix_sdk::widget::WidgetDriverHandle>,
     ended: Option<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(not(target_os = "android"))]
+    cmd: tokio::sync::mpsc::UnboundedSender<WebViewCmd>,
 }
 
 static CALLS: std::sync::Mutex<Option<std::collections::HashMap<i64, CallBridge>>> = std::sync::Mutex::new(None);
 static NEXT_CALL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+static ACTIVE_CALL: std::sync::Mutex<Option<ActiveCall>> = std::sync::Mutex::new(None);
+static ACTIVE_CALL_SUBS: std::sync::Mutex<Vec<futures::channel::mpsc::UnboundedSender<Option<ActiveCall>>>> =
+    std::sync::Mutex::new(Vec::new());
 
-/// Join or start `key`'s call inside the app (Android). Returns an error to show, if any.
+fn set_active_call(call: Option<ActiveCall>) {
+    if let Ok(mut slot) = ACTIVE_CALL.lock() {
+        *slot = call.clone();
+    }
+    if let Ok(mut subs) = ACTIVE_CALL_SUBS.lock() {
+        subs.retain(|tx| tx.unbounded_send(call.clone()).is_ok());
+    }
+}
+
+/// Subscribe to active in-app call state changes (for the floating minimized call bar).
+pub fn subscribe_active_call() -> futures::channel::mpsc::UnboundedReceiver<Option<ActiveCall>> {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    if let Ok(slot) = ACTIVE_CALL.lock() {
+        let _ = tx.unbounded_send(slot.clone());
+    }
+    if let Ok(mut subs) = ACTIVE_CALL_SUBS.lock() {
+        subs.push(tx);
+    }
+    rx
+}
+
+/// Bring the active call window back to the foreground.
+pub fn focus_active_call() {
+    let id = ACTIVE_CALL.lock().ok().and_then(|c| c.as_ref().map(|c| c.id));
+    let Some(id) = id else { return };
+    #[cfg(not(target_os = "android"))]
+    if let Some(cmd) = CALLS.lock().ok().and_then(|c| c.as_ref()?.get(&id).map(|b| b.cmd.clone())) {
+        let _ = cmd.send(WebViewCmd::Show);
+    }
+    #[cfg(target_os = "android")]
+    let _ = id;
+}
+
+/// End the active in-app call from the floating minimized call bar.
+pub fn hangup_active_call() {
+    let id = ACTIVE_CALL.lock().ok().and_then(|c| c.as_ref().map(|c| c.id));
+    let Some(id) = id else { return };
+    #[cfg(not(target_os = "android"))]
+    if let Some(cmd) = CALLS.lock().ok().and_then(|c| c.as_ref()?.get(&id).map(|b| b.cmd.clone())) {
+        let _ = cmd.send(WebViewCmd::Close);
+    }
+    #[cfg(target_os = "android")]
+    {
+        use gpui_mobile::android::jni;
+        let _ = jni::with_env(|env| {
+            let class = jni::find_app_class(env, "dev.accord.CallActivity")?;
+            let _ = env.call_static_method(
+                &class,
+                ::jni::jni_str!("closeSession"),
+                ::jni::jni_sig!("(J)V"),
+                &[::jni::objects::JValue::Long(id)],
+            );
+            env.exception_clear();
+            Ok(())
+        });
+    }
+    call_ended(id);
+}
+
+/// Join or start `key`'s call inside the app. Returns an error to show, if any.
 pub async fn open_call(
     mgr: std::sync::Arc<accord_core::AccountManager>,
     key: accord_core::RoomKey,
@@ -418,7 +496,7 @@ pub async fn open_call(
 ) -> Result<(), String> {
     let session = mgr.account(&key.account).map_err(|e| e.to_string())?.start_element_call(&key.room, video).await
         .map_err(|e| e.to_string())?;
-    run_session(session, true).await
+    run_session(session, key, true).await
 }
 
 /// A widget's request for access, waiting for the person's answer.
@@ -465,21 +543,35 @@ pub async fn open_widget(
         .open_widget(&key.room, &widget, ask)
         .await
         .map_err(|e| e.to_string())?;
-    run_session(session, false).await
+    run_session(session, key, false).await
 }
 
 /// Show a widget-API web view (a call, or another widget) and bridge it until it closes.
-async fn run_session(session: accord_core::CallSession, call: bool) -> Result<(), String> {
+async fn run_session(session: accord_core::CallSession, room: accord_core::RoomKey, call: bool) -> Result<(), String> {
     let id = NEXT_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let handle = std::sync::Arc::new(session.handle);
     let (ended_tx, mut ended_rx) = tokio::sync::oneshot::channel::<()>();
+    #[cfg(not(target_os = "android"))]
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<WebViewCmd>();
     if let Ok(mut calls) = CALLS.lock() {
-        calls.get_or_insert_with(Default::default).insert(id, CallBridge { handle: handle.clone(), ended: Some(ended_tx) });
+        calls.get_or_insert_with(Default::default).insert(
+            id,
+            CallBridge {
+                handle: handle.clone(),
+                ended: Some(ended_tx),
+                #[cfg(not(target_os = "android"))]
+                cmd: cmd_tx,
+            },
+        );
     }
+    if call {
+        set_active_call(Some(ActiveCall { id, room, title: session.title.clone() }));
+    }
+
     #[cfg(target_os = "android")]
     {
         use gpui_mobile::android::jni;
-        jni::with_env(|env| {
+        let open_res = jni::with_env(|env| {
             let act = jni::activity(env)?;
             let class = jni::find_app_class(env, "dev.accord.CallActivity")?;
             let url = env.new_string(&session.url).map_err(|e| e.to_string())?;
@@ -501,24 +593,108 @@ async fn run_session(session: accord_core::CallSession, call: bool) -> Result<()
                 e.to_string()
             })?;
             Ok(())
-        })?;
-    }
-    #[cfg(not(target_os = "android"))]
-    let _ = (&session.url, call);
-    // Driver → Element Call, until the call screen closes.
-    loop {
-        tokio::select! {
-            msg = handle.recv() => match msg {
-                Some(json) => to_widget(id, &json),
-                None => break,
-            },
-            _ = &mut ended_rx => break,
+        });
+        if let Err(e) = open_res {
+            if call {
+                set_active_call(None);
+            }
+            call_ended(id);
+            return Err(e);
+        }
+        // Driver → Element Call, until the call screen closes.
+        loop {
+            tokio::select! {
+                msg = handle.recv() => match msg {
+                    Some(json) => to_widget(id, &json),
+                    None => break,
+                },
+                _ = &mut ended_rx => break,
+            }
         }
     }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let exe = std::env::current_exe().map_err(|e| format!("locate accord binary: {e}"))?;
+        let mut child = tokio::process::Command::new(exe)
+            .arg("--webview")
+            .arg(&session.title)
+            .arg(&session.url)
+            .arg(if call { "call" } else { "widget" })
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| {
+                if call {
+                    set_active_call(None);
+                }
+                call_ended(id);
+                format!("start web-view window: {e}")
+            })?;
+        let mut stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let mut lines = stdout.map(|s| BufReader::new(s).lines());
+
+        loop {
+            tokio::select! {
+                msg = handle.recv() => match msg {
+                    Some(json) => {
+                        if let Some(ref mut w) = stdin {
+                            let line = format!("{}\n", json.replace('\n', " "));
+                            if w.write_all(line.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    None => break,
+                },
+                line = async {
+                    match lines.as_mut() {
+                        Some(l) => l.next_line().await,
+                        None => std::future::pending().await,
+                    }
+                } => match line {
+                    Ok(Some(json)) if !json.trim().is_empty() => {
+                        handle.send(json);
+                    }
+                    Ok(Some(_)) => {}
+                    _ => break,
+                },
+                cmd = cmd_rx.recv() => match cmd {
+                    Some(WebViewCmd::Show) => {
+                        if let Some(ref mut w) = stdin {
+                            let _ = w.write_all(format!("{}\n", crate::webview::CMD_SHOW).as_bytes()).await;
+                            let _ = w.flush().await;
+                        }
+                    }
+                    Some(WebViewCmd::Close) => {
+                        if let Some(ref mut w) = stdin {
+                            let _ = w.write_all(format!("{}\n", crate::webview::CMD_CLOSE).as_bytes()).await;
+                            let _ = w.flush().await;
+                        }
+                        break;
+                    }
+                    None => break,
+                },
+                _ = &mut ended_rx => break,
+            }
+        }
+        let _ = child.kill().await;
+    }
+
+    if call {
+        if ACTIVE_CALL.lock().ok().and_then(|c| c.as_ref().map(|c| c.id)) == Some(id) {
+            set_active_call(None);
+        }
+    }
+    let _ = CALLS.lock().ok().and_then(|mut c| c.as_mut()?.remove(&id));
     Ok(())
 }
 
-#[cfg_attr(not(target_os = "android"), allow(unused_variables))]
+#[cfg(target_os = "android")]
 fn to_widget(id: i64, json: &str) {
     #[cfg(target_os = "android")]
     {

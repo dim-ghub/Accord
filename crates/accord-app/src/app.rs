@@ -265,6 +265,8 @@ pub struct AppView {
     toast: Option<String>,
     /// Someone calling, while it rings.
     ringing: Option<Ringing>,
+    /// Active in-app call (shown in the floating minimized call bar).
+    active_call: Option<crate::os::ActiveCall>,
     /// Asking for who to chat with (or search for) on a network: protocol, search?, field.
     bridge_prompt: Option<(String, bool, Entity<gpui_kit::component::input::InputState>)>,
     /// "Set status" dialog from the user panel: the account and the message being typed.
@@ -420,6 +422,21 @@ impl AppView {
                     if let Some(old) = t.cap_request.replace(req) {
                         let _ = old.answer.send(false);
                     }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Active in-app call state: drives the floating minimized call bar.
+        let mut call_rx = crate::os::subscribe_active_call();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(call) = call_rx.next().await {
+                let alive = this.update(cx, |t, cx| {
+                    t.active_call = call;
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -805,6 +822,7 @@ impl AppView {
             seen_flows: HashSet::new(),
             toast: None,
             ringing: None,
+            active_call: None,
             bridge_prompt: None,
             status_prompt: None,
             scanner: None,
@@ -2631,6 +2649,66 @@ impl AppView {
                 .flex()
                 .justify_center()
                 .child(enter_overlay(card, "ringing", -12.))
+                .into_any_element(),
+        )
+    }
+
+    /// Floating minimized call bar shown while an in-app call is active.
+    fn render_active_call_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let call = self.active_call.as_ref()?;
+        let room = call.room.clone();
+        let pill = div()
+            .id("active-call-bar")
+            .px(px(14.))
+            .py(px(10.))
+            .rounded_full()
+            .bg(c(ColorRole::SURFACE_CONTAINER_HIGHEST))
+            .border_1()
+            .border_color(c(ColorRole::OUTLINE_VARIANT))
+            .shadow(gpui_kit_material::tokens::elevation::level3())
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(
+                div()
+                    .size(px(32.))
+                    .rounded_full()
+                    .bg(c(PRIMARY_CONT))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon("call", 18., ON_PRIMARY_CONT)),
+            )
+            .child(
+                div()
+                    .max_w(px(220.))
+                    .flex()
+                    .flex_col()
+                    .cursor_pointer()
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                        this.open_room(room.clone(), window, cx);
+                    }))
+                    .child(typo(div().truncate(), TypeRole::LabelLarge).child(call.title.clone()))
+                    .child(typo(div().text_color(c(PRIMARY)), TypeRole::BodySmall).child(tr("Call in progress"))),
+            )
+            .child(
+                MaterialButton::new("active-call-focus")
+                    .variant(ButtonVariant::Tonal)
+                    .child(tr("Show call"))
+                    .on_click(|_, _, _| crate::os::focus_active_call()),
+            )
+            .child(
+                IconButton::new("active-call-hangup", sym("call_end"), "Hang up")
+                    .variant(gpui_kit_material::prelude::IconButtonVariant::Filled)
+                    .tone(gpui_kit_material::prelude::ButtonTone::Danger)
+                    .on_click(|_, _, _| crate::os::hangup_active_call()),
+            );
+        Some(
+            div()
+                .absolute()
+                .bottom(px(20.))
+                .right(px(20.))
+                .child(enter_overlay(pill, "active-call-bar", 12.))
                 .into_any_element(),
         )
     }
@@ -4630,6 +4708,7 @@ impl Render for AppView {
                 )
             })
             .children(self.render_ringing(cx))
+            .children(self.render_active_call_bar(cx))
             .when(self.is_offline(), |d| {
                 // Offline: say so, and that what you write will go out later.
                 d.child(
