@@ -1342,8 +1342,14 @@ pub(super) struct PollDraft {
     pub multiple: bool,
 }
 
-/// A location being shared: latitude, longitude, description.
-pub(super) type LocationDraft = [gpui::Entity<gpui_kit::component::input::InputState>; 3];
+/// A location being shared: latitude, longitude, description, and optional live duration.
+pub(super) struct LocationDraft {
+    pub lat: gpui::Entity<gpui_kit::component::input::InputState>,
+    pub lon: gpui::Entity<gpui_kit::component::input::InputState>,
+    pub desc: gpui::Entity<gpui_kit::component::input::InputState>,
+    /// `None` = static one-time location; `Some(ms)` = live beacon duration (15m / 1h / 8h).
+    pub live_ms: Option<u64>,
+}
 
 impl ChatView {
     pub(super) fn start_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1362,7 +1368,14 @@ impl ChatView {
         let new = |cx: &mut Context<Self>, window: &mut Window| {
             cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx))
         };
-        self.location_draft = Some([new(cx, window), new(cx, window), new(cx, window)]);
+        let lat = new(cx, window);
+        let lon = new(cx, window);
+        let desc = new(cx, window);
+        if let Some((la, lo)) = crate::os::current_location() {
+            lat.update(cx, |s, cx| s.set_value(format!("{la:.6}"), window, cx));
+            lon.update(cx, |s, cx| s.set_value(format!("{lo:.6}"), window, cx));
+        }
+        self.location_draft = Some(LocationDraft { lat, lon, desc, live_ms: None });
         cx.notify();
     }
 
@@ -1467,32 +1480,55 @@ impl ChatView {
                     .into_any_element(),
             );
         }
-        if let Some([lat, lon, desc]) = &self.location_draft {
+        if let Some(draft) = &self.location_draft {
+            let modes: &[(&str, Option<u64>)] = &[
+                ("One-time", None),
+                ("Live 15m", Some(15 * 60_000)),
+                ("Live 1h", Some(60 * 60_000)),
+                ("Live 8h", Some(8 * 60 * 60_000)),
+            ];
+            let selected_live = draft.live_ms;
+            let mut mode_row = div().flex().flex_wrap().gap(px(6.));
+            for (i, &(label, dur)) in modes.iter().enumerate() {
+                let active = selected_live == dur;
+                mode_row = mode_row.child(
+                    MaterialButton::new(SharedString::from(format!("loc-mode-{i}")))
+                        .variant(if active { ButtonVariant::Filled } else { ButtonVariant::Outlined })
+                        .child(tr(label))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(d) = &mut this.location_draft {
+                                d.live_ms = dur;
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
             return Some(
                 MaterialDialog::new("location-dialog")
                     .modal(true)
-                    .width(440.)
-                    .headline(tr("Share a location"))
-                    .supporting_text(tr("Paste coordinates (for example from a map app)."))
+                    .width(460.)
+                    .headline(if selected_live.is_some() { tr("Share live location") } else { tr("Share a location") })
+                    .supporting_text(tr("Paste coordinates (for example from a map app), or choose a live sharing duration."))
                     .content(
                         div()
                             .px(px(24.))
                             .flex()
                             .flex_col()
                             .gap(px(12.))
+                            .child(mode_row)
                             .child(
                                 div()
                                     .flex()
                                     .gap(px(8.))
                                     .child(div().flex_1().child(
-                                        TextField::new("loc-lat", lat).outlined().label(tr("Latitude")).w_full(),
+                                        TextField::new("loc-lat", &draft.lat).outlined().label(tr("Latitude")).w_full(),
                                     ))
                                     .child(div().flex_1().child(
-                                        TextField::new("loc-lon", lon).outlined().label(tr("Longitude")).w_full(),
+                                        TextField::new("loc-lon", &draft.lon).outlined().label(tr("Longitude")).w_full(),
                                     )),
                             )
                             .child(
-                                TextField::new("loc-desc", desc)
+                                TextField::new("loc-desc", &draft.desc)
                                     .outlined()
                                     .label(tr("Description (optional)"))
                                     .w_full(),
@@ -1508,28 +1544,77 @@ impl ChatView {
                     )
                     .action(MaterialButton::new("loc-send").variant(ButtonVariant::Filled).child(tr("Share")).on_click(
                         cx.listener(|this, _, _, cx| {
-                            let Some([lat, lon, desc]) = this.location_draft.take() else { return };
+                            let Some(draft) = this.location_draft.take() else { return };
                             // Accept "51.5, -0.12" pasted into the first field too.
-                            let lat_text = lat.read(cx).value().to_string();
+                            let lat_text = draft.lat.read(cx).value().to_string();
                             let (la, lo) = match lat_text.split_once(',') {
                                 Some((a, b)) => (a.trim().parse::<f64>().ok(), b.trim().parse::<f64>().ok()),
-                                None => (lat_text.trim().parse().ok(), lon.read(cx).value().trim().parse().ok()),
+                                None => (lat_text.trim().parse().ok(), draft.lon.read(cx).value().trim().parse().ok()),
                             };
                             let (Some(la), Some(lo)) = (la, lo) else {
                                 this.composer_notice = Some("Enter a latitude and a longitude.".into());
-                                this.location_draft = Some([lat, lon, desc]);
+                                this.location_draft = Some(draft);
                                 cx.notify();
                                 return;
                             };
-                            let text = desc.read(cx).value().trim().to_owned();
-                            let text = if text.is_empty() { format!("Location: {la:.5}, {lo:.5}") } else { text };
-                            if let Some(tl) = this.sources[this.send_target()].timeline.clone() {
+                            let text = draft.desc.read(cx).value().trim().to_owned();
+                            if let Some(duration_ms) = draft.live_ms {
+                                let label = if text.is_empty() { "Live location".to_owned() } else { text };
+                                let src = this.send_target();
+                                let key = this.sources[src].key.clone();
+                                let mgr = this.mgr.clone();
                                 let tx = this.notice_tx.clone();
+                                let now_ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as u64)
+                                    .unwrap_or(0);
+                                let own_user = mgr
+                                    .account(&key.account)
+                                    .ok()
+                                    .and_then(|a| a.client().user_id().map(|u| u.to_string()))
+                                    .unwrap_or_else(|| "You".into());
+                                this.live_beacons.retain(|b| !b.own);
+                                this.live_beacons.push(accord_core::LiveBeacon {
+                                    event_id: String::new(),
+                                    sender: own_user,
+                                    own: true,
+                                    description: label.clone(),
+                                    timeout_ms: duration_ms,
+                                    started_ts: now_ms,
+                                    live: true,
+                                    last_lat: Some(la),
+                                    last_lon: Some(lo),
+                                });
                                 this.rt.spawn(async move {
-                                    if let Err(e) = tl.send_location(la, lo, &text).await {
-                                        let _ = tx.unbounded_send(format!("Couldn't share the location: {e}"));
+                                    let Ok(acct) = mgr.account(&key.account) else { return };
+                                    match acct.start_live_location(&key.room, la, lo, &label, duration_ms).await {
+                                        Ok(beacon_id) => {
+                                            let end = tokio::time::Instant::now()
+                                                + std::time::Duration::from_millis(duration_ms);
+                                            while tokio::time::Instant::now() < end {
+                                                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                                                if let Some((nla, nlo)) = crate::os::current_location() {
+                                                    if acct.send_beacon_update(&key.room, &beacon_id, nla, nlo).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let _ = tx.unbounded_send(format!("Couldn't start live location: {e}"));
+                                        }
                                     }
                                 });
+                            } else {
+                                let text = if text.is_empty() { format!("Location: {la:.5}, {lo:.5}") } else { text };
+                                if let Some(tl) = this.sources[this.send_target()].timeline.clone() {
+                                    let tx = this.notice_tx.clone();
+                                    this.rt.spawn(async move {
+                                        if let Err(e) = tl.send_location(la, lo, &text).await {
+                                            let _ = tx.unbounded_send(format!("Couldn't share the location: {e}"));
+                                        }
+                                    });
+                                }
                             }
                             cx.notify();
                         }),

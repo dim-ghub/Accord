@@ -560,6 +560,180 @@ impl Account {
             image: s("og:image").filter(|i| i.starts_with("mxc://")),
         })
     }
+
+    /// Start sharing live location in `room` (MSC3489 / `org.matrix.msc3672.beacon_info`) and
+    /// immediately publish the first `org.matrix.msc3672.beacon` point. Returns the
+    /// `beacon_info` event ID so subsequent updates can reference it.
+    pub async fn start_live_location(
+        &self,
+        room: &RoomId,
+        latitude: f64,
+        longitude: f64,
+        description: &str,
+        duration_ms: u64,
+    ) -> Result<String> {
+        let r = self.room(room)?;
+        let user_id = self.client.user_id().ok_or_else(|| Error::other("not signed in"))?.to_string();
+        let now_ms = now_unix_ms();
+        let info_content = serde_json::json!({
+            "description": description,
+            "timeout": duration_ms,
+            "live": true,
+            "org.matrix.msc3488.ts": now_ms,
+            "org.matrix.msc3488.asset": { "type": "m.self" }
+        });
+        let res = r
+            .send_state_event_raw("org.matrix.msc3672.beacon_info", &user_id, info_content)
+            .await?;
+        let beacon_info_id = res.event_id.to_string();
+        let _ = self.send_beacon_update(room, &beacon_info_id, latitude, longitude).await;
+        Ok(beacon_info_id)
+    }
+
+    /// Publish a live location point (`org.matrix.msc3672.beacon`) referencing `beacon_info_id`.
+    pub async fn send_beacon_update(
+        &self,
+        room: &RoomId,
+        beacon_info_id: &str,
+        latitude: f64,
+        longitude: f64,
+    ) -> Result<()> {
+        let r = self.room(room)?;
+        let now_ms = now_unix_ms();
+        let content = serde_json::json!({
+            "org.matrix.msc3488.location": {
+                "uri": format!("geo:{latitude},{longitude}"),
+            },
+            "org.matrix.msc3488.ts": now_ms,
+            "m.relates_to": {
+                "rel_type": "m.reference",
+                "event_id": beacon_info_id,
+            }
+        });
+        r.send_raw("org.matrix.msc3672.beacon", content).await?;
+        Ok(())
+    }
+
+    /// Stop this account's active live location beacon in `room`.
+    pub async fn stop_live_location(&self, room: &RoomId) -> Result<()> {
+        let r = self.room(room)?;
+        let user_id = self.client.user_id().ok_or_else(|| Error::other("not signed in"))?.to_string();
+        let now_ms = now_unix_ms();
+        let info_content = serde_json::json!({
+            "live": false,
+            "timeout": 0,
+            "org.matrix.msc3488.ts": now_ms,
+            "org.matrix.msc3488.asset": { "type": "m.self" }
+        });
+        r.send_state_event_raw("org.matrix.msc3672.beacon_info", &user_id, info_content).await?;
+        Ok(())
+    }
+
+    /// Currently active live location beacons (`org.matrix.msc3672.beacon_info`) in `room`.
+    pub async fn live_beacons(&self, room: &RoomId) -> Result<Vec<LiveBeacon>> {
+        let r = self.room(room)?;
+        let own = self.client.user_id().map(|u| u.to_string());
+        let now_ms = now_unix_ms();
+        let raw_events = r
+            .get_state_events(matrix_sdk::ruma::events::StateEventType::from("org.matrix.msc3672.beacon_info"))
+            .await?;
+        let mut out = Vec::new();
+        for ev in raw_events {
+            let raw_str = match &ev {
+                matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState::Sync(r) => r.json().get(),
+                matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState::Stripped(r) => r.json().get(),
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_str) else { continue };
+            let content = &v["content"];
+            if !content["live"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            let sender = v["sender"].as_str().or_else(|| v["state_key"].as_str()).unwrap_or_default().to_owned();
+            let started_ts = content["org.matrix.msc3488.ts"]
+                .as_u64()
+                .or_else(|| v["origin_server_ts"].as_u64())
+                .unwrap_or(0);
+            let timeout_ms = content["timeout"].as_u64().unwrap_or(0);
+            let beacon = LiveBeacon {
+                event_id: v["event_id"].as_str().unwrap_or_default().to_owned(),
+                own: own.as_deref() == Some(sender.as_str()),
+                sender,
+                description: content["description"].as_str().unwrap_or("Live location").to_owned(),
+                timeout_ms,
+                started_ts,
+                live: true,
+                last_lat: None,
+                last_lon: None,
+            };
+            if beacon.is_active(now_ms) {
+                out.push(beacon);
+            }
+        }
+        out.sort_by_key(|b| b.started_ts);
+        Ok(out)
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// An active live location sharing session (`org.matrix.msc3672.beacon_info` / MSC3489).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveBeacon {
+    pub event_id: String,
+    pub sender: String,
+    pub own: bool,
+    pub description: String,
+    pub timeout_ms: u64,
+    pub started_ts: u64,
+    pub live: bool,
+    pub last_lat: Option<f64>,
+    pub last_lon: Option<f64>,
+}
+
+impl LiveBeacon {
+    pub fn expires_ts(&self) -> u64 {
+        self.started_ts.saturating_add(self.timeout_ms)
+    }
+
+    pub fn is_active(&self, now_ms: u64) -> bool {
+        self.live && self.expires_ts() > now_ms
+    }
+
+    pub fn remaining_label(&self, now_ms: u64) -> String {
+        let rem_ms = self.expires_ts().saturating_sub(now_ms);
+        let mins = rem_ms / 60_000;
+        if mins >= 60 {
+            format!("{}h {}m left", mins / 60, mins % 60)
+        } else if mins >= 1 {
+            format!("{mins}m left")
+        } else {
+            "<1m left".into()
+        }
+    }
+}
+
+/// Parse a `geo:lat,lon[;u=...]` URI into `(latitude, longitude)`.
+pub fn parse_geo_uri(uri: &str) -> Option<(f64, f64)> {
+    let coords = uri.trim().strip_prefix("geo:")?.split(';').next()?;
+    let (lat, lon) = coords.split_once(',')?;
+    Some((lat.trim().parse().ok()?, lon.trim().parse().ok()?))
+}
+
+/// OpenStreetMap slippy-map tile URL for a preview thumbnail around `(lat, lon)` at `zoom`.
+pub fn osm_tile_url(lat: f64, lon: f64, zoom: u8) -> String {
+    let lat_clamped = lat.clamp(-85.0511, 85.0511);
+    let n = (1u64 << zoom) as f64;
+    let x = ((lon + 180.0) / 360.0 * n).floor().clamp(0.0, n - 1.0) as u64;
+    let lat_rad = lat_clamped.to_radians();
+    let y = ((1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / std::f64::consts::PI) / 2.0 * n)
+        .floor()
+        .clamp(0.0, n - 1.0) as u64;
+    format!("https://tile.openstreetmap.org/{zoom}/{x}/{y}.png")
 }
 
 #[cfg(test)]
@@ -601,5 +775,35 @@ mod poll_tests {
         let (active, ended) = PollSummary::split(vec![poll("1", false), poll("2", true), poll("3", false)]);
         assert_eq!(active.iter().map(|p| p.event_id.as_str()).collect::<Vec<_>>(), ["1", "3"]);
         assert_eq!(ended.iter().map(|p| p.event_id.as_str()).collect::<Vec<_>>(), ["2"]);
+    }
+}
+
+#[cfg(test)]
+mod location_tests {
+    use super::{osm_tile_url, parse_geo_uri, LiveBeacon};
+
+    #[test]
+    fn parses_geo_and_computes_osm_tile() {
+        assert_eq!(parse_geo_uri("geo:51.5074,-0.1278;u=10"), Some((51.5074, -0.1278)));
+        assert_eq!(parse_geo_uri("https://example.org"), None);
+        assert_eq!(osm_tile_url(51.5074, -0.1278, 15), "https://tile.openstreetmap.org/15/16372/10896.png");
+    }
+
+    #[test]
+    fn beacon_expiry_and_remaining() {
+        let b = LiveBeacon {
+            event_id: "$e".into(),
+            sender: "@a:b".into(),
+            own: true,
+            description: "Walk".into(),
+            timeout_ms: 900_000,
+            started_ts: 1_000_000,
+            live: true,
+            last_lat: Some(51.5),
+            last_lon: Some(-0.12),
+        };
+        assert!(b.is_active(1_300_000));
+        assert_eq!(b.remaining_label(1_300_000), "10m left");
+        assert!(!b.is_active(2_000_000));
     }
 }

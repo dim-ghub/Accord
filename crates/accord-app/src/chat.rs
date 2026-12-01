@@ -304,6 +304,8 @@ pub struct ChatView {
     files_open: bool,
     poll_draft: Option<compose::PollDraft>,
     location_draft: Option<compose::LocationDraft>,
+    /// Active live location beacons (`m.beacon_info` / MSC3489) in this room.
+    live_beacons: Vec<accord_core::LiveBeacon>,
     /// "View source": the event's JSON.
     source_view: Option<String>,
     /// Message search: the field, the results, and whether a search is running.
@@ -669,6 +671,31 @@ impl ChatView {
             .detach();
         }
 
+        // Load active live location beacons in this room.
+        if let Some(first) = sources.first() {
+            let mgr = mgr.clone();
+            let key = first.key.clone();
+            let (b_tx, mut b_rx) = futures::channel::oneshot::channel::<Vec<accord_core::LiveBeacon>>();
+            rt.spawn(async move {
+                if let Ok(acct) = mgr.account(&key.account) {
+                    if let Ok(beacons) = acct.live_beacons(&key.room).await {
+                        let _ = b_tx.send(beacons);
+                    }
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(beacons) = (&mut b_rx).await {
+                    if !beacons.is_empty() {
+                        let _ = this.update(cx, |t, cx| {
+                            t.live_beacons = beacons;
+                            cx.notify();
+                        });
+                    }
+                }
+            })
+            .detach();
+        }
+
         Self {
             mgr,
             rt,
@@ -726,6 +753,7 @@ impl ChatView {
             files_open: false,
             poll_draft: None,
             location_draft: None,
+            live_beacons: Vec::new(),
             search: None,
             target: None,
             images: HashMap::new(),
@@ -747,6 +775,92 @@ impl ChatView {
 
     pub fn set_summary(&mut self, summary: RoomSummary) {
         self.summary = summary;
+    }
+
+    fn render_live_beacons(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let active: Vec<&accord_core::LiveBeacon> = self.live_beacons.iter().filter(|b| b.is_active(now_ms)).collect();
+        if active.is_empty() {
+            return None;
+        }
+        let mut stack = div().mx(px(16.)).mb(px(6.)).flex().flex_col().gap(px(6.));
+        for (i, b) in active.into_iter().enumerate() {
+            let rem = b.remaining_label(now_ms);
+            let tile = b.last_lat.zip(b.last_lon).map(|(la, lo)| accord_core::osm_tile_url(la, lo, 15));
+            let map_url = b
+                .last_lat
+                .zip(b.last_lon)
+                .map(|(la, lo)| format!("https://www.openstreetmap.org/?mlat={la}&mlon={lo}#map=15/{la}/{lo}"));
+            let own = b.own;
+            stack = stack.child(
+                div()
+                    .id(SharedString::from(format!("live-beacon-{i}")))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(14.))
+                    .bg(c(SURFACE_HIER))
+                    .border_1()
+                    .border_color(c(ColorRole::OUTLINE_VARIANT))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .when_some(tile, |d, url| {
+                        d.child(
+                            gpui::img(SharedString::from(url))
+                                .size(px(44.))
+                                .rounded(px(8.))
+                                .object_fit(gpui::ObjectFit::Cover),
+                        )
+                    })
+                    .child(icon("my_location", 20., PRIMARY))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(typo(div().truncate(), TypeRole::LabelLarge).child(b.description.clone()))
+                            .child(
+                                typo(div().truncate().text_color(c(ON_VAR)), TypeRole::BodySmall)
+                                    .child(format!("{} · Live · {rem}", if own { "You" } else { &b.sender })),
+                            ),
+                    )
+                    .when_some(map_url, |d, url| {
+                        d.child(
+                            MaterialButton::new(SharedString::from(format!("beacon-map-{i}")))
+                                .variant(ButtonVariant::Text)
+                                .child(tr("Map"))
+                                .on_click(move |_, _, cx| cx.open_url(&url)),
+                        )
+                    })
+                    .when(own, |d| {
+                        d.child(
+                            MaterialButton::new(SharedString::from(format!("beacon-stop-{i}")))
+                                .variant(ButtonVariant::Tonal)
+                                .child(tr("Stop sharing"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.live_beacons.retain(|b| !b.own);
+                                    let src = this.send_target();
+                                    let key = this.sources[src].key.clone();
+                                    let mgr = this.mgr.clone();
+                                    let tx = this.notice_tx.clone();
+                                    this.rt.spawn(async move {
+                                        if let Ok(acct) = mgr.account(&key.account) {
+                                            if let Err(e) = acct.stop_live_location(&key.room).await {
+                                                let _ = tx.unbounded_send(format!("Couldn't stop live location: {e}"));
+                                            }
+                                        }
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
+        }
+        Some(stack.into_any_element())
     }
 
     fn rebuild_rows(&mut self) {
@@ -1217,28 +1331,68 @@ impl ChatView {
                 let coords = uri.trim_start_matches("geo:").split(';').next().unwrap_or_default().to_owned();
                 let (lat, lon) = coords.split_once(',').unwrap_or(("0", "0"));
                 let url = format!("https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=15/{lat}/{lon}");
+                let tile_url = accord_core::parse_geo_uri(&uri).map(|(la, lo)| accord_core::osm_tile_url(la, lo, 15));
                 div()
                     .id(SharedString::from(format!("loc-{key}")))
                     .accessible(gpui::Role::Link, "Open location in a map")
                     .w(px(280.))
-                    .p(px(12.))
                     .rounded(px(16.))
+                    .overflow_hidden()
                     .bg(c(SURFACE_HIER))
                     .flex()
-                    .items_center()
-                    .gap(px(12.))
+                    .flex_col()
                     .cursor_pointer()
                     .on_click(move |_, _, cx| cx.open_url(&url))
-                    .child(icon("location_on", 28., PRIMARY))
+                    .when_some(tile_url, |d, tile| {
+                        d.child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .h(px(120.))
+                                .bg(c(SURFACE_HI))
+                                .child(
+                                    gpui::img(SharedString::from(tile))
+                                        .w_full()
+                                        .h_full()
+                                        .object_fit(gpui::ObjectFit::Cover),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .size(px(32.))
+                                                .rounded_full()
+                                                .bg(c(PRIMARY))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(icon("location_on", 20., ON_PRIMARY)),
+                                        ),
+                                ),
+                        )
+                    })
                     .child(
                         div()
+                            .p(px(12.))
                             .flex()
-                            .flex_col()
-                            .min_w(px(0.))
-                            .child(typo(div().truncate(), TypeRole::TitleSmall).child(text))
+                            .items_center()
+                            .gap(px(10.))
+                            .child(icon("location_on", 22., PRIMARY))
                             .child(
-                                typo(div().text_color(c(ON_VAR)), TypeRole::BodySmall)
-                                    .child(format!("{coords} · Open map")),
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w(px(0.))
+                                    .child(typo(div().truncate(), TypeRole::TitleSmall).child(text))
+                                    .child(
+                                        typo(div().text_color(c(ON_VAR)), TypeRole::BodySmall)
+                                            .child(format!("{coords} · Open map")),
+                                    ),
                             ),
                     )
                     .into_any_element()
@@ -3106,6 +3260,7 @@ impl Render for ChatView {
                 }
             }))
             .children(self.render_request_banner(cx))
+            .children(self.render_live_beacons(cx))
             .children(self.render_identity_warning(cx))
             .children(self.render_typing())
             .children(self.render_suggestions(cx))

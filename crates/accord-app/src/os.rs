@@ -738,6 +738,36 @@ pub fn call_ended(id: i64) {
     }
 }
 
+/// Best-effort current GPS/network coordinates (Android `LocationManager`; `None` on desktop).
+pub fn current_location() -> Option<(f64, f64)> {
+    #[cfg(target_os = "android")]
+    {
+        use gpui_mobile::android::jni;
+        let coords = jni::with_env(|env| {
+            let ctx = jni::activity(env)?;
+            let class = jni::find_app_class(env, "dev.accord.LocationHelper")?;
+            let v = env
+                .call_static_method(
+                    &class,
+                    ::jni::jni_str!("getLastLocation"),
+                    ::jni::jni_sig!("(Landroid/content/Context;)Ljava/lang/String;"),
+                    &[::jni::objects::JValue::Object(&ctx)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|e| {
+                    env.exception_clear();
+                    e.to_string()
+                })?;
+            Ok(jni::get_string(env, &v))
+        })
+        .ok()?;
+        let (lat, lon) = coords.trim().split_once(',')?;
+        return Some((lat.parse().ok()?, lon.parse().ok()?));
+    }
+    #[cfg(not(target_os = "android"))]
+    None
+}
+
 #[cfg(test)]
 mod share_tests {
     use super::SharePayload;
