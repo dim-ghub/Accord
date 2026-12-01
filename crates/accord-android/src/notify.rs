@@ -204,3 +204,24 @@ pub unsafe extern "C" fn Java_dev_accord_ShareBridge_nativeOnShare(
         None => 1, // Nothing usable: drop it.
     }
 }
+
+/// `LinkBridge.nativeOnLink(String url)`: a Matrix link opened from another app.
+///
+/// # Safety
+/// Called by the JVM with a valid `url` string reference.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_accord_LinkBridge_nativeOnLink(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    url: *mut std::ffi::c_void,
+) -> u8 {
+    let raw = url as jni::sys::jobject;
+    let text = gjni::with_env(|env| {
+        let obj = unsafe { JObject::from_raw(env, raw) };
+        Ok(gjni::get_string(env, &obj))
+    })
+    .unwrap_or_default();
+    // Not a Matrix link: nothing to do, but don't queue it either.
+    accord_app::os::deliver_link(&text);
+    1
+}

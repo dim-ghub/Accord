@@ -43,6 +43,51 @@ mod desktop {
         cx.activate(true);
     }
 
+    /// Links opened while Accord is already running reach it over a Unix socket.
+    #[cfg(unix)]
+    mod single_instance {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            os::unix::net::{UnixListener, UnixStream},
+            path::PathBuf,
+        };
+
+        fn socket_path() -> PathBuf {
+            let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+            let user = std::env::var("USER").unwrap_or_default();
+            dir.join(format!("dev.accord.Accord-{user}.sock"))
+        }
+
+        /// Send `links` to a running instance; `false` when there is none.
+        pub fn forward(links: &[String]) -> bool {
+            let Ok(mut stream) = UnixStream::connect(socket_path()) else { return false };
+            links.iter().all(|l| writeln!(stream, "{}", l.replace('\n', "")).is_ok())
+        }
+
+        /// Accept links from later launches for as long as this instance runs.
+        pub fn listen() {
+            let path = socket_path();
+            // A socket left by a crashed instance: nobody answers, so take it over.
+            if UnixStream::connect(&path).is_err() {
+                let _ = std::fs::remove_file(&path);
+            }
+            let listener = match UnixListener::bind(&path) {
+                Ok(l) => l,
+                Err(e) => {
+                    tracing::warn!("single-instance socket: {e}");
+                    return;
+                }
+            };
+            std::thread::spawn(move || {
+                for conn in listener.incoming().flatten() {
+                    for line in BufReader::new(conn).lines().map_while(Result::ok) {
+                        accord_app::os::deliver_link(&line);
+                    }
+                }
+            });
+        }
+    }
+
     fn secret_store(paths: &Paths) -> anyhow::Result<Arc<dyn SecretStore>> {
         match KeyringSecretStore::platform() {
             Ok(k) => Ok(Arc::new(k)),
@@ -76,6 +121,19 @@ mod desktop {
             if demo { Arc::new(accord_store::MemorySecretStore::default()) } else { secret_store(&paths)? };
         // `--minimised` starts in the tray (for a desktop's own autostart entry).
         let start_minimised = std::env::args().any(|a| a == "--minimised");
+        // `accord matrix:r/room:server` / `accord https://matrix.to/#/…` (the desktop file's %u).
+        let links: Vec<String> =
+            std::env::args().skip(1).filter(|a| accord_core::parse_matrix_link(a).is_some()).collect();
+        // Already running: hand the links to that instance instead of opening the stores twice.
+        #[cfg(unix)]
+        if !links.is_empty() && single_instance::forward(&links) {
+            return Ok(());
+        }
+        for link in &links {
+            accord_app::os::deliver_link(link);
+        }
+        #[cfg(unix)]
+        single_instance::listen();
         let boot = accord_app::boot(paths, secrets, demo)?;
 
         // Desktop notifications, with actions routed back to the right account.

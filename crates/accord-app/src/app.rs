@@ -344,6 +344,18 @@ impl AppView {
         })
         .detach();
 
+        // matrix: / matrix.to links opened from other apps or the command line.
+        let mut link_rx = crate::os::subscribe_links();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(link) = link_rx.next().await {
+                let alive = this.update_in(cx, |t, window, cx| t.open_matrix_link(link, window, cx));
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         // Text and files shared from other apps (Android share sheet): pick a conversation.
         let mut share_rx = crate::os::subscribe_shares();
         cx.spawn_in(window, async move |this, cx| {

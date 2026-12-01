@@ -188,6 +188,56 @@ pub fn subscribe_shares() -> futures::channel::mpsc::UnboundedReceiver<SharePayl
     rx
 }
 
+static LINKS: std::sync::Mutex<Option<futures::channel::mpsc::UnboundedSender<accord_core::MatrixLink>>> =
+    std::sync::Mutex::new(None);
+static PENDING_LINKS: std::sync::Mutex<Vec<accord_core::MatrixLink>> = std::sync::Mutex::new(Vec::new());
+
+/// A `matrix:` or `https://matrix.to/#/…` link opened from outside the app (Android intent,
+/// desktop command line). Returns `false` for anything that isn't a Matrix link.
+pub fn deliver_link(url: &str) -> bool {
+    let Some(link) = accord_core::parse_matrix_link(url.trim()) else { return false };
+    let sent = LINKS.lock().ok().and_then(|tx| tx.as_ref().map(|tx| tx.unbounded_send(link.clone()).is_ok()));
+    if sent != Some(true) {
+        if let Ok(mut pending) = PENDING_LINKS.lock() {
+            pending.push(link);
+        }
+    }
+    true
+}
+
+/// Links opened from outside, including any that arrived before the UI started.
+pub fn subscribe_links() -> futures::channel::mpsc::UnboundedReceiver<accord_core::MatrixLink> {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    #[cfg(target_os = "android")]
+    {
+        use gpui_mobile::android::jni;
+        let pending = jni::with_env(|env| {
+            let class = jni::find_app_class(env, "dev.accord.LinkBridge")?;
+            let v = env
+                .call_static_method(&class, ::jni::jni_str!("drainPending"), ::jni::jni_sig!("()Ljava/lang/String;"), &[])
+                .and_then(|v| v.l())
+                .map_err(|e| {
+                    env.exception_clear();
+                    e.to_string()
+                })?;
+            Ok(jni::get_string(env, &v))
+        })
+        .unwrap_or_default();
+        for line in pending.lines() {
+            deliver_link(line);
+        }
+    }
+    if let Ok(mut pending) = PENDING_LINKS.lock() {
+        for link in pending.drain(..) {
+            let _ = tx.unbounded_send(link);
+        }
+    }
+    if let Ok(mut slot) = LINKS.lock() {
+        *slot = Some(tx);
+    }
+    rx
+}
+
 #[cfg(test)]
 mod share_tests {
     use super::SharePayload;
@@ -199,6 +249,15 @@ mod share_tests {
         assert_eq!(p.paths, vec![std::path::PathBuf::from("/c/a.jpg")]);
         assert_eq!(SharePayload::parse(r#"{"text":"","paths":[]}"#), None);
         assert_eq!(SharePayload::parse("nope"), None);
+    }
+
+    #[test]
+    fn queues_links_until_subscribed() {
+        assert!(!super::deliver_link("https://example.org"));
+        assert!(super::deliver_link("matrix:r/room:example.org"));
+        let mut rx = super::subscribe_links();
+        let got = rx.try_recv().ok();
+        assert_eq!(got.and_then(|l| l.room().map(str::to_owned)).as_deref(), Some("#room:example.org"));
     }
 }
 
