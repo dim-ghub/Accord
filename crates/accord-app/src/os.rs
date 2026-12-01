@@ -128,6 +128,80 @@ pub fn push_distributor() -> Option<String> {
     None
 }
 
+/// Text and files another app shared to Accord (Android share sheet).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SharePayload {
+    pub text: Option<String>,
+    /// Copies in the app's cache, readable by the backend.
+    pub paths: Vec<std::path::PathBuf>,
+}
+
+impl SharePayload {
+    /// `{"text": "...", "paths": ["/data/.../cache/shared/a.jpg", ...]}` from `dev.accord.ShareBridge`.
+    pub fn parse(json: &str) -> Option<Self> {
+        let v: serde_json::Value = serde_json::from_str(json).ok()?;
+        let text = v.get("text").and_then(|t| t.as_str()).map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned);
+        let paths: Vec<std::path::PathBuf> = v
+            .get("paths")
+            .and_then(|p| p.as_array())
+            .map(|a| a.iter().filter_map(|p| p.as_str()).map(std::path::PathBuf::from).collect())
+            .unwrap_or_default();
+        (text.is_some() || !paths.is_empty()).then_some(Self { text, paths })
+    }
+}
+
+static SHARES: std::sync::Mutex<Option<futures::channel::mpsc::UnboundedSender<SharePayload>>> =
+    std::sync::Mutex::new(None);
+
+/// Hand a share to the UI; `false` when the UI isn't listening yet (the platform keeps it).
+pub fn deliver_share(p: SharePayload) -> bool {
+    SHARES.lock().ok().and_then(|tx| tx.as_ref().map(|tx| tx.unbounded_send(p).is_ok())).unwrap_or(false)
+}
+
+/// Shares from other apps, including any that arrived before the UI started.
+pub fn subscribe_shares() -> futures::channel::mpsc::UnboundedReceiver<SharePayload> {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    #[cfg(target_os = "android")]
+    {
+        use gpui_mobile::android::jni;
+        let pending = jni::with_env(|env| {
+            let class = jni::find_app_class(env, "dev.accord.ShareBridge")?;
+            let v = env
+                .call_static_method(&class, ::jni::jni_str!("drainPending"), ::jni::jni_sig!("()Ljava/lang/String;"), &[])
+                .and_then(|v| v.l())
+                .map_err(|e| {
+                    env.exception_clear();
+                    e.to_string()
+                })?;
+            Ok(jni::get_string(env, &v))
+        })
+        .unwrap_or_default();
+        for line in pending.lines() {
+            if let Some(p) = SharePayload::parse(line) {
+                let _ = tx.unbounded_send(p);
+            }
+        }
+    }
+    if let Ok(mut slot) = SHARES.lock() {
+        *slot = Some(tx);
+    }
+    rx
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::SharePayload;
+
+    #[test]
+    fn parses_shares() {
+        let p = SharePayload::parse(r#"{"text":" hi ","paths":["/c/a.jpg"]}"#).unwrap();
+        assert_eq!(p.text.as_deref(), Some("hi"));
+        assert_eq!(p.paths, vec![std::path::PathBuf::from("/c/a.jpg")]);
+        assert_eq!(SharePayload::parse(r#"{"text":"","paths":[]}"#), None);
+        assert_eq!(SharePayload::parse("nope"), None);
+    }
+}
+
 /// Phase of an Android predictive back gesture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackPhase {

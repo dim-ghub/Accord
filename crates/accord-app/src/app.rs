@@ -208,6 +208,8 @@ pub struct AppView {
     quick_target: Option<RoomKey>,
     /// When set, the quick switcher picks where to forward this message.
     quick_forward: Option<accord_core::matrix_sdk::ruma::events::room::message::RoomMessageEventContent>,
+    /// When set, the quick switcher picks where to send what another app shared.
+    quick_share: Option<crate::os::SharePayload>,
     chat_sub: Option<Subscription>,
     /// A thread open beside the conversation.
     thread: Option<(Entity<ChatView>, Subscription)>,
@@ -339,6 +341,21 @@ impl AppView {
                     cx.stop_propagation();
                 }
             });
+        })
+        .detach();
+
+        // Text and files shared from other apps (Android share sheet): pick a conversation.
+        let mut share_rx = crate::os::subscribe_shares();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(p) = share_rx.next().await {
+                let alive = this.update_in(cx, |t, window, cx| {
+                    t.quick_share = Some(p);
+                    t.open_quick(window, cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
         })
         .detach();
 
@@ -613,6 +630,7 @@ impl AppView {
             quick_sel: 0,
             quick_target: None,
             quick_forward: None,
+            quick_share: None,
             chat_sub: None,
             thread: None,
             info: None,
@@ -961,8 +979,8 @@ impl AppView {
                     }
                     InputEvent::PressEnter { .. } => {
                         if let Some(r) = this.quick_results(cx).get(this.quick_sel).cloned() {
-                            this.close_quick(window, cx);
-                            this.wait_and_open(r.key, cx);
+                            // Forwarding, sharing or adding to a space as well as jumping.
+                            this.quick_pick(r.key, window, cx);
                         }
                     }
                     _ => {}
@@ -977,7 +995,12 @@ impl AppView {
     fn quick_pick(&mut self, key: RoomKey, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.quick_target.clone();
         let forward = self.quick_forward.take();
+        let share = self.quick_share.take();
         self.close_quick(window, cx);
+        if let Some(share) = share {
+            self.send_share(key, share, cx);
+            return;
+        }
         if let Some(content) = forward {
             let mgr = self.mgr.clone();
             let k = key.clone();
@@ -1023,10 +1046,43 @@ impl AppView {
         }
     }
 
+    /// Send what another app shared to `key`, then open that conversation.
+    fn send_share(&mut self, key: RoomKey, share: crate::os::SharePayload, cx: &mut Context<Self>) {
+        let mgr = self.mgr.clone();
+        let k = key.clone();
+        let task = on_backend(&self.rt, async move {
+            let tl = mgr.account(&k.account)?.timeline(&k.room).await?;
+            if let Some(text) = &share.text {
+                tl.send_text(text).await?;
+            }
+            for path in &share.paths {
+                tl.send_file(path, None).await?;
+            }
+            for path in &share.paths {
+                let _ = std::fs::remove_file(path);
+            }
+            Ok::<_, accord_core::Error>(())
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |t, cx| {
+                t.toast = Some(match res {
+                    Some(Ok(())) => "Shared".into(),
+                    Some(Err(e)) => format!("Couldn't share: {e}"),
+                    None => "Couldn't share".into(),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+        self.wait_and_open(key, cx);
+    }
+
     fn close_quick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.quick = None;
         self.quick_target = None;
         self.quick_forward = None;
+        self.quick_share = None;
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -1075,6 +1131,8 @@ impl AppView {
                 .width(560.)
                 .headline(if self.quick_forward.is_some() {
                     "Forward to…"
+                } else if self.quick_share.is_some() {
+                    "Share to…"
                 } else if self.quick_target.is_some() {
                     "Add a room to this space"
                 } else {

@@ -181,3 +181,26 @@ pub unsafe extern "C" fn Java_dev_accord_AndroidNotifier_nativeOnAction(
         }
     }
 }
+
+/// `ShareBridge.nativeOnShare(String json)`: another app shared text or files to Accord.
+/// Returns whether the UI took it (otherwise Java keeps it until the UI subscribes).
+///
+/// # Safety
+/// Called by the JVM with a valid `json` string reference.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_accord_ShareBridge_nativeOnShare(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    json: *mut std::ffi::c_void,
+) -> u8 {
+    let raw = json as jni::sys::jobject;
+    let text = gjni::with_env(|env| {
+        let obj = unsafe { JObject::from_raw(env, raw) };
+        Ok(gjni::get_string(env, &obj))
+    })
+    .unwrap_or_default();
+    match accord_app::os::SharePayload::parse(&text) {
+        Some(p) => u8::from(accord_app::os::deliver_share(p)),
+        None => 1, // Nothing usable: drop it.
+    }
+}

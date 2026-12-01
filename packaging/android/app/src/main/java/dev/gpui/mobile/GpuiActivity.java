@@ -87,6 +87,7 @@ public class GpuiActivity extends GpuiInputActivity {
 
         super.onCreate(savedInstanceState);
         handleNotificationIntent(getIntent());
+        dev.accord.ShareBridge.handle(this, getIntent());
 
         if (Build.VERSION.SDK_INT >= 34) {
             mBackCallback = new OnBackAnimationCallback() {
@@ -233,6 +234,9 @@ public class GpuiActivity extends GpuiInputActivity {
         super.onNewIntent(intent);
         setIntent(intent);
         handleNotificationIntent(intent);
+        if (dev.accord.ShareBridge.handle(this, intent)) {
+            return;
+        }
 
         Uri data = intent.getData();
         if (data != null) {
