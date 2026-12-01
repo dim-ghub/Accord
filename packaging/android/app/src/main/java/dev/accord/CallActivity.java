@@ -29,6 +29,7 @@ public class CallActivity extends Activity {
 
     private WebView mWebView;
     private long mId;
+    private boolean mCall;
     private PermissionRequest mPending;
 
     /** A widget API message from Element Call. */
@@ -36,11 +37,14 @@ public class CallActivity extends Activity {
     /** The call screen closed: stop the widget driver. */
     static native void nativeCallEnded(long id);
 
-    /** Open the call screen for session `id`, loading `url`. */
-    public static void start(Activity from, long id, String url) {
+    /** Open session `id`, loading `url`: a call (foreground service, picture-in-picture) or
+     *  another room widget. */
+    public static void start(Activity from, long id, String url, boolean call) {
         Intent i = new Intent(from, CallActivity.class);
         i.putExtra("id", id);
         i.putExtra("url", url);
+        i.putExtra("call", call);
+        if (!call) i.addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
         from.startActivity(i);
     }
 
@@ -83,11 +87,12 @@ public class CallActivity extends Activity {
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         mId = getIntent().getLongExtra("id", 0);
+        mCall = getIntent().getBooleanExtra("call", true);
         String url = getIntent().getStringExtra("url");
         synchronized (sOpen) {
             sOpen.put(mId, this);
         }
-        CallService.start(this);
+        if (mCall) CallService.start(this);
         mWebView = new WebView(this);
         WebSettings s = mWebView.getSettings();
         s.setJavaScriptEnabled(true);
@@ -148,6 +153,7 @@ public class CallActivity extends Activity {
     @Override
     protected void onUserLeaveHint() {
         super.onUserLeaveHint();
+        if (!mCall) return;
         // Keep the call on screen while using other apps.
         enterPictureInPictureMode(new PictureInPictureParams.Builder().setAspectRatio(new Rational(9, 16)).build());
     }
@@ -161,7 +167,7 @@ public class CallActivity extends Activity {
             mWebView.destroy();
             mWebView = null;
         }
-        CallService.stop(this);
+        if (mCall) CallService.stop(this);
         try {
             nativeCallEnded(mId);
         } catch (UnsatisfiedLinkError ignored) {

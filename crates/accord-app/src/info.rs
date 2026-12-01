@@ -66,7 +66,7 @@ pub struct RoomInfoView {
     settings: Option<RoomSettings>,
     /// The level each action needs (see `Account::role_levels`).
     levels: Vec<(String, i64)>,
-    /// The room's widgets (opened in the browser).
+    /// The room's widgets (in-app on Android, in the browser elsewhere).
     widgets: Vec<accord_core::Widget>,
     filter: Entity<InputState>,
     selected: Option<MemberInfo>,
@@ -851,13 +851,14 @@ impl RoomInfoView {
                 .on_click(cx.listener(|this, _, _, cx| cx.emit(InfoEvent::PollHistory(this.summary.key.clone())))),
         );
 
-        // Widgets: no web view here, so they open in the browser.
+        // Widgets: inside the app on Android (widget API, with an access prompt), else the browser.
         if !self.widgets.is_empty() {
             col = col.child(heading("Widgets"));
             let n = self.widgets.len();
             let mut list = div().flex().flex_col().gap(px(2.));
             for (i, w) in self.widgets.iter().enumerate() {
                 let url = w.url.clone();
+                let (widget, mgr, rt, key) = (w.clone(), self.mgr.clone(), self.rt.clone(), self.summary.key.clone());
                 let ic = match w.kind.as_str() {
                     "jitsi" | "m.jitsi" | "m.call" => "videocam",
                     "etherpad" | "m.etherpad" => "edit_note",
@@ -872,7 +873,20 @@ impl RoomInfoView {
                         .density(ListDensity::Compact)
                         .segment(list_corners(i, n))
                         .container(SURFACE_HI)
-                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                        .on_click(move |_, _, cx| {
+                            // Android: inside the app, through the widget API (asking before it
+                            // gets access). Elsewhere: in the browser.
+                            if crate::os::IN_APP_CALLS {
+                                let (widget, mgr, key) = (widget.clone(), mgr.clone(), key.clone());
+                                rt.spawn(async move {
+                                    if let Err(e) = crate::os::open_widget(mgr, key, widget).await {
+                                        tracing::warn!("couldn't open the widget: {e}");
+                                    }
+                                });
+                            } else {
+                                cx.open_url(&url);
+                            }
+                        }),
                 );
             }
             col = col.child(list);

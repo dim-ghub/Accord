@@ -17,6 +17,9 @@ pub struct Widget {
     pub name: String,
     pub kind: String,
     pub url: String,
+    /// The URL as the room stores it (`$matrix_…` placeholders), for embedding with the
+    /// widget API.
+    pub template: String,
 }
 
 /// Fill a widget URL template (`$matrix_room_id`, `$matrix_user_id`, …).
@@ -187,6 +190,7 @@ impl Account {
                 out.push(Widget {
                     name: c["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(&kind).to_owned(),
                     url: widget_url(template, room.as_str(), &user, &name, &avatar, &id),
+                    template: template.to_owned(),
                     id,
                     kind,
                 });
@@ -243,6 +247,50 @@ pub struct CallSession {
     pub handle: matrix_sdk::widget::WidgetDriverHandle,
 }
 
+/// What a widget asks to be allowed, in words, for the approval prompt.
+pub fn describe_capabilities(c: &matrix_sdk::widget::Capabilities) -> Vec<String> {
+    use matrix_sdk::widget::Filter;
+    let what = |f: &Filter| match f {
+        Filter::MessageLike(m) => format!("{m:?}"),
+        Filter::State(s) => format!("{s:?}"),
+        Filter::ToDevice(t) => format!("{t:?}"),
+    };
+    let mut out: Vec<String> = Vec::new();
+    out.extend(c.read.iter().map(|f| format!("Read {}", what(f))));
+    out.extend(c.send.iter().map(|f| format!("Send {}", what(f))));
+    if c.requires_client {
+        out.push("Run only inside a Matrix client".into());
+    }
+    if c.download_file {
+        out.push("Download files from the room".into());
+    }
+    if c.send_delayed_event || c.update_delayed_event {
+        out.push("Schedule events".into());
+    }
+    out
+}
+
+/// Asks the person before granting a widget what it requests (all or nothing).
+type AskFn = std::sync::Arc<
+    dyn Fn(String, Vec<String>) -> futures_util::future::BoxFuture<'static, bool> + Send + Sync,
+>;
+
+struct AskPerson {
+    name: String,
+    ask: AskFn,
+}
+
+impl matrix_sdk::widget::CapabilitiesProvider for AskPerson {
+    async fn acquire_capabilities(&self, capabilities: matrix_sdk::widget::Capabilities) -> matrix_sdk::widget::Capabilities {
+        let list = describe_capabilities(&capabilities);
+        if list.is_empty() || (self.ask)(self.name.clone(), list).await {
+            capabilities
+        } else {
+            matrix_sdk::widget::Capabilities::default()
+        }
+    }
+}
+
 /// Element Call is ours to embed: grant it the capabilities it asks for.
 struct TrustedCall;
 
@@ -293,6 +341,27 @@ impl Account {
         let (driver, handle) = WidgetDriver::new(settings);
         tokio::spawn(async move {
             let _ = driver.run(r, TrustedCall).await;
+        });
+        Ok(CallSession { url: url.to_string(), handle })
+    }
+}
+
+impl Account {
+    /// Embed a room widget with the widget API: the URL to load and the driver handle. What
+    /// the widget asks for is put to the person through `ask` (widget name, capabilities)
+    /// first; refused, it runs with no access to the room.
+    pub async fn open_widget(&self, room: &RoomId, widget: &Widget, ask: AskFn) -> Result<CallSession> {
+        use matrix_sdk::widget::{ClientProperties, WidgetDriver, WidgetSettings};
+        let r = self.room(room)?;
+        let settings = WidgetSettings::new(widget.id.clone(), true, &widget.template).map_err(Error::other)?;
+        let url = settings
+            .generate_webview_url(&r, ClientProperties::new("dev.accord.Accord", None, Some("dark".into())))
+            .await
+            .map_err(Error::other)?;
+        let (driver, handle) = WidgetDriver::new(settings);
+        let provider = AskPerson { name: widget.name.clone(), ask };
+        tokio::spawn(async move {
+            let _ = driver.run(r, provider).await;
         });
         Ok(CallSession { url: url.to_string(), handle })
     }

@@ -418,6 +418,58 @@ pub async fn open_call(
 ) -> Result<(), String> {
     let session = mgr.account(&key.account).map_err(|e| e.to_string())?.start_element_call(&key.room, video).await
         .map_err(|e| e.to_string())?;
+    run_session(session, true).await
+}
+
+/// A widget's request for access, waiting for the person's answer.
+pub struct CapabilityRequest {
+    pub widget: String,
+    pub capabilities: Vec<String>,
+    pub answer: futures::channel::oneshot::Sender<bool>,
+}
+
+static CAP_REQUESTS: std::sync::Mutex<Option<futures::channel::mpsc::UnboundedSender<CapabilityRequest>>> =
+    std::sync::Mutex::new(None);
+
+/// Widgets asking for access (the UI shows an Allow / Deny prompt).
+pub fn subscribe_capability_requests() -> futures::channel::mpsc::UnboundedReceiver<CapabilityRequest> {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    if let Ok(mut slot) = CAP_REQUESTS.lock() {
+        *slot = Some(tx);
+    }
+    rx
+}
+
+/// Open a room widget inside the app (Android), asking the person before granting it access.
+pub async fn open_widget(
+    mgr: std::sync::Arc<accord_core::AccountManager>,
+    key: accord_core::RoomKey,
+    widget: accord_core::Widget,
+) -> Result<(), String> {
+    let ask: std::sync::Arc<
+        dyn Fn(String, Vec<String>) -> futures::future::BoxFuture<'static, bool> + Send + Sync,
+    > = std::sync::Arc::new(|widget, capabilities| {
+        Box::pin(async move {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            let sent = CAP_REQUESTS
+                .lock()
+                .ok()
+                .and_then(|s| s.as_ref().map(|s| s.unbounded_send(CapabilityRequest { widget, capabilities, answer: tx }).is_ok()))
+                .unwrap_or(false);
+            sent && rx.await.unwrap_or(false)
+        })
+    });
+    let session = mgr
+        .account(&key.account)
+        .map_err(|e| e.to_string())?
+        .open_widget(&key.room, &widget, ask)
+        .await
+        .map_err(|e| e.to_string())?;
+    run_session(session, false).await
+}
+
+/// Show a widget-API web view (a call, or another widget) and bridge it until it closes.
+async fn run_session(session: accord_core::CallSession, call: bool) -> Result<(), String> {
     let id = NEXT_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let handle = std::sync::Arc::new(session.handle);
     let (ended_tx, mut ended_rx) = tokio::sync::oneshot::channel::<()>();
@@ -434,8 +486,13 @@ pub async fn open_call(
             env.call_static_method(
                 &class,
                 ::jni::jni_str!("start"),
-                ::jni::jni_sig!("(Landroid/app/Activity;JLjava/lang/String;)V"),
-                &[::jni::objects::JValue::Object(&act), ::jni::objects::JValue::Long(id), ::jni::objects::JValue::Object(&url)],
+                ::jni::jni_sig!("(Landroid/app/Activity;JLjava/lang/String;Z)V"),
+                &[
+                    ::jni::objects::JValue::Object(&act),
+                    ::jni::objects::JValue::Long(id),
+                    ::jni::objects::JValue::Object(&url),
+                    ::jni::objects::JValue::Bool(call),
+                ],
             )
             .map_err(|e| {
                 env.exception_clear();
@@ -445,7 +502,7 @@ pub async fn open_call(
         })?;
     }
     #[cfg(not(target_os = "android"))]
-    let _ = (&session.url, video);
+    let _ = (&session.url, call);
     // Driver → Element Call, until the call screen closes.
     loop {
         tokio::select! {

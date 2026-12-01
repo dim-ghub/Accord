@@ -275,6 +275,8 @@ pub struct AppView {
     scanner: Option<Scanner>,
     /// Linking a new device (MSC4108): what to show while it runs.
     link: Option<accord_core::LinkDeviceStep>,
+    /// A widget asking for access, waiting for Allow / Deny.
+    cap_request: Option<crate::os::CapabilityRequest>,
     locked: bool,
     lock_pin: Entity<gpui_kit::component::input::InputState>,
     lock_error: Option<String>,
@@ -406,6 +408,23 @@ impl AppView {
                 }
             } else if this.hidden_since.is_none() {
                 this.hidden_since = Some(std::time::Instant::now());
+            }
+        })
+        .detach();
+
+        // Widgets asking for access to the room.
+        let mut cap_rx = crate::os::subscribe_capability_requests();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(req) = cap_rx.next().await {
+                let alive = this.update(cx, |t, cx| {
+                    if let Some(old) = t.cap_request.replace(req) {
+                        let _ = old.answer.send(false);
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
             }
         })
         .detach();
@@ -790,6 +809,7 @@ impl AppView {
             status_prompt: None,
             scanner: None,
             link: None,
+            cap_request: None,
             locked: false,
             lock_pin: cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx).masked(true)),
             lock_error: None,
@@ -891,6 +911,40 @@ impl AppView {
         .detach();
         self.link = Some(accord_core::LinkDeviceStep::Finishing);
         cx.notify();
+    }
+
+    fn answer_capabilities(&mut self, allow: bool, cx: &mut Context<Self>) {
+        if let Some(req) = self.cap_request.take() {
+            let _ = req.answer.send(allow);
+        }
+        cx.notify();
+    }
+
+    fn render_capabilities(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let req = self.cap_request.as_ref()?;
+        let list = div().id("cap-list").max_h(px(280.)).overflow_y_scroll().flex().flex_col().gap(px(4.)).children(
+            req.capabilities.iter().map(|c| {
+                typo(div().flex().gap(px(8.)).items_start(), TypeRole::BodySmall)
+                    .child(icon("check_small", 16., ON_VAR))
+                    .child(div().flex_1().min_w(px(0.)).child(c.clone()))
+            }),
+        );
+        Some(
+            MaterialDialog::new("widget-capabilities")
+                .modal(true)
+                .width(480.)
+                .icon(sym("widgets"))
+                .headline(format!("Allow {} to…", req.widget))
+                .supporting_text(tr("This widget wants access to the room through your account."))
+                .content(div().px(px(24.)).child(list))
+                .action(MaterialButton::new("cap-deny").variant(ButtonVariant::Text).child(tr("Deny")).on_click(
+                    cx.listener(|this, _, _, cx| this.answer_capabilities(false, cx)),
+                ))
+                .action(MaterialButton::new("cap-allow").variant(ButtonVariant::Filled).child(tr("Allow")).on_click(
+                    cx.listener(|this, _, _, cx| this.answer_capabilities(true, cx)),
+                ))
+                .into_any_element(),
+        )
     }
 
     fn render_link(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -4599,6 +4653,7 @@ impl Render for AppView {
                 )
             })
             .children(self.render_link(cx))
+            .children(self.render_capabilities(cx))
             .children(self.render_scanner(window, cx))
             .when(self.locked, |d| d.child(self.render_lock(cx)))
             .when_some(self.toast.clone(), |d, t| {
