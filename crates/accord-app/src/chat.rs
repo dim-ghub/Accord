@@ -1673,6 +1673,28 @@ impl ChatView {
                     }),
                 )
             })
+            // Double-tap (mobile) / double-click (desktop): edit your own editable message,
+            // otherwise reply. Horizontal swipes stay reserved for the 3-panel navigation, so
+            // there is deliberately no swipe-to-reply. Single taps (links, spoilers, media,
+            // audio controls) are untouched because only the second click of a pair acts.
+            .when(!deleted, |d| {
+                let evc = ev.clone();
+                d.on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
+                        if e.click_count != 2 {
+                            return;
+                        }
+                        if let Some(action) = double_tap_action(evc.is_own(), evc.is_editable(), evc.can_be_replied_to()) {
+                            match action {
+                                DoubleTapAction::Edit => this.start_edit(src, &evc, window, cx),
+                                DoubleTapAction::Reply => this.start_reply(src, &evc, window, cx),
+                            }
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
+            })
             .children(quote)
             .child(body);
         let bubble = div()
@@ -2316,6 +2338,37 @@ impl ChatView {
         src == psrc
             && ev.sender() == p.sender()
             && u64::from(ev.timestamp().0).saturating_sub(u64::from(p.timestamp().0)) < 5 * 60_000
+    }
+}
+
+/// What a double-tap / double-click on a message bubble does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DoubleTapAction {
+    Edit,
+    Reply,
+}
+
+/// Your own editable messages are edited; anything else that accepts replies is replied to.
+fn double_tap_action(own: bool, editable: bool, repliable: bool) -> Option<DoubleTapAction> {
+    if own && editable {
+        Some(DoubleTapAction::Edit)
+    } else if repliable {
+        Some(DoubleTapAction::Reply)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod double_tap_tests {
+    use super::*;
+
+    #[test]
+    fn own_editable_edits_others_reply() {
+        assert_eq!(double_tap_action(true, true, true), Some(DoubleTapAction::Edit));
+        assert_eq!(double_tap_action(true, false, true), Some(DoubleTapAction::Reply));
+        assert_eq!(double_tap_action(false, true, true), Some(DoubleTapAction::Reply));
+        assert_eq!(double_tap_action(false, false, false), None);
     }
 }
 

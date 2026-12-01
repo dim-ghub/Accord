@@ -907,7 +907,28 @@ impl AndroidPlatform {
 // existing `AndroidPlatform` helpers.  Desktop-only methods (menus, dock,
 // file pickers, etc.) are no-ops or return sensible defaults.
 
+/// Android-flavoured gesture feel. GPUI's portable touch recognizer already
+/// accumulates `click_count` for consecutive taps; we match Android's
+/// `ViewConfiguration` double-tap window (300 ms) and a ~24 dp double-tap
+/// slop so `MouseDownEvent::click_count == 2` behaves like a native
+/// double-tap (used by the chat to reply/edit on double-tap).
+pub struct AndroidGestures;
+
+impl gpui::PlatformGestures for AndroidGestures {
+    fn tuning(&self) -> gpui::GestureTuning {
+        gpui::GestureTuning {
+            multi_tap_interval: std::time::Duration::from_millis(300),
+            multi_tap_slop: gpui::px(24.),
+            ..gpui::GestureTuning::default()
+        }
+    }
+}
+
 impl Platform for AndroidPlatform {
+    fn gestures(&self) -> Option<std::rc::Rc<dyn gpui::PlatformGestures>> {
+        Some(std::rc::Rc::new(AndroidGestures))
+    }
+
     fn background_executor(&self) -> BackgroundExecutor {
         let dispatcher: Arc<dyn gpui::PlatformDispatcher> = self.state.lock().dispatcher.clone();
         BackgroundExecutor::new(dispatcher)
@@ -1224,6 +1245,9 @@ impl SharedPlatform {
 /// so the compiler never accidentally picks the inherent method (which may
 /// have a different return type).
 impl Platform for SharedPlatform {
+    fn gestures(&self) -> Option<std::rc::Rc<dyn gpui::PlatformGestures>> {
+        <AndroidPlatform as Platform>::gestures(&self.0)
+    }
     fn background_executor(&self) -> BackgroundExecutor {
         <AndroidPlatform as Platform>::background_executor(&self.0)
     }
