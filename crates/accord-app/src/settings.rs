@@ -25,6 +25,8 @@ pub enum SettingsEvent {
     Close,
     AddAccount,
     Verify(AccountId),
+    /// Sign in a new device by scanning its QR code (Android).
+    LinkDevice(AccountId),
     /// Open a chat (a bridge bot's, after a connection command).
     OpenRoom(accord_core::RoomKey),
 }
@@ -869,18 +871,29 @@ impl SettingsView {
             ));
         }
         let id = self.account;
-        p = p.child(group(
-            Some("Verification"),
-            vec![Row::new("sec-verify", "Verify with another device")
-                .icon("devices")
-                .desc("Compare emojis or scan a QR code")
-                .chevron()
-                .on_click(handler(cx, move |_, _, cx| {
-                    if let Some(id) = id {
-                        cx.emit(SettingsEvent::Verify(id));
-                    }
-                }))],
-        ));
+        let mut verification = vec![Row::new("sec-verify", "Verify with another device")
+            .icon("devices")
+            .desc("Compare emojis or scan a QR code")
+            .chevron()
+            .on_click(handler(cx, move |_, _, cx| {
+                if let Some(id) = id {
+                    cx.emit(SettingsEvent::Verify(id));
+                }
+            }))];
+        if accord_core::CAN_SCAN_QR {
+            verification.push(
+                Row::new("sec-link", "Link new device")
+                    .icon("qr_code_scanner")
+                    .desc("Scan the QR code on a device you're signing in")
+                    .chevron()
+                    .on_click(handler(cx, move |_, _, cx| {
+                        if let Some(id) = id {
+                            cx.emit(SettingsEvent::LinkDevice(id));
+                        }
+                    })),
+            );
+        }
+        p = p.child(group(Some("Verification"), verification));
         let unlock = div()
             .flex()
             .items_center()

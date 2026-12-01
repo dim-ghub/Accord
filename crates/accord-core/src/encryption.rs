@@ -538,3 +538,52 @@ where
         }
     }
 }
+
+/// Where linking a new device (MSC4108) is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkDeviceStep {
+    /// Type this two-digit code on the new device.
+    ShowCheckCode(u8),
+    /// Approve the new sign-in on the account page (opened in the browser).
+    Approve(String),
+    /// Sending the encryption keys to the new device.
+    Finishing,
+}
+
+impl Account {
+    /// Sign in a new device by scanning the QR code it shows (MSC4108): this device grants it
+    /// access, then sends it the cross-signing and backup keys, so it is verified straight away.
+    pub async fn link_new_device(
+        &self,
+        qr: &[u8],
+        steps: tokio::sync::mpsc::UnboundedSender<LinkDeviceStep>,
+    ) -> Result<()> {
+        use futures_util::StreamExt;
+        use matrix_sdk::authentication::oauth::qrcode::{GrantLoginProgress, QrCodeData};
+        let data = QrCodeData::from_bytes(qr).map_err(|e| Error::Invalid(e.to_string()))?;
+        let grant = self.client.oauth().grant_login_with_qr_code().scan(&data);
+        let mut progress = grant.subscribe_to_progress();
+        let watcher = tokio::spawn(async move {
+            while let Some(state) = progress.next().await {
+                match state {
+                    GrantLoginProgress::EstablishingSecureChannel(p) => {
+                        let _ = steps.send(LinkDeviceStep::ShowCheckCode(p.check_code));
+                    }
+                    GrantLoginProgress::WaitingForAuth { verification_uri, continuation_sender } => {
+                        let _ = steps.send(LinkDeviceStep::Approve(verification_uri.to_string()));
+                        // The app opens the page in the browser; carry on waiting for approval.
+                        let _ = continuation_sender.confirm().await;
+                    }
+                    GrantLoginProgress::SyncingSecrets => {
+                        let _ = steps.send(LinkDeviceStep::Finishing);
+                    }
+                    GrantLoginProgress::Done => break,
+                    GrantLoginProgress::Starting => {}
+                }
+            }
+        });
+        let res = grant.await;
+        watcher.abort();
+        res.map_err(|e| Error::Other(e.to_string()))
+    }
+}

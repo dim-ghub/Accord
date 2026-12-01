@@ -16,6 +16,8 @@ use crate::theme::*;
 pub enum LoginEvent {
     Close,
     SignedIn(AccountId),
+    /// Open the camera to scan the other device's sign-in QR code (Android).
+    ScanQr,
 }
 
 #[derive(Clone, PartialEq)]
@@ -30,6 +32,8 @@ enum Step {
     QrShow(Vec<u8>),
     QrCheck,
     QrConfirm(String),
+    /// We scanned the other device's code: type this two-digit code there.
+    QrShowCode(u8),
 }
 
 enum Msg {
@@ -60,6 +64,8 @@ pub struct LoginView {
     qr: bool,
     /// Where the typed check code goes during QR sign-in.
     qr_check_tx: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<u8>>>>,
+    /// The running sign-in task (aborted when switching to scanning a code).
+    flow: Option<tokio::task::AbortHandle>,
     check: Entity<InputState>,
     /// False while the dialog plays its close motion.
     open: bool,
@@ -121,6 +127,7 @@ impl LoginView {
             sso_available: false,
             qr: false,
             qr_check_tx: Default::default(),
+            flow: None,
             check: cx.new(|cx| InputState::new(window, cx)),
             open: true,
         };
@@ -137,7 +144,7 @@ impl LoginView {
         let qr = std::mem::take(&mut self.qr);
         let qr_check_tx = self.qr_check_tx.clone();
         let (mgr, pending, tx) = (self.mgr.clone(), self.pending.clone(), self.tx.clone());
-        self.rt.spawn(async move {
+        let task = self.rt.spawn(async move {
             let res = match (reauth, server) {
                 (Some(id), _) => mgr.begin_reauth(&id).await,
                 (None, Some(s)) => mgr.begin_login(&s).await,
@@ -176,6 +183,60 @@ impl LoginView {
                     let _ = tx.unbounded_send(Msg::Error(e.to_string()));
                 }
             }
+        });
+        self.flow = Some(task.abort_handle());
+    }
+
+    /// The camera read the other device's sign-in code: stop showing ours and sign in with it.
+    pub fn scanned_qr(&mut self, code: Vec<u8>, cx: &mut Context<Self>) {
+        if let Some(flow) = self.flow.take() {
+            flow.abort();
+        }
+        self.error = None;
+        self.step = Step::Working("Connecting to your other device…".into());
+        let (mgr, pending, tx) = (self.mgr.clone(), self.pending.clone(), self.tx.clone());
+        let task = self.rt.spawn(Self::run_qr_scanned(mgr, pending, tx, code));
+        self.flow = Some(task.abort_handle());
+        cx.notify();
+    }
+
+    /// Sign in with a code scanned from a signed-in device.
+    async fn run_qr_scanned(
+        mgr: Arc<AccountManager>,
+        pending: Arc<Mutex<Option<PendingLogin>>>,
+        tx: mpsc::UnboundedSender<Msg>,
+        code: Vec<u8>,
+    ) {
+        let (steps_tx, mut steps_rx) = tokio::sync::mpsc::unbounded_channel();
+        let forward = {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                while let Some(step) = steps_rx.recv().await {
+                    let s = match step {
+                        accord_core::QrLoginStep::ShowCheckCode(c) => Step::QrShowCode(c),
+                        accord_core::QrLoginStep::ConfirmOnOtherDevice(code) => Step::QrConfirm(code),
+                        accord_core::QrLoginStep::Finishing => {
+                            Step::Working("Bringing over your encryption keys…".into())
+                        }
+                        accord_core::QrLoginStep::ShowQr(_) | accord_core::QrLoginStep::EnterCheckCode => continue,
+                    };
+                    let _ = tx.unbounded_send(Msg::Step(s));
+                }
+            })
+        };
+        let run = async {
+            {
+                let guard = pending.lock().await;
+                let p = guard.as_ref().ok_or_else(|| accord_core::Error::Other("login expired".into()))?;
+                p.qr_login_scanned(&code, steps_tx).await?;
+            }
+            Self::finish(mgr, pending).await
+        };
+        let res = run.await;
+        forward.abort();
+        let _ = tx.unbounded_send(match res {
+            Ok(id) => Msg::Done(id),
+            Err(e) => Msg::Error(e.to_string()),
         });
     }
 
@@ -235,6 +296,7 @@ impl LoginView {
                         accord_core::QrLoginStep::Finishing => {
                             Step::Working("Bringing over your encryption keys…".into())
                         }
+                        accord_core::QrLoginStep::ShowCheckCode(c) => Step::QrShowCode(c),
                     };
                     let _ = tx.unbounded_send(Msg::Step(s));
                 }
@@ -550,6 +612,25 @@ impl Render for LoginView {
                         "On a device that's already signed in (Element X: Settings › Link new device), scan this code.",
                     ))
                     .child(div().flex().justify_center().child(qr_image(bytes)));
+                // Or the other way round: scan the code a signed-in device shows.
+                if accord_core::CAN_SCAN_QR {
+                    actions.push(
+                        MaterialButton::new("qr-scan-instead")
+                            .variant(ButtonVariant::Text)
+                            .icon(sym("qr_code_scanner"))
+                            .child(tr("Scan their code instead"))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(LoginEvent::ScanQr)))
+                            .into_any_element(),
+                    );
+                }
+            }
+            Step::QrShowCode(code) => {
+                body = body
+                    .child(
+                        typo(div().text_color(c(ON_VAR)), TypeRole::BodyMedium)
+                            .child(tr("Type this code on your other device:")),
+                    )
+                    .child(div().flex().justify_center().child(typo(div(), TypeRole::DisplayMedium).child(format!("{code:02}"))));
             }
             Step::QrCheck => {
                 body = body

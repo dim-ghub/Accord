@@ -173,6 +173,10 @@ struct VerifyPrompt {
 enum ScanTarget {
     /// Device verification: the code goes to the verification flow.
     Verify(mpsc::UnboundedSender<Vec<u8>>),
+    /// Signing in this device with a code a signed-in device shows (MSC4108).
+    Login(gpui::WeakEntity<LoginView>),
+    /// Signing in a new device for this account by scanning its code (MSC4108).
+    LinkDevice(AccountId),
 }
 
 /// The camera QR scanner (Android): its viewfinder and whether a frame is being decoded.
@@ -269,6 +273,8 @@ pub struct AppView {
     /// last went to the background.
     /// The camera QR scanner, while open.
     scanner: Option<Scanner>,
+    /// Linking a new device (MSC4108): what to show while it runs.
+    link: Option<accord_core::LinkDeviceStep>,
     locked: bool,
     lock_pin: Entity<gpui_kit::component::input::InputState>,
     lock_error: Option<String>,
@@ -783,6 +789,7 @@ impl AppView {
             bridge_prompt: None,
             status_prompt: None,
             scanner: None,
+            link: None,
             locked: false,
             lock_pin: cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx).masked(true)),
             lock_error: None,
@@ -847,6 +854,73 @@ impl AppView {
         cx.notify();
     }
 
+    /// Grant a new device access to `account` from its scanned code, showing the check code
+    /// and opening the approval page as the flow asks.
+    fn link_new_device(&mut self, account: AccountId, code: Vec<u8>, cx: &mut Context<Self>) {
+        let (steps_tx, mut steps_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mgr = self.mgr.clone();
+        let task = on_backend(&self.rt, async move { mgr.account(&account)?.link_new_device(&code, steps_tx).await });
+        cx.spawn(async move |this, cx| {
+            while let Some(step) = steps_rx.recv().await {
+                if let accord_core::LinkDeviceStep::Approve(url) = &step {
+                    crate::os::open_url(url);
+                }
+                if this.update(cx, |t, cx| {
+                    t.link = Some(step);
+                    cx.notify();
+                })
+                .is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |t, cx| {
+                t.link = None;
+                t.toast = Some(match res {
+                    Some(Ok(())) => "Your new device is signed in and verified".into(),
+                    Some(Err(e)) => format!("Couldn't link the device: {e}"),
+                    None => "Couldn't link the device".into(),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+        self.link = Some(accord_core::LinkDeviceStep::Finishing);
+        cx.notify();
+    }
+
+    fn render_link(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use accord_core::LinkDeviceStep;
+        let step = self.link.as_ref()?;
+        let (text, big): (String, Option<String>) = match step {
+            LinkDeviceStep::ShowCheckCode(c) => ("Type this code on your new device:".into(), Some(format!("{c:02}"))),
+            LinkDeviceStep::Approve(_) => ("Approve the new sign-in on the page that opened in your browser.".into(), None),
+            LinkDeviceStep::Finishing => ("Connecting to your new device…".into(), None),
+        };
+        Some(
+            MaterialDialog::new("link-device")
+                .modal(true)
+                .width(420.)
+                .icon(sym("devices"))
+                .headline(tr("Link new device"))
+                .supporting_text(text)
+                .content(div().px(px(24.)).flex().justify_center().children(
+                    big.map(|b| typo(div(), TypeRole::DisplayMedium).child(b)),
+                ))
+                .action(MaterialButton::new("link-hide").variant(ButtonVariant::Text).child(tr("Hide")).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.link = None;
+                        cx.notify();
+                    }),
+                ))
+                .into_any_element(),
+        )
+    }
+
     fn close_scanner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(s) = self.scanner.take() {
             if let Some(img) = s.image {
@@ -865,6 +939,13 @@ impl AppView {
                 if let Some(v) = &mut self.verify {
                     v.stage = VerifyStage::Starting;
                 }
+            }
+            ScanTarget::Login(login) => {
+                let _ = login.update(cx, |l, cx| l.scanned_qr(code, cx));
+            }
+            ScanTarget::LinkDevice(account) => {
+                let account = *account;
+                self.link_new_device(account, code, cx);
             }
         }
         self.close_scanner(window, cx);
@@ -1295,9 +1376,11 @@ impl AppView {
         self.switcher_open = false;
         let (mgr, rt) = (self.mgr.clone(), self.rt.clone());
         let view = cx.new(|cx| LoginView::new(mgr, rt, reauth, window, cx));
-        let sub = cx.subscribe(&view, |this, _, ev: &LoginEvent, cx| {
+        let weak = view.downgrade();
+        let sub = cx.subscribe_in(&view, window, move |this, _, ev: &LoginEvent, window, cx| {
             match ev {
                 LoginEvent::Close => this.close_login(cx),
+                LoginEvent::ScanQr => this.open_scanner(ScanTarget::Login(weak.clone()), window, cx),
                 LoginEvent::SignedIn(id) => {
                     this.close_login(cx);
                     let id = *id;
@@ -2135,6 +2218,7 @@ impl AppView {
                 this.start_verification(*id, None);
                 cx.notify();
             }
+            SettingsEvent::LinkDevice(id) => this.open_scanner(ScanTarget::LinkDevice(*id), window, cx),
         });
         self.switcher_open = false;
         self.settings = Some((view, sub));
@@ -4507,6 +4591,7 @@ impl Render for AppView {
                     ),
                 )
             })
+            .children(self.render_link(cx))
             .children(self.render_scanner(window, cx))
             .when(self.locked, |d| d.child(self.render_lock(cx)))
             .when_some(self.toast.clone(), |d, t| {

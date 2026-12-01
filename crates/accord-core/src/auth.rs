@@ -57,6 +57,8 @@ pub enum QrLoginStep {
     EnterCheckCode,
     /// Approve the sign-in on the other device (it may ask for this code).
     ConfirmOnOtherDevice(String),
+    /// We scanned the other device's code: type this two-digit code on it.
+    ShowCheckCode(u8),
     /// Bringing over encryption keys.
     Finishing,
 }
@@ -286,6 +288,39 @@ impl PendingLogin {
                         }
                         continue;
                     }
+                    LoginProgress::WaitingForToken { user_code } => QrLoginStep::ConfirmOnOtherDevice(user_code),
+                    LoginProgress::SyncingSecrets => QrLoginStep::Finishing,
+                    LoginProgress::Done => break,
+                    LoginProgress::Starting => continue,
+                };
+                let _ = steps.send(step);
+            }
+        });
+        let res = login.await;
+        watcher.abort();
+        res.map_err(|e| Error::Other(e.to_string()))
+    }
+
+    /// Sign in by scanning the QR code a signed-in device shows ("Link new device" in Element X
+    /// or Accord). `qr` is the code's raw bytes. Steps are reported on `steps` (the check code
+    /// to type on the other device, then approving there). Ends signed in, then
+    /// [`crate::AccountManager::finish_login`].
+    pub async fn qr_login_scanned(&self, qr: &[u8], steps: tokio::sync::mpsc::UnboundedSender<QrLoginStep>) -> Result<()> {
+        use futures_util::StreamExt;
+        use matrix_sdk::authentication::oauth::qrcode::{LoginProgress, QrCodeData};
+        if !self.methods.oauth {
+            return Err(Error::Unsupported("QR code sign-in (needs a server with next-gen auth)"));
+        }
+        let data = QrCodeData::from_bytes(qr).map_err(|e| Error::Invalid(e.to_string()))?;
+        let redirect = Url::parse("http://127.0.0.1/").map_err(|e| Error::Other(e.to_string()))?;
+        let registration = self.client_metadata(&redirect).into();
+        let oauth = self.client.oauth();
+        let login = oauth.login_with_qr_code(Some(&registration)).scan(&data);
+        let mut progress = login.subscribe_to_progress();
+        let watcher = tokio::spawn(async move {
+            while let Some(state) = progress.next().await {
+                let step = match state {
+                    LoginProgress::EstablishingSecureChannel(p) => QrLoginStep::ShowCheckCode(p.check_code),
                     LoginProgress::WaitingForToken { user_code } => QrLoginStep::ConfirmOnOtherDevice(user_code),
                     LoginProgress::SyncingSecrets => QrLoginStep::Finishing,
                     LoginProgress::Done => break,
