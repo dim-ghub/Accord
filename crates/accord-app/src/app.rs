@@ -401,6 +401,25 @@ impl AppView {
         })
         .detach();
 
+        // Photos and videos from the camera or photo picker (Android): the open conversation's
+        // pre-send preview.
+        let mut media_rx = crate::os::subscribe_media();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(paths) = media_rx.next().await {
+                let alive = this.update(cx, |t, cx| match &t.chat {
+                    Some(chat) => chat.update(cx, |c, cx| c.stage_files(paths, cx)),
+                    None => {
+                        t.toast = Some("Open a conversation to send these".into());
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         // matrix: / matrix.to links opened from other apps or the command line.
         let mut link_rx = crate::os::subscribe_links();
         cx.spawn_in(window, async move |this, cx| {

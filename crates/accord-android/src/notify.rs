@@ -277,3 +277,23 @@ pub unsafe extern "C" fn Java_dev_accord_SendQueueJob_nativeFlush(
     });
     1
 }
+
+/// `MediaPickerActivity.nativeOnMedia(String json)`: photos / videos to preview and send.
+///
+/// # Safety
+/// Called by the JVM with a valid `json` string reference.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_accord_MediaPickerActivity_nativeOnMedia(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    json: *mut std::ffi::c_void,
+) -> u8 {
+    let raw = json as jni::sys::jobject;
+    let text = gjni::with_env(|env| {
+        let obj = unsafe { JObject::from_raw(env, raw) };
+        Ok(gjni::get_string(env, &obj))
+    })
+    .unwrap_or_default();
+    accord_app::os::deliver_media(&text);
+    1
+}

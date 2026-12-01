@@ -17,7 +17,7 @@ path = "src/main.rs"
 rodio = { version = "0.23", default-features = false, features = ["playback", "recording", "flac", "mp3", "mp4", "vorbis", "wav"] }
 opus = "0.4"
 ogg = "0.9"
-image = { version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 smallvec = "1"
 accord-core = { path = "../accord-core" }
 accord-store = { path = "../accord-store" }
@@ -60,3 +60,6 @@ gpui_mobile = { package = "gpui-pre-mobile", path = "../gpui-mobile", default-fe
 [target.'cfg(all(target_os = "linux", not(target_os = "android")))'.dependencies]
 # Tray icon (StatusNotifierItem over D-Bus), pure Rust.
 ksni = { version = "0.3", default-features = false, features = ["tokio"] }
+
+[dev-dependencies]
+tempfile = "3"

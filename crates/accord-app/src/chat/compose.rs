@@ -18,6 +18,89 @@ use crate::theme::*;
 
 /// Unsent text per room, kept while the app runs.
 static DRAFTS: LazyLock<Mutex<HashMap<RoomKey, String>>> = LazyLock::new(Default::default);
+/// Files waiting in the pre-send preview: each with its quarter turns (pictures only).
+pub(super) struct Staged {
+    pub items: Vec<StagedItem>,
+    /// Send pictures smaller (at most 2048 px, JPEG).
+    pub compress: bool,
+}
+
+pub(super) struct StagedItem {
+    pub path: PathBuf,
+    pub turns: u8,
+}
+
+/// Pictures the preview can rotate and shrink (not GIFs: they would lose their animation).
+pub(super) fn is_still_image(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
+        Some("jpg" | "jpeg" | "png" | "webp")
+    )
+}
+
+/// Apply the preview's edits: rotate by `turns` quarter turns and, with `compress`, fit within
+/// 2048 px and re-encode as JPEG. Returns the file to send (the original when unchanged).
+pub(super) fn prepare_image(path: &std::path::Path, turns: u8, compress: bool) -> Result<PathBuf, String> {
+    let turns = turns % 4;
+    if (turns == 0 && !compress) || !is_still_image(path) {
+        return Ok(path.to_owned());
+    }
+    let img = image::ImageReader::open(path)
+        .map_err(|e| e.to_string())?
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .decode()
+        .map_err(|e| e.to_string())?;
+    let img = match turns {
+        1 => img.rotate90(),
+        2 => img.rotate180(),
+        3 => img.rotate270(),
+        _ => img,
+    };
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("picture");
+    let dir = std::env::temp_dir();
+    if compress {
+        let img = if img.width() > 2048 || img.height() > 2048 {
+            img.resize(2048, 2048, image::imageops::FilterType::Triangle)
+        } else {
+            img
+        };
+        let out = dir.join(format!("{stem}-accord.jpg"));
+        let mut file = std::fs::File::create(&out).map_err(|e| e.to_string())?;
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 85)
+            .encode_image(&img.to_rgb8())
+            .map_err(|e| e.to_string())?;
+        Ok(out)
+    } else {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
+        let out = dir.join(format!("{stem}-accord.{ext}"));
+        img.save(&out).map_err(|e| e.to_string())?;
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod prepare_tests {
+    use super::*;
+
+    #[test]
+    fn rotates_and_compresses() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("wide.png");
+        image::RgbImage::from_pixel(40, 10, image::Rgb([200, 10, 10])).save(&src).unwrap();
+        assert_eq!(prepare_image(&src, 0, false).unwrap(), src);
+        let turned = prepare_image(&src, 1, false).unwrap();
+        let t = image::open(&turned).unwrap();
+        assert_eq!((t.width(), t.height()), (10, 40));
+        let small = prepare_image(&src, 2, true).unwrap();
+        assert_eq!(small.extension().and_then(|e| e.to_str()), Some("jpg"));
+        assert_eq!(image::open(&small).unwrap().width(), 40);
+        let txt = dir.path().join("notes.txt");
+        std::fs::write(&txt, "x").unwrap();
+        assert_eq!(prepare_image(&txt, 1, true).unwrap(), txt);
+    }
+}
+
 /// Recently used emoji, newest first.
 static RECENT_EMOJI: LazyLock<Mutex<Vec<String>>> = LazyLock::new(Default::default);
 
@@ -586,7 +669,7 @@ impl ChatView {
         .into_any_element()
     }
 
-    /// Open the system file picker and send what is chosen.
+    /// Open the system file picker; what is chosen goes to the pre-send preview.
     pub(super) fn pick_files(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
@@ -596,18 +679,213 @@ impl ChatView {
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = this.update(cx, |this, cx| this.send_files(paths, cx));
+                let _ = this.update(cx, |this, cx| this.stage_files(paths, cx));
             }
         })
         .detach();
     }
 
+    /// Show files in the pre-send preview (caption, rotate, compress) before uploading.
+    pub fn stage_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let staged = self.staged.get_or_insert_with(|| Staged { items: Vec::new(), compress: true });
+        staged.items.extend(paths.into_iter().map(|path| StagedItem { path, turns: 0 }));
+        cx.notify();
+    }
+
+    /// Send what is in the preview: edits applied off the UI thread, the caption on the first.
+    pub(super) fn send_staged(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(staged) = self.staged.take() else { return };
+        let caption = self.stage_caption.read(cx).value().trim().to_owned();
+        self.stage_caption.update(cx, |s, cx| s.set_value("", window, cx));
+        let compress = staged.compress;
+        let jobs: Vec<(PathBuf, u8)> = staged.items.into_iter().map(|i| (i.path, i.turns)).collect();
+        let task = self.rt.spawn_blocking(move || {
+            jobs.into_iter()
+                .map(|(p, turns)| prepare_image(&p, turns, compress).unwrap_or(p))
+                .collect::<Vec<PathBuf>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(paths) = task.await else { return };
+            let caption = (!caption.is_empty()).then_some(caption);
+            let items: Vec<(PathBuf, Option<String>)> = paths
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| (p, if i == 0 { caption.clone() } else { None }))
+                .collect();
+            let _ = this.update(cx, |this, cx| this.send_files_captioned(items, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The pre-send preview: thumbnails (rotate / remove), a caption, and "compress pictures".
+    pub(super) fn render_staged(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        use gpui_kit_material::prelude::*;
+        let staged = self.staged.as_ref()?;
+        let n = staged.items.len();
+        let any_image = staged.items.iter().any(|i| is_still_image(&i.path));
+        let tiles = staged.items.iter().enumerate().map(|(ix, item)| {
+            let name = item.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let image = is_still_image(&item.path);
+            let preview = if image {
+                // The picture is turned when sent; the badge says by how much.
+                div()
+                    .size_full()
+                    .relative()
+                    .child(gpui::img(item.path.clone()).size_full().object_fit(gpui::ObjectFit::Cover))
+                    .when(item.turns % 4 != 0, |d| {
+                        d.child(
+                            typo(
+                                div()
+                                    .absolute()
+                                    .bottom(px(4.))
+                                    .left(px(4.))
+                                    .px(px(6.))
+                                    .rounded_full()
+                                    .bg(c(ColorRole::INVERSE_SURFACE))
+                                    .text_color(c(ColorRole::INVERSE_ON_SURFACE)),
+                                TypeRole::LabelSmall,
+                            )
+                            .child(format!("↻ {}°", 90 * (item.turns % 4) as u32)),
+                        )
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.))
+                    .p(px(6.))
+                    .child(icon("description", 28., ON_VAR))
+                    .child(typo(div().truncate().max_w_full(), TypeRole::LabelSmall).child(name.clone()))
+                    .into_any_element()
+            };
+            div()
+                .id(SharedString::from(format!("staged-{ix}")))
+                .relative()
+                .flex_none()
+                .size(px(112.))
+                .rounded(px(16.))
+                .overflow_hidden()
+                .bg(c(SURFACE_HIER))
+                .child(preview)
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(4.))
+                        .right(px(4.))
+                        .flex()
+                        .gap(px(2.))
+                        .when(image, |d| {
+                            d.child(
+                                IconButton::new(SharedString::from(format!("staged-rot-{ix}")), sym("rotate_right"), "Rotate")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(i) = this.staged.as_mut().and_then(|s| s.items.get_mut(ix)) {
+                                            i.turns = (i.turns + 1) % 4;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .child(
+                            IconButton::new(SharedString::from(format!("staged-del-{ix}")), sym("close"), "Remove")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(s) = this.staged.as_mut() {
+                                        if ix < s.items.len() {
+                                            s.items.remove(ix);
+                                        }
+                                        if s.items.is_empty() {
+                                            this.staged = None;
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                )
+        });
+        let compress = staged.compress;
+        Some(
+            MaterialDialog::new("staged-dialog")
+                .modal(true)
+                .width(560.)
+                .headline(if n == 1 { "Send 1 file".to_owned() } else { format!("Send {n} files") })
+                .content(
+                    div()
+                        .px(px(24.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(div().id("staged-strip").flex().gap(px(8.)).overflow_x_scroll().children(tiles))
+                        .child(
+                            TextField::new("staged-caption", &self.stage_caption)
+                                .outlined()
+                                .label(tr("Add a caption"))
+                                .w_full(),
+                        )
+                        .when(any_image, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(typo(div(), TypeRole::BodyMedium).child(tr("Compress pictures")))
+                                    .child(
+                                        MaterialSwitch::new("staged-compress", tr("Compress pictures"))
+                                            .show_label(false)
+                                            .checked(compress)
+                                            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                                if let Some(s) = this.staged.as_mut() {
+                                                    s.compress = *on;
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                        }),
+                )
+                .action(MaterialButton::new("staged-cancel").variant(ButtonVariant::Text).child(tr("Cancel")).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.staged = None;
+                        cx.notify();
+                    }),
+                ))
+                .action(
+                    MaterialButton::new("staged-send")
+                        .variant(ButtonVariant::Filled)
+                        .icon(sym("send"))
+                        .child(tr("Send"))
+                        .on_click(cx.listener(|this, _, window, cx| this.send_staged(window, cx))),
+                )
+                .on_dismiss({
+                    let this = cx.entity().downgrade();
+                    move |_, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.staged = None;
+                            cx.notify();
+                        });
+                    }
+                })
+                .into_any_element(),
+        )
+    }
+
     /// Upload and send files to the room (one message each), showing them while they upload.
     pub(super) fn send_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.send_files_captioned(paths.into_iter().map(|p| (p, None)).collect(), cx);
+    }
+
+    /// Like [`Self::send_files`], each with an optional caption.
+    pub(super) fn send_files_captioned(&mut self, files: Vec<(PathBuf, Option<String>)>, cx: &mut Context<Self>) {
         let src = self.send_target();
         let Some(tl) = self.sources[src].timeline.clone() else { return };
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        for path in paths {
+        for (path, caption) in files {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let tl = tl.clone();
@@ -615,7 +893,7 @@ impl ChatView {
             let (done_tx, done_rx) = futures::channel::oneshot::channel();
             let handle = self.rt.spawn(async move {
                 let res = tl
-                    .send_file_with_progress(&path, None, move |p| {
+                    .send_file_with_progress(&path, caption, move |p| {
                         let _ = ptx.unbounded_send(p);
                     })
                     .await;

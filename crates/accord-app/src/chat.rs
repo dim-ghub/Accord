@@ -291,6 +291,9 @@ pub struct ChatView {
     /// The thread this view shows, if it is a thread panel.
     thread_root: Option<String>,
     attach_open: bool,
+    /// Files in the pre-send preview, and its caption field.
+    staged: Option<compose::Staged>,
+    stage_caption: Entity<InputState>,
     header_menu_open: bool,
     pinned_open: bool,
     files_open: bool,
@@ -400,6 +403,7 @@ impl ChatView {
             _ => {}
         });
         let emoji_query = cx.new(|cx| InputState::new(window, cx));
+        let stage_caption = cx.new(|cx| InputState::new(window, cx));
         let emoji_sub = cx.observe(&emoji_query, |_, _, cx| cx.notify());
 
         // Errors from slash commands come back here.
@@ -708,6 +712,8 @@ impl ChatView {
             thread_root,
             source_view: None,
             attach_open: false,
+            staged: None,
+            stage_caption,
             header_menu_open: false,
             pinned_open: false,
             files_open: false,
@@ -2889,11 +2895,22 @@ impl Render for ChatView {
                 // Attach: files, a poll or a location.
                 let this = cx.entity().downgrade();
                 let (t1, t2, t3) = (this.clone(), this.clone(), this);
+                let mut items = MaterialMenu::new("attach-items").width(200.);
+                if crate::os::HAS_CAMERA {
+                    for (mode, label, ic) in
+                        [("photo", "Take a photo", "photo_camera"), ("video", "Record a video", "videocam"), ("gallery", "Photos & videos", "photo_library")]
+                    {
+                        items = items.item(
+                            MaterialMenuItem::new(tr(label))
+                                .leading(icon(ic, 20., ON_VAR))
+                                .on_click(move |_, _, _| crate::os::pick_media(mode)),
+                        );
+                    }
+                }
                 MenuPopup::new(
                     "attach-menu",
                     IconButton::new("attach", sym("add_circle"), "Attach"),
-                    MaterialMenu::new("attach-items")
-                        .width(200.)
+                    items
                         .item(MaterialMenuItem::new(tr("Files")).leading(icon("attach_file", 20., ON_VAR)).on_click(
                             move |_, _, cx| {
                                 let _ = t1.update(cx, |this, cx| this.pick_files(cx));
@@ -3153,7 +3170,7 @@ impl Render for ChatView {
             // Drop files anywhere on the conversation to send them.
             .drag_over::<gpui::ExternalPaths>(|s, _, _, _| s.bg(c(SURFACE_HIER)))
             .on_drop(
-                cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| this.send_files(paths.paths().to_vec(), cx)),
+                cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| this.stage_files(paths.paths().to_vec(), cx)),
             )
             .child(header)
             .children(self.render_join_requests(cx))
@@ -3167,6 +3184,7 @@ impl Render for ChatView {
             .children(self.render_pinned_list(cx))
             .children(self.render_files(cx))
             .children(self.render_poll_history(cx))
+            .children(self.render_staged(cx))
             .children(self.render_search(cx))
             .children(self.render_lightbox(cx))
             .children(self.render_video_viewer(window, cx))

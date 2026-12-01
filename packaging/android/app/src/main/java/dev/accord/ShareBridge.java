@@ -104,7 +104,7 @@ public final class ShareBridge {
         return last == null ? "shared" : last.replace('/', '_');
     }
 
-    private static File copy(Context ctx, Uri uri, File dir) {
+    static File copy(Context ctx, Uri uri, File dir) {
         ContentResolver cr = ctx.getContentResolver();
         String name = displayName(cr, uri);
         File out = new File(dir, System.currentTimeMillis() + "-" + name);

@@ -340,6 +340,64 @@ pub fn subscribe_network() -> futures::channel::mpsc::UnboundedReceiver<bool> {
     rx
 }
 
+static MEDIA: std::sync::Mutex<Option<futures::channel::mpsc::UnboundedSender<Vec<std::path::PathBuf>>>> =
+    std::sync::Mutex::new(None);
+
+/// Android: whether the camera and photo picker entries are offered.
+pub const HAS_CAMERA: bool = cfg!(target_os = "android");
+
+/// Android: take a photo (`"photo"`) or video (`"video"`) with the camera app, or pick several
+/// from the gallery (`"gallery"`). The files arrive on [`subscribe_media`].
+pub fn pick_media(mode: &str) {
+    #[cfg(target_os = "android")]
+    {
+        use gpui_mobile::android::jni;
+        let res = jni::with_env(|env| {
+            let act = jni::activity(env)?;
+            let class = jni::find_app_class(env, "dev.accord.MediaPickerActivity")?;
+            let m = env.new_string(mode).map_err(|e| e.to_string())?;
+            env.call_static_method(
+                &class,
+                ::jni::jni_str!("start"),
+                ::jni::jni_sig!("(Landroid/app/Activity;Ljava/lang/String;)V"),
+                &[::jni::objects::JValue::Object(&act), ::jni::objects::JValue::Object(&m)],
+            )
+            .map_err(|e| {
+                env.exception_clear();
+                e.to_string()
+            })?;
+            Ok(())
+        });
+        if let Err(e) = res {
+            tracing::warn!("media picker: {e}");
+        }
+    }
+    let _ = mode;
+}
+
+/// Files from the camera or photo picker (a JSON array of paths).
+pub fn deliver_media(json: &str) {
+    let paths: Vec<std::path::PathBuf> = serde_json::from_str::<Vec<String>>(json)
+        .unwrap_or_default()
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .collect();
+    if paths.is_empty() {
+        return;
+    }
+    if let Some(tx) = MEDIA.lock().ok().and_then(|t| t.clone()) {
+        let _ = tx.unbounded_send(paths);
+    }
+}
+
+pub fn subscribe_media() -> futures::channel::mpsc::UnboundedReceiver<Vec<std::path::PathBuf>> {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    if let Ok(mut slot) = MEDIA.lock() {
+        *slot = Some(tx);
+    }
+    rx
+}
+
 #[cfg(test)]
 mod share_tests {
     use super::SharePayload;

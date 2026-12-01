@@ -17,6 +17,13 @@
         <intent>
             <action android:name="org.unifiedpush.android.distributor.REGISTER" />
         </intent>
+        <!-- Camera apps, for taking a photo or video to send. -->
+        <intent>
+            <action android:name="android.media.action.IMAGE_CAPTURE" />
+        </intent>
+        <intent>
+            <action android:name="android.media.action.VIDEO_CAPTURE" />
+        </intent>
     </queries>
 
     <!-- Rendering is wgpu: Vulkan where there is one, else OpenGL ES 3. -->
@@ -102,6 +109,13 @@
                 <action android:name="org.unifiedpush.android.connector.REGISTRATION_FAILED" />
             </intent-filter>
         </receiver>
+
+        <!-- Camera capture and the multi-select photo picker, for the pre-send preview. -->
+        <activity
+            android:name="dev.accord.MediaPickerActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <!-- Storage Access Framework picker for attachments. -->
         <activity
