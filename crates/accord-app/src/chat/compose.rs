@@ -600,11 +600,20 @@ impl ChatView {
 
     fn pick_emoji(&mut self, e: String, window: &mut Window, cx: &mut Context<Self>) {
         note_emoji_used(&e);
+        let phone = crate::theme::is_compact(window);
         match self.emoji_open.take() {
-            Some(EmojiTarget::Composer) => self.input.update(cx, |s, cx| {
-                s.insert(e, window, cx);
-                s.focus(window, cx);
-            }),
+            Some(EmojiTarget::Composer) => {
+                self.input.update(cx, |s, cx| {
+                    s.insert(e, window, cx);
+                    if !phone {
+                        s.focus(window, cx);
+                    }
+                });
+                // On mobile, keep the inline emoji keyboard open so multiple emojis can be tapped.
+                if phone {
+                    self.emoji_open = Some(EmojiTarget::Composer);
+                }
+            }
             Some(EmojiTarget::Reaction(src, item)) => self.toggle_reaction(src, &item, &e),
             None => {}
         }
@@ -635,8 +644,22 @@ impl ChatView {
     }
 
     /// The emoji picker: search, recently used, the nine groups and a skin-tone choice.
-    pub(super) fn render_emoji_picker(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        self.emoji_open.as_ref()?;
+    /// On desktop, floats above the composer; on mobile, renders inline under the composer
+    /// (like Lampcord's keyboard sheet), pushing the chat timeline up.
+    pub(super) fn render_emoji_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let phone = crate::theme::is_compact(window);
+        let open = self.emoji_open.is_some();
+        let inset = if phone { crate::os::safe_area() } else { crate::os::Insets::default() };
+        let panel_h = tween(
+            "mobile-emoji-h",
+            if phone && open { 320. + inset.bottom } else { 0. },
+            MotionToken::DefaultSpatial,
+            window,
+            cx,
+        );
+        if !open && (!phone || panel_h <= 1.0) {
+            return None;
+        }
         let query = self.emoji_query.read(cx).value().to_string();
         // Custom packs: emoji go in the composer; stickers send at once. Not for reactions.
         let custom_ok = matches!(self.emoji_open, Some(EmojiTarget::Composer));
@@ -803,6 +826,60 @@ impl ChatView {
                 cx.notify();
             }))
             .child(TONES[tone_ix].1);
+        if phone {
+            let panel = div()
+                .id("mobile-emoji-sheet")
+                .w_full()
+                .h(px(panel_h.max(0.)))
+                .flex_none()
+                .overflow_hidden()
+                .rounded_t(px(24.))
+                .bg(c(ColorRole::SURFACE_CONTAINER))
+                .px(px(12.))
+                .pt(px(8.))
+                .pb(px(inset.bottom + 8.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                // Top drag-handle pill (matches Lampcord's keyboard sheet).
+                .child(
+                    div()
+                        .w_full()
+                        .pb(px(2.))
+                        .flex()
+                        .justify_center()
+                        .child(div().w(px(36.)).h(px(4.)).rounded_full().bg(c(ON_VAR)).opacity(0.35)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div().flex_1().child(
+                                gpui_kit_material::prelude::TextField::new("emoji-search", &self.emoji_query)
+                                    .label(tr("Search emoji"))
+                                    .w_full(),
+                            ),
+                        )
+                        .child(tone)
+                        .child(
+                            gpui_kit_material::prelude::IconButton::new(
+                                "mobile-emoji-close",
+                                sym("keyboard_hide"),
+                                "Close emoji picker",
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.emoji_open = None;
+                                cx.notify();
+                            })),
+                        ),
+                )
+                .child(grid)
+                .child(tabs);
+            return Some(panel.into_any_element());
+        }
+
         let panel = div()
             .absolute()
             .bottom(px(64.))
@@ -843,7 +920,7 @@ impl ChatView {
             )
             .child(tabs)
             .child(grid);
-        Some(enter_overlay(panel, "emoji-picker", 12.))
+        Some(enter_overlay(panel, "emoji-picker", 12.).into_any_element())
     }
 }
 

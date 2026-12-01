@@ -177,9 +177,9 @@ impl ChatView {
             || self.confirm_delete.is_some()
     }
 
-    /// Close the mobile message action drawer if open.
+    /// Close mobile bottom sheets (message action drawer or inline emoji picker) if open.
     pub fn close_action_sheet(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.action_sheet.take().is_some() {
+        if self.action_sheet.take().is_some() || self.emoji_open.take().is_some() {
             cx.notify();
             true
         } else {
@@ -2721,14 +2721,22 @@ impl Render for ChatView {
                         .on_click(cx.listener(|this, _, _, cx| this.start_recording(cx))),
                 )
             })
-            .child(IconButton::new("emoji", sym("mood"), "Emoji").on_click(cx.listener(|this, _, window, cx| {
-                if this.emoji_open.is_some() {
-                    this.emoji_open = None;
-                    cx.notify();
-                } else {
-                    this.open_emoji(EmojiTarget::Composer, window, cx);
-                }
-            })));
+            .child(
+                IconButton::new(
+                    "emoji",
+                    sym(if compact && self.emoji_open.is_some() { "keyboard" } else { "mood" }),
+                    "Emoji",
+                )
+                .selected(self.emoji_open.is_some())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.emoji_open.is_some() {
+                        this.emoji_open = None;
+                        cx.notify();
+                    } else {
+                        this.open_emoji(EmojiTarget::Composer, window, cx);
+                    }
+                })),
+            );
         // Files on their way up, and the composer's notice line.
         let uploads = (!self.uploads.is_empty()).then(|| {
             div().mx(px(12.)).mb(px(6.)).flex().flex_wrap().gap(px(6.)).children(self.uploads.iter().map(|u| {
@@ -2886,9 +2894,10 @@ impl Render for ChatView {
             .overflow_hidden()
             .child(div().relative().left(px(8. + (1. - shown) * SEND)).opacity(fade).child(send));
 
+        let emoji_open = self.emoji_open.is_some();
         let composer = div()
             .mx(px(8.))
-            .mb(px(if compact { inset.bottom + 8. } else { 8. }))
+            .mb(px(if compact && !emoji_open { inset.bottom + 8. } else { 8. }))
             .flex()
             .items_end()
             .child(field)
@@ -2938,7 +2947,7 @@ impl Render for ChatView {
             .children(has_pinned.then(|| self.render_pinned(cx)).flatten())
             .child(body)
             .child(composer)
-            .children(self.render_emoji_picker(cx))
+            .children(self.render_emoji_picker(window, cx))
             .children(confirm)
             .children(self.render_source(cx))
             .children(self.render_drafts(cx))
