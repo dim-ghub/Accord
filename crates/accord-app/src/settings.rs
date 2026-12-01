@@ -115,6 +115,8 @@ pub struct SettingsView {
     search: Entity<InputState>,
     /// Filters the Keyboard Shortcuts reference page.
     shortcuts_search: Entity<InputState>,
+    /// Cached storage & cache disk usage breakdown (computed on demand / after clear).
+    storage: Option<StorageBreakdown>,
     /// On compact/phone screens, whether we've drilled into a section detail page.
     mobile_detail: bool,
     /// Lampcord Phoenix push/pop transition progress for mobile settings (entering_detail, start).
@@ -169,6 +171,7 @@ impl SettingsView {
             policy_list_input: cx.new(|cx| InputState::new(window, cx).placeholder(tr("#list:server or !room:server"))),
             search: cx.new(|cx| InputState::new(window, cx).placeholder(tr("Search settings"))),
             shortcuts_search: cx.new(|cx| InputState::new(window, cx).placeholder(tr("Filter shortcuts"))),
+            storage: None,
             mobile_detail: false,
             detail_anim: None,
             mgr,
@@ -1932,19 +1935,136 @@ impl SettingsView {
                             ),
                     ),
             );
+        let storage = self
+            .storage
+            .clone()
+            .unwrap_or_else(|| StorageBreakdown::measure(&self.mgr.config().paths));
+        let dnd = self.mgr.notifications().do_not_disturb();
+        let sounds = Prefs::get(cx).notification_sounds;
+        let online = crate::os::network_online();
+        let active_accounts = self
+            .accounts
+            .iter()
+            .filter(|a| matches!(a.state, accord_core::AccountState::Syncing))
+            .count();
+        let total_accounts = self.accounts.len();
+        let push_info = crate::os::push_distributor();
+        let diag_rows: Vec<Seg> = vec![
+            Row::new("diag-dnd", "Do not disturb")
+                .icon(if dnd { "notifications_off" } else { "notifications_active" })
+                .desc(if dnd {
+                    "Currently ON — all desktop notifications are suppressed"
+                } else {
+                    "Off — notifications are allowed"
+                })
+                .trailing_text(if dnd { "Muted" } else { "OK" })
+                .plain(),
+            Row::new("diag-net", "Network & sync")
+                .icon(if online && active_accounts > 0 { "cloud_done" } else { "cloud_off" })
+                .desc(format!(
+                    "{} · {active_accounts}/{total_accounts} account(s) syncing · sounds {}",
+                    if online { "Online" } else { "Offline" },
+                    if sounds { "on" } else { "off" }
+                ))
+                .trailing_text(if online && active_accounts == total_accounts && total_accounts > 0 {
+                    "OK"
+                } else {
+                    "Check"
+                })
+                .plain(),
+            Row::new("diag-push", "Push delivery")
+                .icon("cloud_sync")
+                .desc(match &push_info {
+                    Some(d) if !d.is_empty() => format!("UnifiedPush distributor: {d}"),
+                    Some(_) => "No UnifiedPush distributor registered (background push off)".into(),
+                    None => "Desktop foreground/tray sync active".into(),
+                })
+                .trailing_text(match &push_info {
+                    Some(d) if d.is_empty() => "Off",
+                    _ => "OK",
+                })
+                .plain(),
+        ];
+
+        let storage_rows: Vec<Seg> = vec![
+            Row::new("stor-media", "Media cache")
+                .icon("photo_library")
+                .desc("Downloaded images, thumbnails and attachments (re-downloaded on demand)")
+                .trailing_text(fmt_bytes(storage.media_bytes))
+                .on_click(handler(cx, |this, _, cx| {
+                    let removed = clear_media_cache(&this.mgr.config().paths);
+                    this.storage = Some(StorageBreakdown::measure(&this.mgr.config().paths));
+                    this.notice = Some(if removed > 0 {
+                        "Media cache cleared".into()
+                    } else {
+                        "Media cache is already empty".into()
+                    });
+                    cx.notify();
+                })),
+            Row::new("stor-db", "Crypto & SQLite store")
+                .icon("storage")
+                .desc("Encrypted room keys, sync state and message databases")
+                .trailing_text(fmt_bytes(storage.store_bytes))
+                .plain(),
+            Row::new("stor-temp", "Temp files & logs")
+                .icon("cleaning_services")
+                .desc("Temporary uploads, share staging and diagnostic logs (click to clear)")
+                .trailing_text(fmt_bytes(storage.temp_bytes))
+                .on_click(handler(cx, |this, _, cx| {
+                    let removed = clear_temp_and_logs(&this.mgr.config().paths);
+                    this.storage = Some(StorageBreakdown::measure(&this.mgr.config().paths));
+                    this.notice = Some(if removed > 0 {
+                        "Temp files & logs cleared".into()
+                    } else {
+                        "Nothing to clear".into()
+                    });
+                    cx.notify();
+                })),
+            Row::new("stor-refresh", "Refresh storage usage")
+                .icon("refresh")
+                .desc(format!("Total Accord disk usage: {}", fmt_bytes(storage.total_bytes())))
+                .on_click(handler(cx, |this, _, cx| {
+                    this.storage = Some(StorageBreakdown::measure(&this.mgr.config().paths));
+                    this.notice = Some("Storage usage refreshed".into());
+                    cx.notify();
+                })),
+        ];
+
         page()
             .child(group(None, vec![Box::new(move |corners| shape(header, corners).into_any_element())]))
+            .child(group(Some("Storage & cache"), storage_rows))
+            .child(group(Some("Notification troubleshooter"), diag_rows))
             .child(group(
-                Some("Help & data"),
+                Some("Help & diagnostics"),
                 vec![
+                    Row::new("about-export-logs", "Export redacted debug logs")
+                        .icon("file_download")
+                        .desc("Saves diagnostics with tokens, passwords and keys stripped")
+                        .chevron()
+                        .on_click(handler(cx, |this, _, cx| {
+                            let paths = &this.mgr.config().paths;
+                            match export_redacted_logs(paths, this.accounts.len(), this.mgr.notifications().do_not_disturb()) {
+                                Ok(out_path) => {
+                                    this.storage = Some(StorageBreakdown::measure(paths));
+                                    this.notice = Some(format!("Exported redacted log to {}", out_path.display()));
+                                    if let Some(parent) = out_path.parent() {
+                                        crate::os::open_path(parent);
+                                    }
+                                }
+                                Err(e) => {
+                                    this.notice = Some(format!("Couldn't export logs: {e}"));
+                                }
+                            }
+                            cx.notify();
+                        })),
                     Row::new("about-bug", "Report a bug")
                         .icon("bug_report")
                         .desc("Opens a new issue on GitHub")
                         .chevron()
                         .on_click(Rc::new(|_, cx| cx.open_url("https://github.com/dim-ghub/Accord/issues/new"))),
-                    Row::new("about-logs", "Open logs")
+                    Row::new("about-logs", "Open logs folder")
                         .icon("description")
-                        .desc("Worth attaching to a bug report")
+                        .desc("Raw local log directory")
                         .chevron()
                         .on_click(Rc::new(move |_, _| {
                             let _ = std::fs::create_dir_all(&logs);
@@ -1956,26 +2076,6 @@ impl SettingsView {
                         .chevron()
                         .on_click(Rc::new(move |_, _| {
                             crate::os::open_path(&data);
-                        })),
-                    Row::new("about-cache", "Clear image cache")
-                        .icon("cleaning_services")
-                        .desc("Images download again when they're next shown")
-                        .on_click(handler(cx, |this, _, cx| {
-                            let cache = this.mgr.config().paths.cache.clone();
-                            let removed = std::fs::read_dir(&cache)
-                                .map(|dir| {
-                                    dir.flatten()
-                                        .filter(|e| e.path().join("media").exists())
-                                        .filter_map(|e| std::fs::remove_dir_all(e.path().join("media")).ok())
-                                        .count()
-                                })
-                                .unwrap_or(0);
-                            this.notice = Some(if removed > 0 {
-                                "Image cache cleared".into()
-                            } else {
-                                "Nothing to clear".into()
-                            });
-                            cx.notify();
                         })),
                 ],
             ))
@@ -2849,5 +2949,260 @@ impl Render for SettingsView {
             )
             .children(key_dialog)
             .children(confirm)
+    }
+}
+
+/// Disk usage split into Media cache, Crypto/SQLite stores, and Temp/log files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct StorageBreakdown {
+    media_bytes: u64,
+    store_bytes: u64,
+    temp_bytes: u64,
+}
+
+impl StorageBreakdown {
+    fn total_bytes(&self) -> u64 {
+        self.media_bytes.saturating_add(self.store_bytes).saturating_add(self.temp_bytes)
+    }
+
+    fn measure(paths: &accord_core::Paths) -> Self {
+        let mut out = Self::default();
+        // Media caches under <cache>/*/media or <cache>/media.
+        if let Ok(entries) = std::fs::read_dir(&paths.cache) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.file_name().and_then(|n| n.to_str()) == Some("media") {
+                    out.media_bytes += dir_size(&p);
+                } else if p.is_dir() {
+                    let media = p.join("media");
+                    if media.exists() {
+                        out.media_bytes += dir_size(&media);
+                    }
+                    // Remaining files under cache count as temp unless SQLite store.
+                    out.temp_bytes += dir_size_excluding(&p, &media);
+                } else if let Ok(m) = e.metadata() {
+                    out.temp_bytes += m.len();
+                }
+            }
+        }
+        // Logs directory counts toward temp/logs.
+        let logs = paths.log_dir();
+        if logs.exists() && !logs.starts_with(&paths.cache) {
+            out.temp_bytes += dir_size(&logs);
+        }
+        // Data directory (excluding logs) is the crypto/SQLite store & account state.
+        out.store_bytes = dir_size_excluding(&paths.data, &logs);
+        out
+    }
+}
+
+fn dir_size(path: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(path) else { return 0 };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            total = total.saturating_add(dir_size(&p));
+        } else if let Ok(m) = e.metadata() {
+            total = total.saturating_add(m.len());
+        }
+    }
+    total
+}
+
+fn dir_size_excluding(path: &std::path::Path, exclude: &std::path::Path) -> u64 {
+    if path == exclude {
+        return 0;
+    }
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(path) else { return 0 };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p == exclude {
+            continue;
+        }
+        if p.is_dir() {
+            total = total.saturating_add(dir_size_excluding(&p, exclude));
+        } else if let Ok(m) = e.metadata() {
+            total = total.saturating_add(m.len());
+        }
+    }
+    total
+}
+
+fn fmt_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn clear_media_cache(paths: &accord_core::Paths) -> usize {
+    let mut removed = 0usize;
+    if let Ok(entries) = std::fs::read_dir(&paths.cache) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.file_name().and_then(|n| n.to_str()) == Some("media") {
+                if std::fs::remove_dir_all(&p).is_ok() {
+                    removed += 1;
+                }
+            } else if p.join("media").exists() && std::fs::remove_dir_all(p.join("media")).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+fn clear_temp_and_logs(paths: &accord_core::Paths) -> usize {
+    let mut removed = 0usize;
+    let logs = paths.log_dir();
+    if let Ok(entries) = std::fs::read_dir(&logs) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let ok = if p.is_dir() { std::fs::remove_dir_all(&p).is_ok() } else { std::fs::remove_file(&p).is_ok() };
+            if ok {
+                removed += 1;
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&paths.cache) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if name == "media" {
+                continue;
+            }
+            if p.is_file() && std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Strip Matrix access/refresh tokens, Bearer headers, passwords, and secrets from debug logs.
+fn redact_debug_log(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for line in input.lines() {
+        let mut clean = line.to_owned();
+        for prefix in [
+            "syt_",
+            "syr_",
+            "mda_",
+            "Bearer ",
+            "access_token=",
+            "access_token\":\"",
+            "refresh_token=",
+            "refresh_token\":\"",
+            "password=",
+            "password\":\"",
+        ] {
+            while let Some(idx) = clean.find(prefix) {
+                let start = idx + prefix.len();
+                let end = clean[start..]
+                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '&' | ',' | '}' | ')'))
+                    .map(|off| start + off)
+                    .unwrap_or(clean.len());
+                if clean[start..end].starts_with("[REDACTED]") {
+                    break;
+                }
+                clean.replace_range(start..end, "[REDACTED]");
+            }
+        }
+        out.push_str(&clean);
+        out.push('\n');
+    }
+    out
+}
+
+fn export_redacted_logs(
+    paths: &accord_core::Paths,
+    accounts: usize,
+    dnd: bool,
+) -> std::io::Result<std::path::PathBuf> {
+    let logs_dir = paths.log_dir();
+    std::fs::create_dir_all(&logs_dir)?;
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let out_path = logs_dir.join(format!("accord-debug-redacted-{ts}.log"));
+    let storage = StorageBreakdown::measure(paths);
+
+    let mut report = format!(
+        "Accord Debug Diagnostics (redacted)\n\
+         Version: {}\n\
+         OS/Arch: {}/{}\n\
+         Accounts: {accounts}\n\
+         Do Not Disturb: {dnd}\n\
+         Online: {}\n\
+         Storage: total={} (media={}, store={}, temp={})\n\
+         ----------------------------------------\n",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        crate::os::network_online(),
+        fmt_bytes(storage.total_bytes()),
+        fmt_bytes(storage.media_bytes),
+        fmt_bytes(storage.store_bytes),
+        fmt_bytes(storage.temp_bytes),
+    );
+
+    if let Ok(entries) = std::fs::read_dir(&logs_dir) {
+        let mut files: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p != &out_path
+                    && !p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("accord-debug-redacted-"))
+            })
+            .collect();
+        files.sort();
+        for f in files.into_iter().rev().take(3) {
+            if let Ok(raw) = std::fs::read_to_string(&f) {
+                let tail = if raw.len() > 65_536 { &raw[raw.len() - 65_536..] } else { &raw };
+                report.push_str(&format!("\n=== {} ===\n", f.file_name().and_then(|n| n.to_str()).unwrap_or("log")));
+                report.push_str(&redact_debug_log(tail));
+            }
+        }
+    }
+    std::fs::write(&out_path, report)?;
+    Ok(out_path)
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::{fmt_bytes, redact_debug_log};
+
+    #[test]
+    fn redacts_tokens_and_passwords() {
+        let raw = "Authorization: Bearer secret_jwt_123\n\
+                   token=syt_YWJjMTIz_xyz_456&ok=1\n\
+                   {\"access_token\":\"abc999\",\"password\":\"hunter2\"}";
+        let red = redact_debug_log(raw);
+        assert!(!red.contains("secret_jwt_123"));
+        assert!(!red.contains("YWJjMTIz"));
+        assert!(!red.contains("abc999"));
+        assert!(!red.contains("hunter2"));
+        assert!(red.contains("[REDACTED]"));
+        assert!(red.contains("&ok=1"));
+    }
+
+    #[test]
+    fn formats_byte_sizes() {
+        assert_eq!(fmt_bytes(512), "512 B");
+        assert_eq!(fmt_bytes(2048), "2 KB");
+        assert_eq!(fmt_bytes(5 * 1024 * 1024), "5.0 MB");
     }
 }
