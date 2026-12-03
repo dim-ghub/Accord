@@ -1161,7 +1161,7 @@ impl ChatView {
         for (ix, s) in self.sources.iter().enumerate() {
             all.extend(accord_core::RoomTimeline::polls(s.items.iter()).into_iter().map(|p| (ix, p)));
         }
-        all.sort_by(|a, b| b.1.timestamp.cmp(&a.1.timestamp));
+        all.sort_by_key(|p| std::cmp::Reverse(p.1.timestamp));
         let (active, ended): (Vec<_>, Vec<_>) = all.into_iter().partition(|(_, p)| !p.ended);
         let (n_active, n_ended) = (active.len(), ended.len());
         let shown = if show_ended { ended } else { active };
@@ -1370,6 +1370,7 @@ impl ChatView {
             }
         };
         Some(
+            crate::theme::enter_overlay(
             div()
                 .id("doc-viewer")
                 .absolute()
@@ -1398,8 +1399,11 @@ impl ChatView {
                             })),
                         ),
                 )
-                .child(div().id("doc-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().child(body))
-                .into_any_element(),
+                .child(div().id("doc-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().child(body)),
+                "doc-viewer-in",
+                16.,
+            )
+            .into_any_element(),
         )
     }
 }

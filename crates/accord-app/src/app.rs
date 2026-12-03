@@ -232,6 +232,8 @@ pub struct AppView {
     confirm_leave: Option<RoomSummary>,
     /// Mobile long-press bottom drawer for spaces and rooms/channels.
     app_sheet: Option<(AppSheet, std::time::Instant)>,
+    /// When the bottom drawer was dismissed (it slides away before it is dropped).
+    app_sheet_closing: Option<std::time::Instant>,
     filter: RoomFilter,
     /// The room list's filter menu is open.
     filter_open: bool,
@@ -307,6 +309,8 @@ pub struct AppView {
     /// `0.0` = fully open, `1.0` = offscreen bottom.
     settings_spring: SpringAnim,
     settings_closing: bool,
+    /// When the desktop Settings dialog started fading out (it is dropped once it has gone).
+    settings_fade: Option<std::time::Instant>,
     /// Live Android predictive back gesture progress (0.0..=1.0) and edge (0=left, 1=right).
     back_progress: f32,
     back_edge: i32,
@@ -617,7 +621,12 @@ impl AppView {
                         break;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                // Events were dropped: catch up on everything rather than miss a change.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if this.update(cx, |t, cx| t.refresh(cx)).is_err() {
+                        break;
+                    }
+                }
                 Err(_) => break,
             }
         })
@@ -819,6 +828,7 @@ impl AppView {
             panel_hover: false,
             confirm_leave: None,
             app_sheet: None,
+            app_sheet_closing: None,
             filter: RoomFilter::All,
             filter_open: false,
             focus,
@@ -866,6 +876,7 @@ impl AppView {
             panel_drag_base: 0.0,
             settings_spring: SpringAnim::new(1.0, 0.78, 300.0),
             settings_closing: false,
+            settings_fade: None,
             back_progress: 0.0,
             back_edge: 0,
             swipe_dx: 0.0,
@@ -1108,7 +1119,7 @@ impl AppView {
             (None, None) => LoadingIndicator::new("scanner-loading", "Starting the camera").into_any_element(),
         };
         Some(
-            gpui::deferred(
+            gpui::deferred(enter_overlay(
                 div()
                     .id("qr-scanner")
                     .absolute()
@@ -1129,7 +1140,9 @@ impl AppView {
                             .child(tr("Cancel"))
                             .on_click(cx.listener(|this, _, window, cx| this.close_scanner(window, cx))),
                     ),
-            )
+                "qr-scanner-in",
+                0.,
+            ))
             .with_priority(90)
             .into_any_element(),
         )
@@ -1252,6 +1265,22 @@ impl AppView {
         self.accounts = self.mgr.summaries();
         if self.demo && self.accounts.is_empty() {
             self.accounts = crate::demo::ACCOUNTS.get().cloned().unwrap_or_default();
+        }
+        // Whatever belonged to an account that has been removed closes with it.
+        if !self.demo {
+            let gone = |k: &RoomKey| !self.accounts.iter().any(|a| a.meta.id == k.account);
+            let stale: Vec<RoomKey> = [self.room.clone(), self.info.as_ref().map(|(v, _)| v.read(cx).room().clone())]
+                .into_iter()
+                .flatten()
+                .chain(match &self.server {
+                    Server::Space(k) => Some(k.clone()),
+                    _ => None,
+                })
+                .filter(|k| gone(k))
+                .collect();
+            for k in stale {
+                self.forget_room(&k, cx);
+            }
         }
         self.fetch_own_statuses(cx);
         let inbox = self.mgr.inbox();
@@ -1483,6 +1512,36 @@ impl AppView {
             MobilePanel::Center => 0.0,
             MobilePanel::End => -panel_w,
         }
+    }
+
+    /// A room (or space) is gone for this app: left, or its account removed. Close it if it is
+    /// open, with its side panels, step off it if it is the space being viewed, and don't
+    /// reopen it at the next start.
+    fn forget_room(&mut self, key: &RoomKey, cx: &mut Context<Self>) {
+        if self.room.as_ref() == Some(key) {
+            self.room = None;
+            self.chat = None;
+            self.thread = None;
+            self.mobile_panel = MobilePanel::Start;
+            self.panel_dragging = false;
+        }
+        if self.info.as_ref().is_some_and(|(v, _)| v.read(cx).room() == key) {
+            self.info = None;
+            if self.mobile_panel == MobilePanel::End {
+                self.mobile_panel = if self.room.is_some() { MobilePanel::Center } else { MobilePanel::Start };
+            }
+        }
+        if self.server == Server::Space(key.clone()) {
+            self.select_server(Server::Home, cx);
+        }
+        if !self.demo {
+            let prefs = cx.global_mut::<crate::prefs::Prefs>();
+            if prefs.last_room.as_deref() == Some(encode_room_key(key).as_str()) {
+                prefs.last_room = None;
+                prefs.save();
+            }
+        }
+        cx.notify();
     }
 
     fn set_mobile_panel(&mut self, panel: MobilePanel, window: &Window, cx: &mut Context<Self>) {
@@ -2187,18 +2246,38 @@ impl AppView {
             || self.bridge_prompt.is_some()
             || self.status_prompt.is_some()
             || self.confirm_leave.is_some()
-            || self.app_sheet.is_some()
+            || self.app_sheet_open()
             || self.verify_open
             || self.mobile_panel != MobilePanel::Start
     }
 
+    fn open_app_sheet(&mut self, sheet: AppSheet) {
+        self.app_sheet = Some((sheet, std::time::Instant::now()));
+        self.app_sheet_closing = None;
+    }
+
+    fn app_sheet_open(&self) -> bool {
+        self.app_sheet.is_some() && self.app_sheet_closing.is_none()
+    }
+
+    /// Start the bottom drawer sliding away; true if one was open.
+    fn dismiss_app_sheet(&mut self) -> bool {
+        let open = self.app_sheet_open();
+        if open {
+            self.app_sheet_closing = Some(std::time::Instant::now());
+        }
+        open
+    }
+
     fn close_settings(&mut self, compact: bool, cx: &mut Context<Self>) {
-        if compact && self.settings.is_some() {
-            self.settings_closing = true;
+        if self.settings.is_none() || self.settings_closing {
+            return;
+        }
+        self.settings_closing = true;
+        if compact {
             self.settings_spring.set_target(1.0);
         } else {
-            self.settings = None;
-            self.settings_closing = false;
+            self.settings_fade = Some(std::time::Instant::now());
         }
         self.refresh(cx);
     }
@@ -2217,7 +2296,7 @@ impl AppView {
             true
         } else if self.chat.as_ref().is_some_and(|c| c.update(cx, |c, cx| c.close_action_sheet(cx))) {
             true
-        } else if self.app_sheet.take().is_some()
+        } else if self.dismiss_app_sheet()
             || self.confirm_leave.take().is_some()
             || self.bridge_prompt.take().is_some()
             || self.status_prompt.take().is_some()
@@ -2259,7 +2338,7 @@ impl AppView {
             || self.verify_open
             || self.quick.is_some()
             || self.confirm_leave.is_some()
-            || self.app_sheet.is_some()
+            || self.app_sheet_open()
             || self.bridge_prompt.is_some()
         {
             self.swipe_dx = 0.0;
@@ -2411,6 +2490,7 @@ impl AppView {
         self.switcher_open = false;
         self.settings = Some((view, sub));
         self.settings_closing = false;
+        self.settings_fade = None;
         if compact {
             self.settings_spring.snap(1.0);
             self.settings_spring.set_target(0.0);
@@ -3075,7 +3155,7 @@ impl AppView {
                     |this, _, cx| this.select_server(Server::Home, cx),
                     mobile_sheet.then(|| {
                         Box::new(|this: &mut Self, _: &mut Window, _: &mut Context<Self>| {
-                            this.app_sheet = Some((AppSheet::Home, std::time::Instant::now()));
+                            this.open_app_sheet(AppSheet::Home);
                         }) as Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>
                     }),
                     window,
@@ -3128,7 +3208,7 @@ impl AppView {
                     move |this, _, cx| this.select_server(Server::Bridge(proto.clone()), cx),
                     mobile_sheet.then(|| {
                         Box::new(move |this: &mut Self, _: &mut Window, _: &mut Context<Self>| {
-                            this.app_sheet = Some((AppSheet::Bridge(bridge_entry.clone()), std::time::Instant::now()));
+                            this.open_app_sheet(AppSheet::Bridge(bridge_entry.clone()));
                         }) as Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>
                     }),
                     window,
@@ -3163,7 +3243,7 @@ impl AppView {
                 move |this, _, cx| this.select_server(Server::Space(key.clone()), cx),
                 mobile_sheet.then(|| {
                     Box::new(move |this: &mut Self, _: &mut Window, _: &mut Context<Self>| {
-                        this.app_sheet = Some((AppSheet::Space(space_entry.clone()), std::time::Instant::now()));
+                        this.open_app_sheet(AppSheet::Space(space_entry.clone()));
                     }) as Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>
                 }),
                 window,
@@ -3337,7 +3417,7 @@ impl AppView {
                 .id(SharedString::from(format!("room-hold-{}", r.key)))
                 .relative()
                 .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, _, _, cx| {
-                    this.app_sheet = Some((AppSheet::Room(room_summary.clone()), std::time::Instant::now()));
+                    this.open_app_sheet(AppSheet::Room(room_summary.clone()));
                     cx.stop_propagation();
                     cx.notify();
                 }))
@@ -3581,16 +3661,9 @@ impl AppView {
     fn render_app_sheet(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         use accord_core::RoomNotificationMode as Mode;
         let (sheet, opened_at) = self.app_sheet.as_ref()?;
-
-        let raw_t = (opened_at.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
-        let t = if raw_t < 1.0 {
-            window.request_animation_frame();
-            1.0 - (1.0 - raw_t).powi(3)
-        } else {
-            1.0
-        };
+        let t = crate::theme::sheet_progress(*opened_at, self.app_sheet_closing, window);
         let scrim_a = ((0.45 * t).clamp(0.0, 1.0) * 255.0) as u32;
-        let slide_y = (1.0 - t) * 320.0;
+        let slide_y = (1.0 - t) * (f32::from(window.viewport_size().height) * 0.85).max(320.0);
         let inset = crate::os::safe_area();
 
         type SheetAction = (
@@ -3783,8 +3856,10 @@ impl AppView {
                             .gap(px(4.))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.dismiss_app_sheet() {
+                                    return;
+                                }
                                 run_room_action(&this.mgr, &this.rt, k.clone(), RoomAction::Notify(m));
-                                this.app_sheet = None;
                                 cx.notify();
                             }))
                             .child(icon(ic, 20., if active { ON_PRIMARY_CONT } else { ON_VAR }))
@@ -3937,7 +4012,9 @@ impl AppView {
                     .gap(px(14.))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.app_sheet = None;
+                        if !this.dismiss_app_sheet() {
+                            return;
+                        }
                         handler(this, window, cx);
                         cx.notify();
                     }))
@@ -3951,12 +4028,14 @@ impl AppView {
                 .id("app-sheet-scrim")
                 .absolute()
                 .inset_0()
+                // Nothing under the drawer reacts to the pointer while it is up.
+                .occlude()
                 .bg(gpui::rgba(scrim_a))
                 .flex()
                 .flex_col()
                 .justify_end()
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
-                    this.app_sheet = None;
+                    this.dismiss_app_sheet();
                     cx.notify();
                 }))
                 .child(
@@ -4978,6 +5057,19 @@ impl Render for AppView {
             self.open_room(key, window, cx);
         }
         self.sync_panel_list();
+        // A phone-sized close interrupted by the window growing: finish it as a fade instead.
+        if self.settings_closing && self.settings_fade.is_none() && !crate::theme::is_compact(window) {
+            self.settings_fade = Some(std::time::Instant::now());
+        }
+        if self.settings_fade.is_some_and(|t| t.elapsed() >= SETTINGS_FADE) {
+            self.settings = None;
+            self.settings_closing = false;
+            self.settings_fade = None;
+        }
+        if crate::theme::sheet_gone(self.app_sheet_closing) {
+            self.app_sheet = None;
+            self.app_sheet_closing = None;
+        }
         // A newly opened conversation (or the empty state) fades and rises into the card.
         let phone = crate::theme::is_compact(window);
         let main = match (&self.chat, &self.room) {
@@ -5282,6 +5374,13 @@ impl Render for AppView {
                         .with_priority(10),
                     )
                 } else {
+                    // Fading out after closing: the dialog sinks a little as it goes.
+                    let out = self.settings_fade.map_or(0., |t| {
+                        window.request_animation_frame();
+                        let x = (t.elapsed().as_secs_f32() / SETTINGS_FADE.as_secs_f32()).clamp(0., 1.);
+                        x * x
+                    });
+                    let scrim = (f32::from(0x52u8) * (1. - out)) as u32;
                     d.child(
                         gpui::deferred(
                             div()
@@ -5290,17 +5389,17 @@ impl Render for AppView {
                                 .inset_0()
                                 // Nothing under the scrim reacts to the pointer (no stray tooltips).
                                 .occlude()
-                                .bg(gpui::rgba(0x00000052))
+                                .bg(gpui::rgba(scrim))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings = None;
-                                    this.refresh(cx);
-                                }))
+                                .on_click(cx.listener(|this, _, _, cx| this.close_settings(false, cx)))
+                                .opacity(1. - out)
                                 .child(enter_overlay(
                                     div()
                                         .id("settings-dialog")
+                                        .relative()
+                                        .top(px(24. * out))
                                         .w(px(1180.))
                                         .h(px(800.))
                                         .max_w(gpui::relative(0.96))
@@ -5357,10 +5456,7 @@ impl Render for AppView {
                                 .child(tr("Leave and forget"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     run_room_action(&this.mgr, &this.rt, r2.key.clone(), RoomAction::LeaveAndForget);
-                                    if this.room.as_ref() == Some(&r2.key) {
-                                        this.room = None;
-                                        this.chat = None;
-                                    }
+                                    this.forget_room(&r2.key, cx);
                                     this.confirm_leave = None;
                                     cx.notify();
                                 }))
@@ -5371,10 +5467,7 @@ impl Render for AppView {
                                 .child(tr("Leave"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     run_room_action(&this.mgr, &this.rt, r.key.clone(), RoomAction::Leave);
-                                    if this.room.as_ref() == Some(&r.key) {
-                                        this.room = None;
-                                        this.chat = None;
-                                    }
+                                    this.forget_room(&r.key, cx);
                                     this.confirm_leave = None;
                                     cx.notify();
                                 })),
@@ -5387,7 +5480,7 @@ impl Render for AppView {
             .when(self.is_offline(), |d| {
                 // Offline: say so, and that what you write will go out later.
                 d.child(
-                    div().absolute().bottom(px(88.)).left_0().right_0().flex().justify_center().child(
+                    div().absolute().bottom(px(88.)).left_0().right_0().flex().justify_center().child(enter(
                         div()
                             .id("offline-banner")
                             .px(px(16.))
@@ -5403,7 +5496,9 @@ impl Render for AppView {
                                 typo(div(), TypeRole::BodyMedium)
                                     .child(tr("You're offline. Messages will send when you're back online.")),
                             ),
-                    ),
+                        "offline-banner-in",
+                        12.,
+                    )),
                 )
             })
             .children(self.render_link(cx))
@@ -5448,6 +5543,9 @@ impl Render for AppView {
             })
     }
 }
+
+/// How long the desktop Settings dialog takes to fade out.
+const SETTINGS_FADE: std::time::Duration = std::time::Duration::from_millis(160);
 
 /// Two seconds of a two-tone ring (440 + 480 Hz, as phones ring), fading in and out.
 fn ringtone() -> crate::audio::Clip {

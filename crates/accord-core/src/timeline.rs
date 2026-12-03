@@ -383,7 +383,7 @@ impl RoomTimeline {
                 })
             })
             .collect();
-        out.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        out.sort_by_key(|p| std::cmp::Reverse(p.timestamp));
         out
     }
 

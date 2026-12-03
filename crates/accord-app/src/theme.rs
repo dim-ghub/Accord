@@ -98,6 +98,36 @@ pub fn enter<E: IntoElement + Styled + 'static>(el: E, id: impl Into<ElementId>,
     })
 }
 
+/// How long a bottom sheet takes to slide up, and back down once dismissed.
+pub const SHEET_ENTER: Duration = Duration::from_millis(220);
+pub const SHEET_EXIT: Duration = Duration::from_millis(180);
+
+/// How far up a bottom sheet is (0 = gone, 1 = fully up): it eases out on the way up and, once
+/// `closing` is set, eases in on the way back down from wherever it had got to. Asks for the
+/// next frame while it moves. The owner drops the sheet once [`sheet_gone`] says so.
+pub fn sheet_progress(opened: std::time::Instant, closing: Option<std::time::Instant>, window: &mut Window) -> f32 {
+    let ease_out = |x: f32| 1. - (1. - x.clamp(0., 1.)).powi(3);
+    let up_at = |at: std::time::Instant| {
+        ease_out(at.saturating_duration_since(opened).as_secs_f32() / SHEET_ENTER.as_secs_f32())
+    };
+    let t = match closing {
+        None => up_at(std::time::Instant::now()),
+        Some(c) => {
+            let x = (c.elapsed().as_secs_f32() / SHEET_EXIT.as_secs_f32()).clamp(0., 1.);
+            up_at(c) * (1. - x * x * x)
+        }
+    };
+    if closing.is_some() || t < 1. {
+        window.request_animation_frame();
+    }
+    t
+}
+
+/// Whether a dismissed sheet has finished sliding away.
+pub fn sheet_gone(closing: Option<std::time::Instant>) -> bool {
+    closing.is_some_and(|c| c.elapsed() >= SHEET_EXIT)
+}
+
 pub use crate::i18n::tr;
 
 // Surfaces, from the darkest (rail) to the most raised.

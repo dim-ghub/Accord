@@ -685,10 +685,8 @@ async fn run_session(session: accord_core::CallSession, room: accord_core::RoomK
         let _ = child.kill().await;
     }
 
-    if call {
-        if ACTIVE_CALL.lock().ok().and_then(|c| c.as_ref().map(|c| c.id)) == Some(id) {
-            set_active_call(None);
-        }
+    if call && ACTIVE_CALL.lock().ok().and_then(|c| c.as_ref().map(|c| c.id)) == Some(id) {
+        set_active_call(None);
     }
     let _ = CALLS.lock().ok().and_then(|mut c| c.as_mut()?.remove(&id));
     Ok(())

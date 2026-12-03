@@ -346,9 +346,10 @@ impl ChatView {
                     .children(actions)
                     .child(tools),
             );
-        let pos = self.user_card.as_ref()?.pos;
+        let card = self.user_card.as_ref()?;
+        let (pos, id) = (card.pos, SharedString::from(format!("user-card-{}-{}", card.src, card.user_id)));
         Some(
-            deferred(anchored().position(pos).snap_to_window_with_margin(px(8.)).child(body))
+            deferred(anchored().position(pos).snap_to_window_with_margin(px(8.)).child(enter_overlay(body, id, 6.)))
                 .with_priority(2)
                 .into_any_element(),
         )

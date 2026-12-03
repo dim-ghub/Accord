@@ -1118,6 +1118,11 @@ impl Render for RoomInfoView {
                     cx.notify();
                 });
             });
+        // Each tab (and a person's page) fades and rises in when it is switched to.
+        let page_id = SharedString::from(match &self.selected {
+            Some(m) => format!("info-page-person-{}", m.user_id),
+            None => format!("info-page-{}", self.tab as u8),
+        });
         let body = match (&self.selected, self.tab) {
             (Some(m), _) => {
                 let m = m.clone();
@@ -1186,7 +1191,7 @@ impl Render for RoomInfoView {
                     .children(
                         self.notice.clone().map(|n| typo(div().text_color(c(ON_VAR)), TypeRole::BodySmall).child(n)),
                     )
-                    .child(body),
+                    .child(crate::theme::enter(div().w_full().child(body), page_id, 8.)),
             )
             .children(confirm)
     }

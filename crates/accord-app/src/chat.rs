@@ -179,7 +179,7 @@ impl ChatView {
     }
 
     pub fn has_transient(&self) -> bool {
-        self.action_sheet.is_some()
+        self.sheet_open()
             || self.reply_to.is_some()
             || self.user_card.is_some()
             || self.editing.is_some()
@@ -196,11 +196,28 @@ impl ChatView {
 
     /// Close mobile bottom sheets (message action drawer or inline emoji picker) if open.
     pub fn close_action_sheet(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.action_sheet.take().is_some() || self.emoji_open.take().is_some() || self.doc.take().is_some() {
+        if self.dismiss_sheet() || self.emoji_open.take().is_some() || self.doc.take().is_some() {
             cx.notify();
             true
         } else {
             false
+        }
+    }
+}
+
+impl ChatView {
+    fn sheet_open(&self) -> bool {
+        self.action_sheet.as_ref().is_some_and(|s| s.closing_at.is_none())
+    }
+
+    /// Start the message drawer sliding away; true if one was open.
+    fn dismiss_sheet(&mut self) -> bool {
+        match self.action_sheet.as_mut() {
+            Some(s) if s.closing_at.is_none() => {
+                s.closing_at = Some(std::time::Instant::now());
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -213,6 +230,8 @@ struct MessageSheet {
     preview: String,
     event: EventTimelineItem,
     opened_at: std::time::Instant,
+    /// Set once dismissed: the drawer slides away, then is dropped.
+    closing_at: Option<std::time::Instant>,
 }
 
 pub struct ChatView {
@@ -1616,7 +1635,26 @@ impl ChatView {
         Some(row.into_any_element())
     }
 
+    /// A timeline row; messages that have only just arrived (or been sent) rise into place. The
+    /// animation is keyed on the timeline's own id, which a sent message keeps once the server
+    /// confirms it, so it plays once.
     fn render_item(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let fresh = match self.rows.get(ix) {
+            Some(Row::Event { item, .. }) => item.as_event().and_then(|ev| {
+                let now = chrono::Utc::now().timestamp_millis();
+                let age = now - i64::from(ev.timestamp().0);
+                (age.abs() < FRESH_MS).then(|| SharedString::from(format!("msg-in-{}", item.unique_id().0)))
+            }),
+            _ => None,
+        };
+        let el = self.render_row(ix, window, cx);
+        match fresh {
+            Some(id) => enter(div().w_full().child(el), id, 10.).into_any_element(),
+            None => el,
+        }
+    }
+
+    fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(ix).cloned() else { return div().into_any_element() };
         let (src, item) = match row {
             Row::Date(d) => return divider(d, false).into_any_element(),
@@ -1970,6 +2008,7 @@ impl ChatView {
                             preview: preview.clone(),
                             event: evc.clone(),
                             opened_at: std::time::Instant::now(),
+                            closing_at: None,
                         });
                         cx.stop_propagation();
                         cx.notify();
@@ -2300,16 +2339,10 @@ impl ChatView {
         let sender_name = sheet.sender_name.clone();
         let preview = sheet.preview.clone();
 
-        // Smooth 220ms cubic-out slide-up entrance.
-        let raw_t = (sheet.opened_at.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
-        let t = if raw_t < 1.0 {
-            window.request_animation_frame();
-            1.0 - (1.0 - raw_t).powi(3)
-        } else {
-            1.0
-        };
+        // Slides up on open and back down when dismissed.
+        let t = crate::theme::sheet_progress(sheet.opened_at, sheet.closing_at, window);
         let scrim_a = ((0.45 * t).clamp(0.0, 1.0) * 255.0) as u32;
-        let slide_y = (1.0 - t) * 320.0;
+        let slide_y = (1.0 - t) * (f32::from(window.viewport_size().height) * 0.85).max(320.0);
         let inset = crate::os::safe_area();
 
         // Quick reactions row (48dp circles + add reaction button, matching Lampcord MessageItem.kt).
@@ -2328,8 +2361,10 @@ impl ChatView {
                     .text_size(px(24.))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.dismiss_sheet() {
+                            return;
+                        }
                         this.toggle_reaction(src, &evc, r);
-                        this.action_sheet = None;
                         cx.notify();
                     }))
                     .child(r),
@@ -2347,7 +2382,9 @@ impl ChatView {
                 .justify_center()
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.action_sheet = None;
+                    if !this.dismiss_sheet() {
+                        return;
+                    }
                     this.open_emoji(EmojiTarget::Reaction(src, Box::new(ev_more.clone())), window, cx);
                 }))
                 .child(icon("add_reaction", 24., ON_VAR)),
@@ -2524,7 +2561,9 @@ impl ChatView {
                     .gap(px(14.))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.action_sheet = None;
+                        if !this.dismiss_sheet() {
+                            return;
+                        }
                         action(this, window, cx);
                         cx.notify();
                     }))
@@ -2607,7 +2646,7 @@ impl ChatView {
                     .justify_end()
                     .items_center()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.action_sheet = None;
+                        this.dismiss_sheet();
                         cx.notify();
                     }))
                     .child(drawer),
@@ -2721,6 +2760,9 @@ mod double_tap_tests {
     }
 }
 
+/// How recent a message must be to animate in when it is first drawn.
+const FRESH_MS: i64 = 3_000;
+
 fn item_key(item: &EventTimelineItem) -> String {
     item.event_id().map(|e| e.to_string()).unwrap_or_else(|| format!("{:?}", item.identifier()))
 }
@@ -2765,6 +2807,9 @@ fn divider(label: String, accent: bool) -> gpui::Div {
 
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if crate::theme::sheet_gone(self.action_sheet.as_ref().and_then(|s| s.closing_at)) {
+            self.action_sheet = None;
+        }
         let (account, url) = (self.summary.key.account, self.summary.avatar_url.clone());
         let header_image = self.avatars.update(cx, |a, cx| a.get(account, url.as_deref(), cx));
         let has_unread_marker = self.rows.iter().any(|r| matches!(r, Row::NewMarker));

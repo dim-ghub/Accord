@@ -184,8 +184,8 @@ fn trailing_token(text: &str) -> Option<&str> {
     if text.starts_with('/') && !text.starts_with("//") && !text.contains(char::is_whitespace) {
         return Some(text);
     }
-    let start = text.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
-    let tok = &text[start..];
+    // The last word (whitespace may be several bytes, e.g. a no-break space from a phone keyboard).
+    let tok = text.rsplit(char::is_whitespace).next().unwrap_or(text);
     (tok.len() >= 2 && tok.starts_with(['@', '#', ':'])).then_some(tok)
 }
 
@@ -250,6 +250,10 @@ mod command_tests {
         assert_eq!(trailing_token("/ki"), Some("/ki"));
         assert_eq!(trailing_token("//x"), None);
         assert_eq!(trailing_token("/kick @a"), Some("@a"));
+        // Multi-byte whitespace before the token must not split a character.
+        assert_eq!(trailing_token("hi\u{a0}@al"), Some("@al"));
+        assert_eq!(trailing_token("hi\u{3000}#room"), Some("#room"));
+        assert_eq!(trailing_token("hi\u{a0}"), None);
         assert_eq!(matching_commands("de").map(|c| c.0).collect::<Vec<_>>(), ["deop"]);
         assert!(matching_commands("").count() == COMMANDS.len());
     }

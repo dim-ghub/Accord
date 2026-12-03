@@ -640,3 +640,39 @@ mod tests {
         assert_eq!(tex_to_unicode(r"\unknown{x}"), r"\unknownx");
     }
 }
+
+/// Message bodies come from anyone: the parsers must never panic on odd text, and highlight
+/// ranges must fall on character boundaries (they are used to slice the code).
+#[cfg(test)]
+mod robustness {
+    const NASTY: &[&str] = &[
+        "\"\\€\" '€' `\\é` /* é */ // ü\n# ñ\n-- ß",
+        "&#x110000; &#xD800; &#99999999999; &; &amp &#; &#x; <> </> <<a>> <b <i>x</b></i>",
+        "<a href=\"https://é.example/ü?q=€\">l</a> https://exa\u{a0}mple.org/€ www.ü.de",
+        "\\frac{\\alpha}{\\beta} \\sqrt{€} ^ _ \\ \\\\ {",
+        "'a 'é' '€€€' \"unterminated é",
+        "<pre><code class=\"language-rust\">fn é() { let s = \"€\\\"\"; }</code></pre>",
+        "<ol start=\"-5\"><li>x</li></ol><ol start=\"99999999999999\"><li>y</li></ol>",
+        "<h0>a</h0><h9>b</h9><hx>c</hx><mx-reply>quoted</mx-reply>",
+    ];
+
+    #[test]
+    fn parsers_survive_odd_input() {
+        for s in NASTY {
+            // Every prefix that ends on a character boundary, so truncated input is covered.
+            for (end, _) in s.char_indices().chain(std::iter::once((s.len(), ' '))) {
+                let t = &s[..end];
+                let _ = crate::richtext::parse_html(t);
+                let _ = crate::richtext::parse_plain(t);
+                let _ = crate::richtext::linkify(t);
+                let _ = super::tex_to_unicode(t);
+                for lang in [None, Some("rust"), Some("python"), Some("sql"), Some("sh")] {
+                    for (r, _) in super::highlight(t, lang) {
+                        assert!(t.is_char_boundary(r.start) && t.is_char_boundary(r.end), "{t:?} {r:?}");
+                        assert!(r.start <= r.end && r.end <= t.len());
+                    }
+                }
+            }
+        }
+    }
+}
